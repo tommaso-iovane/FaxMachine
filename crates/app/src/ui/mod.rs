@@ -7,7 +7,10 @@ pub mod icons;
 pub mod login;
 pub mod members;
 pub mod room;
+pub mod settings;
 pub mod shell;
+#[cfg(feature = "desktop")]
+pub mod titlebar;
 
 use dioxus::prelude::*;
 

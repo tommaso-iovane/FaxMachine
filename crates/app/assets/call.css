@@ -95,10 +95,12 @@
   box-shadow: none; cursor: pointer; animation: none; outline: 2px solid transparent; outline-offset: -2px;
   transition: outline-color .15s var(--ease);
 }
-.call-stage .tile video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
-.call-stage .tile.screen video, .call-stage .tile.main video { object-fit: contain; }
-.call-stage .tile video.mirror { transform: scaleX(-1); }
-.call-stage .tile.local:not(.screen) video:not(.mirror) { transform: none; }
+.call-stage .tile video, .call-stage .tile .tile-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+.call-stage .tile.screen video, .call-stage .tile.main video,
+.call-stage .tile.screen .tile-img, .call-stage .tile.main .tile-img { object-fit: contain; }
+.call-stage .tile video.mirror, .call-stage .tile .tile-img.mirror { transform: scaleX(-1); }
+.call-stage .tile.local:not(.screen) video:not(.mirror),
+.call-stage .tile.local:not(.screen) .tile-img:not(.mirror) { transform: none; }
 .call-stage .tile::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 1;
   box-shadow: inset 0 0 0 0 transparent; transition: box-shadow .15s var(--ease);
@@ -141,7 +143,7 @@
 .tile.pinned .tile-btn[data-act="pin"] { background: var(--primary); }
 .stage-strip .tile-actions, .stage-strip .tile-badges .tile-hand { transform: scale(.85); transform-origin: top left; }
 .tile:fullscreen { border-radius: 0; outline: none; }
-.tile:fullscreen video { object-fit: contain; }
+.tile:fullscreen video, .tile:fullscreen .tile-img { object-fit: contain; }
 
 /* --- Barra dei controlli ----------------------------------------------- */
 .call-controls {

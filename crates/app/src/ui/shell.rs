@@ -9,6 +9,7 @@ use crate::{
         call::{CallDock, CallPill},
         icons::{Avatar, Icon},
         room::RoomView,
+        settings::SettingsPage,
         short_name,
     },
 };
@@ -20,7 +21,7 @@ pub fn Shell() -> Element {
     let mut new_dm = use_signal(|| false);
     let mut sidebar_open = use_signal(|| store.selected.peek().is_none());
     let mut filter = use_signal(String::new);
-    let mut dark = use_signal(|| false);
+    let mut dark = store.dark;
     // Ricorda l'ultima stanza aperta, per riaprirla al prossimo accesso.
     use_effect(move || {
         let selected = store.selected.read().clone();
@@ -57,6 +58,11 @@ pub fn Shell() -> Element {
     let selected = store.selected.read().clone();
     let view = *store.view.read();
     let theme_icon: &'static str = if dark() { "sun" } else { "moon" };
+    let my_name = store
+        .display_name
+        .read()
+        .clone()
+        .unwrap_or_else(|| short_name(&me));
 
     rsx! {
         div { class: "shell",
@@ -159,11 +165,18 @@ pub fn Shell() -> Element {
                         span { class: "nav-text", if dark() { "Tema chiaro" } else { "Tema scuro" } }
                     }
                     CallDock {}
-                    div { class: "user-card",
-                        Avatar { seed: me.clone(), label: me.clone(), size: "sm" }
-                        div { class: "user-meta",
-                            strong { "{short_name(&me)}" }
-                            span { "{me}" }
+                    div { class: if view == View::Settings { "user-card active" } else { "user-card" },
+                        button { class: "user-card-main", title: "Impostazioni account",
+                            onclick: move |_| { store.view.set(View::Settings); sidebar_open.set(false); },
+                            Avatar { seed: me.clone(), label: my_name.clone(), size: "sm" }
+                            div { class: "user-meta",
+                                strong { "{my_name}" }
+                                span { "{me}" }
+                            }
+                        }
+                        button { class: "icon-btn ghost sm", title: "Impostazioni",
+                            onclick: move |_| { store.view.set(View::Settings); sidebar_open.set(false); },
+                            Icon { name: "settings" }
                         }
                         button { class: "icon-btn ghost sm", title: "Esci",
                             onclick: move |_| async move { store.logout().await },
@@ -173,6 +186,12 @@ pub fn Shell() -> Element {
                 }
             }
             main { class: "content",
+                if !(store.online)() {
+                    div { class: "offline-pill", role: "status",
+                        Icon { name: "loader", class: "spin" }
+                        "Connessione assente, riprovo…"
+                    }
+                }
                 div { class: "mobile-bar",
                     button { class: "icon-btn ghost", title: "Menu", onclick: move |_| sidebar_open.set(true),
                         Icon { name: "menu" }
@@ -186,6 +205,7 @@ pub fn Shell() -> Element {
                 }
                 match view {
                     View::Admin => rsx! { AdminPanel {} },
+                    View::Settings => rsx! { SettingsPage {} },
                     View::Rooms => match selected {
                         Some(id) => rsx! { RoomView { key: "{id}", room_id: id.clone() } },
                         None => rsx! {

@@ -87,6 +87,11 @@ pub fn Files(room_id: String) -> Element {
                 .api()
                 .list_files(&rid, &p)
                 .await
+                .map(|mut l| {
+                    // Le anteprime delle immagini (`.thumbs/`) sono un dettaglio interno.
+                    l.entries.retain(|e| !e.name.starts_with('.'));
+                    l
+                })
                 .map_err(|e| e.to_string())
         }
     });

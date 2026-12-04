@@ -60,6 +60,9 @@
 
   // ---------- stato ----------
   let room = null;
+  // Chiamata nativa (desktop Linux): lo stato arriva da Rust con `nativeState`,
+  // i video sono flussi MJPEG locali mostrati in <img>.
+  let nat = null;
   let listener = null;
   let status = "idle";
   let pin = null;              // chiave del riquadro in evidenza, "grid" per forzare la griglia
@@ -179,12 +182,23 @@
     return t;
   }
 
+  // `track` è una traccia livekit-client oppure, nelle chiamate native, l'URL
+  // del flusso MJPEG.
   function setVideo(t, track, local, screen) {
     if (t.track === track) return;
-    if (t.track) t.track.detach(t.video);
-    if (t.video) { t.video.remove(); t.video = null; }
+    if (t.track && typeof t.track !== "string") t.track.detach(t.video);
+    if (t.video) { t.video.removeAttribute("src"); t.video.remove(); t.video = null; }
     t.track = track;
-    if (track) {
+    if (typeof track === "string") {
+      const img = document.createElement("img");
+      img.className = "tile-img";
+      img.alt = "";
+      img.draggable = false;
+      if (local && !screen) img.classList.add("mirror");
+      img.src = track;
+      t.el.prepend(img);
+      t.video = img;
+    } else if (track) {
       const v = document.createElement("video");
       v.autoplay = true;
       v.playsInline = true;
@@ -196,23 +210,39 @@
     }
   }
 
+  // Partecipanti in forma comune ai due motori.
+  function people() {
+    if (nat) {
+      return (nat.participants || []).map((p) => ({
+        id: p.id, user: p.user, local: !!p.local, mic: !!p.mic, speaking: !!p.speaking,
+        hand: p.hand || 0, cam: p.cam_url || null, screen: p.screen_url || null,
+      }));
+    }
+    const lp = room.localParticipant;
+    const S = LivekitClient.Track.Source;
+    return participants().map((p) => ({
+      id: p.identity, user: mxid(p), local: p === lp, mic: !!p.isMicrophoneEnabled,
+      speaking: !!p.isSpeaking, hand: handOf(p), cam: videoTrack(p, S.Camera),
+      screen: p.isScreenShareEnabled ? videoTrack(p, S.ScreenShare) : null,
+    }));
+  }
+
   function updateTile(key, p, screen) {
     const t = tiles.get(key) || makeTile(key);
-    const lp = room.localParticipant;
-    const local = p === lp;
-    const track = videoTrack(p, screen ? LivekitClient.Track.Source.ScreenShare : LivekitClient.Track.Source.Camera);
+    const local = p.local;
+    const track = screen ? p.screen : p.cam;
     setVideo(t, track, local, screen);
-    const name = shortName(mxid(p));
+    const name = shortName(p.user);
     const c = t.el.classList;
     c.toggle("screen", screen);
     c.toggle("local", local);
     c.toggle("has-video", !!track);
-    c.toggle("speaking", !screen && !!p.isSpeaking && p.isMicrophoneEnabled);
-    c.toggle("mic-off", !screen && !p.isMicrophoneEnabled);
-    c.toggle("hand", !screen && !!handOf(p));
+    c.toggle("speaking", !screen && p.speaking && p.mic);
+    c.toggle("mic-off", !screen && !p.mic);
+    c.toggle("hand", !screen && !!p.hand);
     const av = t.el.querySelector(".tile-avatar");
-    av.style.setProperty("--h", hue(mxid(p)));
-    t.el.querySelector(".tile-initials").textContent = initials(mxid(p));
+    av.style.setProperty("--h", hue(p.user));
+    t.el.querySelector(".tile-initials").textContent = initials(p.user);
     t.el.querySelector(".tile-name").textContent =
       screen ? "Schermo di " + name + (local ? " (tu)" : "") : name + (local ? " (tu)" : "");
     return t;
@@ -220,17 +250,17 @@
 
   function render() {
     if (!stage) return;
-    if (!room) {
+    if (!room && !nat) {
       for (const t of tiles.values()) { setVideo(t, null); t.el.remove(); }
       tiles.clear();
       return;
     }
     const order = [];
     const screens = [];
-    for (const p of participants()) {
-      order.push(updateTile("cam:" + p.identity, p, false));
-      if (p.isScreenShareEnabled && videoTrack(p, LivekitClient.Track.Source.ScreenShare)) {
-        const key = "screen:" + p.identity;
+    for (const p of people()) {
+      order.push(updateTile("cam:" + p.id, p, false));
+      if (p.screen) {
+        const key = "screen:" + p.id;
         // Una nuova condivisione torna in automatico in evidenza.
         if (!knownScreens.has(key)) { knownScreens.add(key); if (pin === "grid") pin = null; }
         screens.push(updateTile(key, p, true));
@@ -288,19 +318,37 @@
     if (track.kind !== "audio") return;
     const a = track.attach();
     a.dataset.sid = track.sid;
+    a.volume = prefs().volume / 100;
     audioHost.appendChild(a);
   }
 
   // ---------- API ----------
   async function join(url, token, opts) {
     opts = opts || {};
+    // Sul desktop Linux non si passa da qui (motore nativo, `src/rtc`); altrove un
+    // messaggio chiaro è meglio di quello generico di LiveKit.
+    if (typeof RTCPeerConnection === "undefined") throw new Error("WebRTC non disponibile in questo browser.");
     ensureDom();
     const LK = await loadLiveKit();
     if (room) await leave();
     status = "connecting";
     pin = null;
     knownScreens = new Set();
-    const r = new LK.Room({ adaptiveStream: true, dynacast: true });
+    const pr = prefs();
+    const r = new LK.Room({
+      adaptiveStream: true,
+      dynacast: true,
+      // Simulcast anche sulla condivisione schermo: chi ha una linea lenta riceve uno
+      // strato leggero (720p a 5 fps) invece di bloccarsi sul 1080p.
+      publishDefaults: {
+        simulcast: true,
+        screenShareSimulcastLayers:
+          LK.ScreenSharePresets && LK.ScreenSharePresets.h720fps5 ? [LK.ScreenSharePresets.h720fps5] : undefined,
+      },
+      audioCaptureDefaults: audioConstraints(pr),
+      videoCaptureDefaults: pr.videoInput ? { deviceId: pr.videoInput } : {},
+      audioOutput: pr.audioOutput ? { deviceId: pr.audioOutput } : undefined,
+    });
     room = r;
     const E = LK.RoomEvent;
     const guard = (fn) => (...a) => { if (room === r) fn(...a); };
@@ -422,14 +470,167 @@
 
   function showGrid() { pin = "grid"; changed(); }
 
+  // Chiamate native: Rust manda lo stato a ogni cambiamento (con gli URL dei video).
+  function nativeState(st) {
+    ensureDom();
+    if (!st || st.status === "idle") {
+      if (nat) { nat = null; status = "idle"; pin = null; render(); if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); }
+      return true;
+    }
+    if (!nat) { pin = null; knownScreens = new Set(); }
+    nat = st;
+    status = st.status;
+    changed();
+    return true;
+  }
+
   // Un solo ascoltatore alla volta: l'app lo reimposta a ogni ingresso.
   function subscribe(cb) {
     listener = cb;
     emit();
   }
 
+  // ---------- preferenze (impostazioni chiamate) ----------
+  const PREFS_KEY = "fax-call-prefs";
+  const DEFAULT_PREFS = {
+    audioInput: "", videoInput: "", audioOutput: "",
+    echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+    volume: 100, joinMic: true, joinCam: false,
+  };
+
+  function prefs() {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") || {}; } catch (_) {}
+    return Object.assign({}, DEFAULT_PREFS, saved);
+  }
+
+  function audioConstraints(pr) {
+    const c = {
+      echoCancellation: pr.echoCancellation,
+      noiseSuppression: pr.noiseSuppression,
+      autoGainControl: pr.autoGainControl,
+    };
+    if (pr.audioInput) c.deviceId = pr.audioInput;
+    return c;
+  }
+
+  // Salva le preferenze cambiate e, se si è in chiamata, le applica subito.
+  async function setPrefs(patch) {
+    const before = prefs();
+    const next = Object.assign({}, before, patch || {});
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch (_) {}
+    const r = room;
+    if (r) {
+      try {
+        if (next.audioInput !== before.audioInput) await r.switchActiveDevice("audioinput", next.audioInput || "default");
+        if (next.videoInput !== before.videoInput && next.videoInput) await r.switchActiveDevice("videoinput", next.videoInput);
+        if (next.audioOutput !== before.audioOutput) await r.switchActiveDevice("audiooutput", next.audioOutput || "default");
+      } catch (e) { console.warn("faxCall: cambio dispositivo", e); }
+      const proc = ["echoCancellation", "noiseSuppression", "autoGainControl"];
+      if (proc.some((k) => next[k] !== before[k])) {
+        const pub = r.localParticipant.getTrackPublication(LivekitClient.Track.Source.Microphone);
+        if (pub && pub.track) {
+          try { await pub.track.restartTrack(audioConstraints(next)); } catch (e) { console.warn("faxCall: audio", e); }
+        }
+      }
+    }
+    if (next.volume !== before.volume && audioHost) {
+      for (const a of audioHost.querySelectorAll("audio")) a.volume = next.volume / 100;
+    }
+    return next;
+  }
+
+  // Dispositivi disponibili. Senza permessi i nomi sono vuoti: `ask` li chiede.
+  async function devices(ask) {
+    const md = navigator.mediaDevices;
+    if (!md || !md.enumerateDevices) return { supported: false, labels: false, sinks: false, audioinput: [], videoinput: [], audiooutput: [] };
+    if (ask) {
+      for (const c of [{ audio: true }, { video: true }]) {
+        try { (await md.getUserMedia(c)).getTracks().forEach((t) => t.stop()); } catch (_) {}
+      }
+    }
+    const list = await md.enumerateDevices();
+    const out = {
+      supported: true,
+      labels: list.some((d) => d.label),
+      sinks: typeof HTMLMediaElement !== "undefined" && "setSinkId" in HTMLMediaElement.prototype,
+      audioinput: [], videoinput: [], audiooutput: [],
+    };
+    // WebKitGTK può elencare lo stesso dispositivo più volte: un id compare una volta sola.
+    const seen = new Set();
+    for (const d of list) {
+      if (!out[d.kind] || !d.deviceId || d.deviceId === "default" || d.deviceId === "communications") continue;
+      if (seen.has(d.kind + "|" + d.deviceId)) continue;
+      seen.add(d.kind + "|" + d.deviceId);
+      out[d.kind].push({ id: d.deviceId, label: d.label || "" });
+    }
+    return out;
+  }
+
+  // Prova del microfono: invia il livello (0..1) a `cb` finché non si chiama `stopMicTest`.
+  let micTest = null;
+  async function startMicTest(cb) {
+    stopMicTest();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints(prefs()) });
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const an = ctx.createAnalyser();
+    an.fftSize = 512;
+    ctx.createMediaStreamSource(stream).connect(an);
+    const buf = new Float32Array(an.fftSize);
+    const test = { stream, ctx, timer: null };
+    test.timer = setInterval(() => {
+      an.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (const v of buf) sum += v * v;
+      // RMS in scala percettiva: ~0.3 di RMS è già una voce forte.
+      cb(Math.min(1, Math.sqrt(sum / buf.length) * 4));
+    }, 60);
+    micTest = test;
+    return true;
+  }
+
+  function stopMicTest() {
+    if (!micTest) return false;
+    clearInterval(micTest.timer);
+    micTest.stream.getTracks().forEach((t) => t.stop());
+    micTest.ctx.close().catch(() => {});
+    micTest = null;
+    return false;
+  }
+
+  // Prova delle casse: un breve doppio tono sull'uscita scelta.
+  async function testSpeaker() {
+    const pr = prefs();
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const dest = ctx.createMediaStreamDestination();
+    const gain = ctx.createGain();
+    gain.connect(dest);
+    const t0 = ctx.currentTime + 0.05;
+    [[660, 0], [880, 0.25]].forEach(([f, dt]) => {
+      const o = ctx.createOscillator();
+      o.frequency.value = f;
+      o.connect(gain);
+      o.start(t0 + dt);
+      o.stop(t0 + dt + 0.2);
+    });
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(0.25, t0 + 0.02);
+    gain.gain.setValueAtTime(0.25, t0 + 0.42);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.45);
+    const a = new Audio();
+    a.srcObject = dest.stream;
+    a.volume = pr.volume / 100;
+    if (pr.audioOutput && a.setSinkId) {
+      try { await a.setSinkId(pr.audioOutput); } catch (_) {}
+    }
+    await a.play();
+    setTimeout(() => { a.pause(); ctx.close().catch(() => {}); }, 800);
+    return true;
+  }
+
   window.faxCall = {
     join, leave, toggleMic, toggleCam, toggleScreen, toggleHand, lowerHand,
-    mount, unmount, showGrid, subscribe, state: () => (room ? snapshot() : { status }),
+    mount, unmount, showGrid, subscribe, nativeState, state: () => (room ? snapshot() : { status }),
+    prefs, setPrefs, devices, startMicTest, stopMicTest, testSpeaker,
   };
 })();

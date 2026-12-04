@@ -173,7 +173,11 @@ build_windows() {
 
 build_web() {
   rm -rf "$DIST/web"; mkdir -p "$DIST/web"
-  run_dx "$DIST/web" --platform web || return 1
+  # In release il wasm usa il profilo `wasm-release` (ottimizzato per dimensione, vedi
+  # Cargo.toml) e senza simboli di debug: ~10 MB invece di ~18 MB.
+  local extra=()
+  [[ $PROFILE_FLAG == --release ]] && extra=(--profile wasm-release --debug-symbols false)
+  run_dx "$DIST/web" --platform web "${extra[@]}" || return 1
   # Il sito statico finisce in dist/web/public (o direttamente in dist/web).
   local site="$DIST/web/public"
   [[ -f "$site/index.html" ]] || site="$DIST/web"

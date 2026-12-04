@@ -16,5 +16,23 @@ anyhow = "1"
 tracing = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 
+# Chiamate native (desktop Linux): decodifica/codifica JPEG dei video nel thread della
+# camera e dei flussi. Senza ottimizzazioni, in debug la camera scende a ~6 fps.
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
+
+# Build web: il wasm si scarica a ogni versione nuova, quindi conta il peso più della
+# velocità di esecuzione (vedi scripts/build.sh).
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"

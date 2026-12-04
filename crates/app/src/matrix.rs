@@ -1,18 +1,23 @@
 //! Integrazione con matrix-rust-sdk: login, sync, timeline e gestione stanze.
+use std::{future::IntoFuture, time::Duration};
+
 use futures::channel::mpsc::UnboundedSender;
 use matrix_sdk::{
     Client, Room, RoomMemberships,
     config::SyncSettings,
     room::MessagesOptions,
     ruma::{
-        OwnedUserId, UserId,
+        OwnedDeviceId, OwnedUserId, TransactionId, UserId,
         api::client::{
-            filter::RoomEventFilter,
+            filter::{Filter, FilterDefinition, RoomEventFilter},
             room::{
                 Visibility, create_room::v3::Request as CreateRoomRequest,
                 create_room::v3::RoomPreset,
             },
+            sync::sync_events::v3::Filter as SyncFilter,
+            uiaa,
         },
+        api::error::ErrorKind,
         events::{
             AnySyncTimelineEvent, Mentions,
             room::{
@@ -58,6 +63,14 @@ pub struct ChatFile {
     pub size: u64,
     #[serde(default)]
     pub mimetype: Option<String>,
+    /// Dimensioni in pixel (solo immagini): servono a riservare lo spazio prima del caricamento.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h: Option<u32>,
+    /// Anteprima ridotta (immagini grandi): percorso nella cartella della stanza.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +81,29 @@ pub enum MediaKind {
 }
 
 impl ChatFile {
+    /// Crea il descrittore di un file appena caricato; per le immagini legge le
+    /// dimensioni dall'intestazione, senza decodificarle.
+    pub fn new(path: String, name: String, mimetype: Option<String>, bytes: &[u8]) -> Self {
+        let mut f = ChatFile {
+            path,
+            name,
+            size: bytes.len() as u64,
+            mimetype,
+            w: None,
+            h: None,
+            thumb: None,
+        };
+        if f.media() == Some(MediaKind::Image)
+            && let Ok(d) = imagesize::blob_size(bytes)
+            && d.width > 0
+            && d.height > 0
+        {
+            f.w = u32::try_from(d.width).ok();
+            f.h = u32::try_from(d.height).ok();
+        }
+        f
+    }
+
     /// Tipo di media riproducibile in chat, dal MIME type o dall'estensione.
     pub fn media(&self) -> Option<MediaKind> {
         let mt = self.mimetype.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -144,7 +180,11 @@ pub struct MemberInfo {
 /// Eventi che i task Matrix inviano alla UI.
 pub enum AppEvent {
     RoomsChanged,
-    Timeline(TimelineItem),
+    /// La sync è tornata a rispondere (`true`) o non riesce a raggiungere il server.
+    Online(bool),
+    /// La sync ha saltato eventi della stanza: la cronologia in cache ha un buco.
+    Gap(String),
+    Timeline(Box<TimelineItem>),
     SyncError(String),
 }
 
@@ -262,31 +302,135 @@ fn parse_event(room_id: &str, raw: &Raw<AnySyncTimelineEvent>) -> Option<Timelin
     })
 }
 
-/// Registra gli handler e avvia il loop di sync (non ritorna finché il client è attivo).
+/// Attesa massima di una sync long-poll lato server.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Margine oltre il long-poll: oltre questo la richiesta è considerata appesa (su wasm
+/// matrix-sdk non applica timeout, e una connessione mobile morta non chiude mai il fetch).
+const SYNC_GRACE: Duration = Duration::from_secs(25);
+/// Attesa massima tra due tentativi quando la rete non risponde.
+const MAX_BACKOFF: Duration = Duration::from_secs(20);
+
+/// Filtro di sync: niente presenza né eventi effimeri (digitazione, ricevute di lettura),
+/// che l'app non mostra ma che sveglierebbero la sync a ogni cambiamento.
+fn sync_filter() -> FilterDefinition {
+    let mut f = FilterDefinition::default();
+    f.presence = Filter::ignore_all();
+    f.room.ephemeral = RoomEventFilter::ignore_all();
+    f.room.timeline.limit = Some(SYNC_TIMELINE_LIMIT.into());
+    f
+}
+
+/// Eventi per stanza in ogni risposta di sync: se ne arrivano di più la timeline è
+/// «limitata» e la cronologia della stanza va ricaricata (vedi `AppEvent::Gap`).
+const SYNC_TIMELINE_LIMIT: u32 = 20;
+
+/// Registra gli handler e avvia il loop di sync. Non si ferma per gli errori di rete:
+/// riprova con un'attesa crescente e segnala lo stato della connessione con
+/// `AppEvent::Online`. Esce solo se il server rifiuta la sessione.
 pub async fn run_sync(client: Client, tx: UnboundedSender<AppEvent>) {
     let tx_ev = tx.clone();
     client.add_event_handler(move |ev: Raw<AnySyncTimelineEvent>, room: Room| {
         let tx = tx_ev.clone();
         async move {
             if let Some(item) = parse_event(room.room_id().as_str(), &ev) {
-                let _ = tx.unbounded_send(AppEvent::Timeline(item));
+                let _ = tx.unbounded_send(AppEvent::Timeline(Box::new(item)));
             }
         }
     });
 
-    let tx_sync = tx.clone();
-    let res = client
-        .sync_with_callback(SyncSettings::default(), move |_resp| {
-            let tx = tx_sync.clone();
-            async move {
-                let _ = tx.unbounded_send(AppEvent::RoomsChanged);
-                matrix_sdk::LoopCtrl::Continue
+    // Le stanze sono già nello store locale: si mostrano subito, senza aspettare che la
+    // prima sync attraversi una rete lenta.
+    let _ = tx.unbounded_send(AppEvent::RoomsChanged);
+
+    let mut filter_id: Option<String> = None;
+    let mut backoff = Duration::from_secs(1);
+    let mut online: Option<bool> = None;
+    let mut set_online = |v: bool| {
+        if online != Some(v) {
+            online = Some(v);
+            let _ = tx.unbounded_send(AppEvent::Online(v));
+        }
+    };
+    loop {
+        // Il filtro si carica una volta sola: nelle richieste viaggia solo il suo id.
+        if filter_id.is_none() {
+            match client
+                .get_or_upload_filter("fax-machine-sync-v1", sync_filter())
+                .await
+            {
+                Ok(id) => filter_id = Some(id),
+                Err(e) if is_session_error(&e) => {
+                    let _ = tx.unbounded_send(AppEvent::SyncError(e.to_string()));
+                    return;
+                }
+                Err(e) => tracing::warn!("filtro di sync non caricato: {e}"),
             }
-        })
-        .await;
-    if let Err(e) = res {
-        let _ = tx.unbounded_send(AppEvent::SyncError(e.to_string()));
+        }
+        let mut settings = SyncSettings::default().timeout(SYNC_TIMEOUT);
+        if let Some(id) = &filter_id {
+            settings = settings.filter(SyncFilter::FilterId(id.clone()));
+        }
+        match matrix_sdk::timeout::timeout(client.sync_once(settings), SYNC_TIMEOUT + SYNC_GRACE)
+            .await
+        {
+            Ok(Ok(resp)) => {
+                backoff = Duration::from_secs(1);
+                set_online(true);
+                for (room_id, update) in &resp.rooms.joined {
+                    if update.timeline.limited {
+                        let _ = tx.unbounded_send(AppEvent::Gap(room_id.to_string()));
+                    }
+                }
+                let _ = tx.unbounded_send(AppEvent::RoomsChanged);
+            }
+            Ok(Err(e)) if is_session_error(&e) => {
+                let _ = tx.unbounded_send(AppEvent::SyncError(e.to_string()));
+                return;
+            }
+            res => {
+                if let Ok(Err(e)) = res {
+                    tracing::warn!("sync fallita, nuovo tentativo tra {backoff:?}: {e}");
+                }
+                set_online(false);
+                matrix_sdk::sleep::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        }
     }
+}
+
+/// Il server ha invalidato la sessione: inutile riprovare.
+fn is_session_error(e: &matrix_sdk::Error) -> bool {
+    matches!(e.client_api_error_kind(), Some(ErrorKind::UnknownToken(_)))
+}
+
+/// Invia un evento riprovando sugli errori di rete con lo stesso transaction id, così
+/// il server lo registra una volta sola anche se una risposta va persa. Su wasm
+/// matrix-sdk non riprova da solo.
+async fn send_raw_retry(room: &Room, ty: &str, content: Value) -> anyhow::Result<()> {
+    let txn = TransactionId::new();
+    let mut wait = Duration::from_secs(1);
+    for attempt in 1.. {
+        let res = matrix_sdk::timeout::timeout(
+            room.send_raw(ty, content.clone())
+                .with_transaction_id(&txn)
+                .into_future(),
+            Duration::from_secs(30),
+        )
+        .await;
+        match res {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(e)) if e.client_api_error_kind().is_some() || attempt >= 4 => {
+                return Err(anyhow::anyhow!("{e}"));
+            }
+            Err(_) if attempt >= 4 => anyhow::bail!("invio non riuscito: la rete non risponde"),
+            _ => {
+                matrix_sdk::sleep::sleep(wait).await;
+                wait *= 2;
+            }
+        }
+    }
+    unreachable!()
 }
 
 // ---------------- stanze ----------------
@@ -444,7 +588,12 @@ pub async fn load_history(
     let mut opts = MessagesOptions::backward();
     opts.filter = filter;
     opts.limit = limit.into();
-    let msgs = room.messages(opts).await.mx()?;
+    // Su wasm la richiesta non ha timeout: senza, una connessione morta la lascerebbe
+    // appesa per sempre e la stanza non si caricherebbe più.
+    let msgs = matrix_sdk::timeout::timeout(room.messages(opts), Duration::from_secs(45))
+        .await
+        .map_err(|_| anyhow::anyhow!("la rete non risponde"))?
+        .mx()?;
     let rid = room.room_id().to_string();
     let mut items: Vec<_> = msgs
         .chunk
@@ -489,14 +638,14 @@ pub async fn send_text(room: &Room, body: &str, members: &[MemberInfo]) -> anyho
         None => RoomMessageEventContent::text_plain(body),
     }
     .add_mentions(Mentions::with_user_ids(ids));
-    room.send(content).await.mx()?;
-    Ok(())
+    send_raw_retry(room, "m.room.message", serde_json::to_value(&content)?).await
 }
 
 /// Annuncia in chat un file già caricato nella cartella della stanza.
 /// Per gli altri client Matrix resta un messaggio di testo leggibile.
 pub async fn send_file(room: &Room, file: &ChatFile) -> anyhow::Result<()> {
-    room.send_raw(
+    send_raw_retry(
+        room,
         "m.room.message",
         json!({
             "msgtype": "m.text",
@@ -506,8 +655,6 @@ pub async fn send_file(room: &Room, file: &ChatFile) -> anyhow::Result<()> {
         }),
     )
     .await
-    .mx()?;
-    Ok(())
 }
 
 pub async fn send_post(
@@ -516,22 +663,21 @@ pub async fn send_post(
     body: &str,
     files: &[ChatFile],
 ) -> anyhow::Result<()> {
-    room.send_raw(
+    send_raw_retry(
+        room,
         BOARD_POST_EVENT_TYPE,
         json!({ "title": title, "body": body, "files": files }),
     )
     .await
-    .mx()?;
-    Ok(())
 }
 
 pub async fn send_comment(room: &Room, post_id: &str, body: &str) -> anyhow::Result<()> {
-    room.send_raw(
+    send_raw_retry(
+        room,
         BOARD_COMMENT_EVENT_TYPE,
         json!({ "body": body, "m.relates_to": { "rel_type": "it.faxmachine.comment", "event_id": post_id } }),
     )
-    .await.mx()?;
-    Ok(())
+    .await
 }
 
 pub async fn members(room: &Room) -> anyhow::Result<Vec<MemberInfo>> {
@@ -566,4 +712,108 @@ pub async fn invite(room: &Room, user_id: &str) -> anyhow::Result<()> {
 pub async fn kick(room: &Room, user_id: &str) -> anyhow::Result<()> {
     room.kick_user(&UserId::parse(user_id)?, None).await.mx()?;
     Ok(())
+}
+
+// ---------------- account ----------------
+
+/// Sessione (dispositivo) dell'account.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub name: Option<String>,
+    pub last_seen_ip: Option<String>,
+    pub last_seen_ts: Option<u64>,
+    /// È la sessione di questo client.
+    pub current: bool,
+}
+
+/// Nome visualizzato dell'utente corrente.
+pub async fn display_name(client: &Client) -> anyhow::Result<Option<String>> {
+    client.account().get_display_name().await.mx()
+}
+
+pub async fn set_display_name(client: &Client, name: &str) -> anyhow::Result<()> {
+    let name = name.trim();
+    client
+        .account()
+        .set_display_name((!name.is_empty()).then_some(name))
+        .await
+        .mx()
+}
+
+/// Dati di autenticazione con password per le richieste UIA (User-Interactive Auth).
+fn password_auth(client: &Client, password: &str, session: Option<String>) -> uiaa::AuthData {
+    let user = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    let mut p = uiaa::Password::new(
+        uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(user)),
+        password.to_string(),
+    );
+    p.session = session;
+    uiaa::AuthData::Password(p)
+}
+
+/// Cambia la password. Il server chiude le altre sessioni; questa resta attiva.
+pub async fn change_password(client: &Client, current: &str, new: &str) -> anyhow::Result<()> {
+    let account = client.account();
+    // La prima richiesta senza autenticazione serve solo a ottenere la sessione UIA.
+    let session = match account.change_password(new, None).await {
+        Ok(_) => return Ok(()),
+        Err(e) => match e.as_uiaa_response() {
+            Some(info) => info.session.clone(),
+            None => return Err(anyhow::anyhow!("{e}")),
+        },
+    };
+    match account
+        .change_password(new, Some(password_auth(client, current, session)))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.as_uiaa_response().is_some() => anyhow::bail!("password attuale errata"),
+        Err(e) => Err(anyhow::anyhow!("{e}")),
+    }
+}
+
+/// Sessioni attive dell'account, la corrente per prima e poi dalla più recente.
+pub async fn devices(client: &Client) -> anyhow::Result<Vec<DeviceInfo>> {
+    let mine = client.device_id().map(|d| d.to_string());
+    let mut out: Vec<DeviceInfo> = client
+        .devices()
+        .await
+        .mx()?
+        .devices
+        .into_iter()
+        .map(|d| DeviceInfo {
+            current: Some(d.device_id.to_string()) == mine,
+            device_id: d.device_id.to_string(),
+            name: d.display_name,
+            last_seen_ip: d.last_seen_ip,
+            last_seen_ts: d.last_seen_ts.map(|t| u64::from(t.0)),
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.current
+            .cmp(&a.current)
+            .then(b.last_seen_ts.cmp(&a.last_seen_ts))
+    });
+    Ok(out)
+}
+
+/// Chiude un'altra sessione dell'account (richiede la password).
+pub async fn delete_device(client: &Client, device_id: &str, password: &str) -> anyhow::Result<()> {
+    let ids = [OwnedDeviceId::from(device_id)];
+    let session = match client.delete_devices(&ids, None).await {
+        Ok(_) => return Ok(()),
+        Err(e) => match e.as_uiaa_response() {
+            Some(info) => info.session.clone(),
+            None => return Err(anyhow::anyhow!("{e}")),
+        },
+    };
+    match client
+        .delete_devices(&ids, Some(password_auth(client, password, session)))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.as_uiaa_response().is_some() => anyhow::bail!("password errata"),
+        Err(e) => Err(anyhow::anyhow!("{e}")),
+    }
 }

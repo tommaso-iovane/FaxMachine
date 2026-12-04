@@ -4,7 +4,65 @@ Diario delle decisioni, dello stato e delle lezioni apprese. Va **aggiornato a f
 sessione di lavoro** (vedi `AGENTS.md`). Le voci più recenti vanno in cima a ogni sezione;
 le date sono assolute (AAAA-MM-GG).
 
-## Stato attuale (aggiornato 2026-12-03)
+## Stato attuale (aggiornato 2026-12-04)
+
+- **Chiamate native sul desktop Linux** (2026-12-04, `crates/app/src/rtc/`, vedi
+  «Decisioni»). Provato nell'app desktop (build debug, GNOME Wayland con
+  `GDK_BACKEND=x11`) contro LiveKit locale, con un secondo partecipante finto (programma
+  Rust con video a barre e tono):
+  - ingresso dalla lobby, con camera accesa o spenta;
+  - microfono pubblicato e ricevuto dall'altro;
+  - video remoto nel riquadro (`<img>` MJPEG) con i colori giusti, bordo di chi parla;
+  - camera 1280×720 a 30 fps ricevuta dall'altro, con anteprima locale;
+  - silenzia (arriva come `muted`), mano alzata propria e altrui;
+  - uscita: tracce tolte e camera rilasciata (`fuser /dev/video*` vuoto);
+  - in Impostazioni l'elenco di microfoni, camere e uscite viene dal motore nativo.
+  **Non provati**: condivisione schermo (serve un clic nel selettore del portale), audio
+  sentito davvero dalle casse, cambio dispositivo durante la chiamata, prova del microfono
+  in Impostazioni (parte senza errori, ma il vu-meter non si è mosso: forse stanza
+  silenziosa), build release/`.deb`, X11 puro.
+
+- **Connessioni lente e banda** (2026-12-04), vedi «Decisioni». Provato nella web app
+  (build `wasm-release`) con un fetch finto che fa fallire `/sync`: compare la pillola
+  «Connessione assente, riprovo…», un messaggio inviato intanto da un altro client arriva
+  da solo ~8 s dopo il ritorno della rete. Prima, sul web, la sync si fermava per sempre al
+  primo errore. Provati via curl: URL inline identico tra due richieste con
+  `Cache-Control: private, max-age=3600, immutable` da RustFS, gzip sulle API, Caddyfile
+  validi (`caddy validate`). Wasm: 18,1 → 10,3 MB (gzip 5,0 → 3,8 MB, zstd 2,8 MB).
+  **Non provati**: anteprime delle immagini (upload reale dalla UI), ripristino della bozza
+  dopo un invio fallito, simulcast della condivisione schermo, desktop e mobile.
+
+- **Pagina Impostazioni utente** (2026-12-04, `ui/settings.rs`, `View::Settings`): si apre
+  dalla card utente in fondo alla sidebar (nome o rotella). Contiene:
+  - profilo: nome visualizzato Matrix (`Store::display_name`, caricato in `start`);
+  - aspetto: Chiaro/Scuro/Sistema (`faxTheme.mode()/set()`; `Store::dark` sostituisce il
+    signal locale della shell);
+  - chiamate: microfono, camera, uscita audio (solo se c'è `setSinkId`), volume, riduzione
+    rumore/eco/guadagno, prova microfono con vu-meter, prova audio, mic/camera all'ingresso
+    (usati come default dalla lobby);
+  - password e sessioni attive (vedi «Decisioni»); logout.
+  Compila su nativo, desktop e wasm con clippy pulito (verificato su una copia del
+  workspace: in quel momento `store.rs` dell'altra sessione non compilava). Provato via
+  curl il flusso UIA di Continuwuity per chiudere una sessione. **Non ancora provato a
+  vista nell'app**, né il cambio dispositivo durante una chiamata.
+
+- **Media in chat/bacheca senza salti di layout** (2026-12-04): immagini e video stanno in
+  un riquadro `.media-frame` a dimensione fissa, con skeleton finché l'URL non arriva.
+  Provato nella web app (build release) su «Progetto Test»: dal primo frame lo skeleton
+  ha già la dimensione finale. Non provati: un upload nuovo dalla UI con `w`/`h`
+  (coperto solo dal test unitario) e la bacheca con allegati media.
+
+- **Niente flash all'avvio** (2026-12-04): main.css e tema sono nell'`<head>` prima del
+  primo frame. Prima, per un istante, si vedeva una pagina nera col logo senza stile.
+  Verificato che `dx build --platform web` scrive i tag nell'index.html. Compila su
+  nativo, desktop e wasm, clippy pulito. **Non provato a vista** sul desktop.
+
+- **Cambio stanza istantaneo** (2026-12-04): cache e precaricamento delle cronologie
+  più skeleton (vedi «Decisioni»). Provato nella web app (build release) in Chrome:
+  - con la cache il contenuto compare in 1-2 frame (~15-20 ms), anche alla prima visita;
+  - con le richieste `/messages` rallentate ad arte si vedono gli skeleton di stanza
+    (prima sync), di chat e di bacheca, e poi il contenuto vero.
+  Compila su nativo e wasm, clippy pulito. Non provato su desktop e mobile.
 
 - Scheletro completo funzionante: workspace `shared` + `server` + `app`, deploy docker compose.
 - Provato end-to-end in locale (web app in Chrome + API via curl), tutto OK:
@@ -21,7 +79,7 @@ le date sono assolute (AAAA-MM-GG).
     tracce canvas).
 - **Non ancora verificato**:
   - pulsanti camera, microfono e schermo dalla UI con dispositivi reali;
-  - avvio dell'app desktop Linux (la build ora riesce: `.deb` prodotto da `scripts/build.sh linux`, 2026-12-03);
+  - il `.deb` installato (la build debug con `dx build --platform desktop` parte e funziona, 2026-12-04);
   - build mobile;
   - stanze E2EE;
   - download cliccato dalla UI (provato solo via curl).
@@ -70,6 +128,115 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+
+- **2026-12-04 — Chiamate native sul desktop Linux** (richiesta dell'utente, invece di
+  aprire la chiamata nel browser):
+  - Il media passa dal crate `livekit` 0.12 (libwebrtc precompilata da `webrtc-sys`) e non
+    da `livekit-client` nella webview. Vale solo con `cfg(all(feature = "desktop",
+    target_os = "linux"))`; web, mobile e gli altri desktop non cambiano.
+  - Il motore (`rtc/mod.rs`) è un attore in un thread con un suo runtime tokio. Riceve
+    comandi da un canale e pubblica `MediaState` su un `watch`, così l'API funziona da
+    qualsiasi executor. La UI passa dal modulo `ui::call::backend`, che sceglie tra JS e
+    nativo.
+  - Audio: `PlatformAudio` (ADM di libwebrtc su PulseAudio/ALSA, con riproduzione
+    automatica dei remoti e AEC/NS/AGC). Il volume di uscita non è applicato in nativo.
+  - Camera: V4L2 (crate `v4l`), MJPEG 1280×720 decodificato con `zune-jpeg`, altrimenti
+    YUYV 640×480. Nell'anteprima locale va il JPEG della camera così com'è.
+  - Schermo: `DesktopCapturer` di libwebrtc. Su Wayland usa il portale xdg + PipeWire e la
+    traccia si pubblica solo al primo fotogramma, così annullare il selettore non pubblica
+    nulla. **Niente** feature `glib-main-loop`: le risposte D-Bus del portale girano già
+    nel loop GTK dell'app.
+  - Video alla webview: un server HTTP su `127.0.0.1:<porta casuale>` con un segreto
+    nell'URL serve un flusso MJPEG (`multipart/x-mixed-replace`) per traccia, mostrato in
+    un `<img class="tile-img">`. Si codifica solo se qualcuno guarda, a 20 fps al massimo
+    (10 per gli schermi). `call.js` ha la modalità `nativeState(st)`, in cui `people()`
+    normalizza i partecipanti dei due motori. Griglia, pin e mani alzate restano in JS.
+  - Gli id dei dispositivi audio in nativo sono i **nomi** (gli indici cambiano), le camere
+    il percorso `/dev/videoN`. Le preferenze restano in localStorage (`faxCall.prefs`).
+  - Solo build debug: `FAX_DEV_SCRIPT=<file.js>` esegue il file nella webview a ogni modifica
+    e stampa il risultato su stderr (`main.rs::dev_script`). Su Wayland è l'unico modo per
+    pilotare l'app desktop nei test.
+
+- **2026-12-04 — Reti lente e consumo di banda** (richiesta dell'utente):
+  - **Sync** (`matrix::run_sync`): loop proprio con `sync_once`, timeout 30 s + 25 s di
+    margine, attesa crescente 1→20 s; esce solo con `M_UNKNOWN_TOKEN`. Emette
+    `AppEvent::Online(bool)` (pillola in `Shell`) e `AppEvent::Gap(room)` se la timeline è
+    `limited`. Filtro caricato una volta (`fax-machine-sync-v1`): niente presenza né
+    effimeri (digitazione, ricevute: l'app non li mostra), `limit` 20. Le stanze dello store
+    locale si mostrano prima della prima sync.
+  - **Cronologie**: `Store::ensure_history` scarica solo se la coppia non è in cache o è in
+    `stale` (buco nella sync o errore). Prima Chat e Bacheca riscaricavano 100/500 eventi a
+    ogni apertura. Il precaricamento salta con rete lenta/risparmio dati
+    (`net::constrained`, solo web) o offline. `load_history` ha un timeout di 45 s.
+  - **Invii**: `send_raw_retry` riprova fino a 4 volte con lo stesso transaction id (su
+    wasm matrix-sdk non riprova). In chat un invio fallito rimette il testo nel composer.
+  - **API backend**: timeout di 30 s, GET e PUT su S3 riprovati sugli errori di rete; sul
+    nativo connect 15 s / read 60 s, senza timeout totale per gli upload grandi. Il login
+    al backend non blocca più l'avvio (`start` lo fa in sottofondo).
+  - **Media**: `ChatFile.thumb` = anteprima WebP/JPEG con lato massimo 1024 px, creata con il
+    canvas della webview (`thumb.rs`) per le immagini >200 KB o >1024 px. Sta in
+    `<cartella>/.thumbs/` (le voci che iniziano con `.` sono nascoste nella scheda File). Il
+    clic apre l'originale. Gli URL inline sono firmati dall'inizio dell'ora corrente
+    (validi 1-2 h) con `response-cache-control` fisso, quindi lo stesso file ha lo stesso
+    URL e il browser lo prende dalla cache. Il client li tiene in `Store::media_urls` fino
+    alla scadenza.
+  - **Compressione**: `encode zstd gzip` in entrambi i Caddyfile (sync, API, wasm) e
+    `CompressionLayer` gzip in axum. Gli asset `-dxh<hash>` hanno cache `immutable` per un
+    anno, index.html `no-cache`.
+  - **Wasm**: profilo `wasm-release` (`opt-level="z"`, LTO fat, 1 codegen unit, niente
+    debuginfo) e `--debug-symbols false`, usati da `scripts/build.sh web`.
+  - **Chiamate**: aggiunto il simulcast della condivisione schermo (strato 720p5). Erano già
+    attivi `adaptiveStream` e `dynacast`.
+
+- **2026-12-04 — Impostazioni utente** (richiesta dell'utente):
+  - password e chiusura sessioni usano la UIA Matrix (`matrix::change_password`,
+    `delete_device`): prima richiesta senza `auth` per la `session`, poi
+    `m.login.password`. Una seconda risposta UIA vuol dire password errata.
+    Continuwuity risponde `"params": null`, che ruma accetta.
+  - Cambiando password il server chiude le altre sessioni (`logout_devices` di default).
+  - Le preferenze delle chiamate sono per dispositivo, in localStorage
+    `fax-call-prefs`, gestite da `call.js` (`faxCall.prefs/setPrefs/devices/
+    startMicTest/stopMicTest/testSpeaker`). `join` le passa a `LK.Room`
+    (`audioCaptureDefaults`, `videoCaptureDefaults`, `audioOutput`); `setPrefs` in chiamata
+    usa `switchActiveDevice` e `restartTrack`.
+  - Il tema resta per dispositivo (localStorage `fax-theme`); «Sistema» toglie la chiave.
+
+- **2026-12-04 — Dimensioni delle immagini in `ChatFile`** (`w`, `h`, opzionali): lette
+  all'upload dall'intestazione con il crate `imagesize` (nessuna decodifica, va anche su
+  wasm) in `ChatFile::new`. Il riquadro usa `aspect-ratio: w / h` e una larghezza che non
+  ingrandisce l'immagine e non supera l'altezza massima. Senza dimensioni (messaggi vecchi,
+  video) il riquadro è 4:3 per le immagini e 16:9 per i video, con `object-fit: contain`.
+
+- **2026-12-04 — Cronologie in cache e precaricate** (richiesta dell'utente: il cambio
+  stanza era lento):
+  - `Store::load_history(room, History::Chat|Board)` scarica la cronologia e segna la
+    coppia in `Store::loaded`;
+  - `inflight`, letto solo con `peek`, scarta le richieste doppie;
+  - dopo ogni `RoomsChanged` un task `spawn_forever` precarica, una alla volta, chat e
+    bacheca (niente bacheca nei DM) di ogni stanza nuova, partendo da quella aperta;
+  - `Chat` e `Board` mostrano subito la cache e la riaggiornano in silenzio al montaggio
+    (`spawn_forever`, così cambiare stanza a metà non lascia la chiave in `inflight`);
+  - finché la coppia non è in `loaded` si vede uno skeleton (`ChatSkeleton`,
+    `.board-skeleton`); prima della prima sync `RoomView` mostra `.room-skeleton`;
+  - gli skeleton compaiono dopo 120 ms, così un caricamento veloce non lampeggia;
+  - un errore di caricamento segna comunque la coppia come caricata, così lo skeleton
+    non resta per sempre;
+  - la cache è solo in memoria e si svuota al logout.
+
+- **2026-12-04 — Barra del titolo personalizzata nel desktop** (richiesta dell'utente):
+  - Linux e Windows: finestra `with_decorations(false)` (`desktop_config` in `main.rs`);
+    `ui/titlebar.rs` gestisce trascinamento, doppio clic per massimizzare e i pulsanti
+    riduci/massimizza/chiudi. Il ridimensionamento dai bordi lo fa già tao per le finestre
+    senza bordi.
+  - macOS: barra nativa trasparente + `fullsize_content_view`; restano i semafori e il
+    menu globale (senza, Cmd+C/V non funzionano). La barra lascia 78px a sinistra.
+  - Con le decorazioni spente dioxus toglie da solo il menu di default.
+  - La barra mostra la stanza aperta e la pillola «In chiamata». L'altezza è nella
+    variabile CSS `--titlebar-h` su `.app-root.framed`, usata da `.shell` e `.login`.
+  Provato su Linux (X11 via `GDK_BACKEND=x11`, screenshot con `import -window`): niente
+  barra di sistema, quella nuova si vede bene in tema scuro. Non provati:
+  - i clic su pulsanti, trascinamento e ridimensionamento;
+  - Wayland nativo, Windows e macOS.
 
 - **2026-12-03 — `scripts/build.sh`** (richiesta dell'utente): build di rilascio per
   `all|linux|windows|mac|android|ios|web`, con un menu se lanciato senza argomenti.
@@ -207,6 +374,51 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Lezioni apprese / insidie
 
+- **Panic «keyed siblings must each have a unique key» su desktop Linux** (2026-12-04):
+  le `<option>` dei dispositivi in Impostazioni hanno `key: d.id`, e `enumerateDevices`
+  di WebKitGTK può restituire lo stesso `deviceId` più volte. I doppioni ora si tolgono
+  in `call.js` (`devices`) e in `settings.rs` (`load_devices`). In Dioxus le chiavi
+  duplicate fanno panico (in debug), non sono un semplice avviso: le liste con chiavi
+  che vengono da fuori vanno deduplicate. La causa è dedotta dal codice e dal messaggio
+  (6 elementi, 3 chiavi): il panico non è stato riprodotto. Gli avvisi «Copy Value
+  created in ScopeId(3, "root")» sullo `Store` sono innocui, perché lo scope `App` vive
+  quanto il programma.
+
+- **matrix-sdk su wasm non riprova e non ha timeout** (2026-12-04): `http_client/wasm.rs`
+  ignora `RequestConfig`. In più `sync_with_callback` termina al primo `Err`, anche sul
+  nativo dopo pochi tentativi. Per le richieste lunghe usare `matrix_sdk::timeout::timeout`
+  e `matrix_sdk::sleep::sleep`, che funzionano su entrambi i target.
+- **URL presigned e cache del browser** (2026-12-04): ogni parametro firmato fa parte
+  dell'URL. Un `response-cache-control` con `max-age` variabile cambiava l'URL a ogni
+  secondo: deve essere un valore fisso.
+- **Simulare la rete assente nel web**: copiare `index.html` in `flaky.html` con uno script
+  in testa che fa fallire `window.fetch` per gli URL `/sync` quando `window.__failSync` è
+  vero. La pillola compare dopo la fine della long-poll in corso (fino a ~30 s).
+
+- **Larghezze in % dentro le bolle della chat** (2026-12-04): la bolla si adatta al
+  contenuto, quindi `width: min(28rem, 100%)` collassa (~170 px). Usare una larghezza
+  fissa con `max-width: 100%`.
+
+- (2026-12-04) `document::Stylesheet`/`Script` nel componente si caricano solo dopo il
+  primo render, quindi si vede un frame senza CSS. Rimedio:
+  - web: `AssetOptions::css()/js().with_static_head(true)`;
+  - desktop: `Config::with_custom_head`, con theme.js inline (`include_str!`).
+  `dx` non garantisce l'ordine dei tag statici, quindi call.css (che sovrascrive
+  main.css) resta nel componente su web.
+
+- **Web: dopo un ricaricamento a volte la prima sync tarda 10-15 s** (2026-12-04),
+  osservato navigando via da una pagina con richieste ancora appese. Probabilmente è il
+  lock dello store IndexedDB di matrix-sdk tenuto dalla pagina precedente. Non è
+  indagato; non dipende dalla cache delle cronologie, che parte solo dopo la sync.
+- **Per vedere gli stati di caricamento in locale** (2026-12-04): copiare `index.html`
+  della build in `slow.html`, con uno script in testa che ritarda `window.fetch` per gli
+  URL `/messages`. In locale il caricamento è troppo veloce per vederli.
+
+- **Screenshot dell'app desktop su GNOME Wayland** (2026-12-04): il portale nega lo
+  screenshot e `import -window root` non funziona. Si avvia l'app con `GDK_BACKEND=x11`,
+  si trova l'id con `xwininfo -root -tree | grep '"Fax Machine"'` e si usa
+  `import -window <id> shot.png`.
+
 - **Chiamate nel desktop Linux: «LiveKit doesn't seem to be supported on this browser»**
   (2026-12-04). Le cause sono due:
   - WebKitGTK tiene spento WebRTC e nega i permessi media che nessuno gestisce, e wry non
@@ -218,8 +430,25 @@ le date sono assolute (AAAA-MM-GG).
   Verificato con una webview WebKit2 4.1 di prova: senza il setting non ci sono API
   media; con il setting arrivano `getUserMedia`/`getDisplayMedia` ma non
   `RTCPeerConnection` (manca `nice`).
-  Non ancora provati nell'app: la chiamata dopo l'installazione di `gstreamer1.0-nice` e
-  la condivisione schermo (portale xdg).
+  **Correzione 2026-12-04: la diagnosi su `nice` era sbagliata.** Con `gstreamer1.0-nice`,
+  `-plugins-bad` (`webrtc`, `dtls`, `srtp`) installati, `RTCPeerConnection` resta
+  `undefined` (sonda gjs + WebKit2 4.1 con `enable-webrtc`). La WebKitGTK di Ubuntu 26.04
+  (2.52.6, sia 4.1 sia 6.0) è **compilata senza WebRTC**: non linka `libgstwebrtc-1.0` né
+  `libgstsdp-1.0` e non contiene `webrtcbin`. Nessun pacchetto lo risolve. Per controllare
+  un'altra distro: `ldd $(readlink -f /usr/lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so.0) | grep gstwebrtc`.
+  Risolto con le chiamate native (`src/rtc`, vedi «Decisioni»). Tolti `nice` e
+  `-plugins-bad` dalle `depends` del `.deb`.
+
+- **`/tmp` è un tmpfs da 16 GB quasi pieno** (2026-12-04): una build Rust con libwebrtc nello
+  scratchpad fallisce con «No space left on device». Usare `CARGO_TARGET_DIR` su disco
+  (es. `~/.cache/...`).
+- **`pkill -f <percorso>` uccide anche la shell che lo lancia** se il percorso compare nella
+  riga di comando. Per chiudere l'app usare `kill $(pgrep -x fax-machine)`.
+- **Camera in build debug a ~6 fps** (2026-12-04): `zune-jpeg` senza ottimizzazioni ci
+  mette ~150 ms per fotogramma 720p. Ora `[profile.dev.package.zune-jpeg]` ecc. hanno
+  `opt-level = 3` e si arriva a 30 fps.
+- **Un'app chiusa senza «Esci» lascia un partecipante fantasma** in LiveKit finché il server
+  non lo scarta (decine di secondi): nella griglia compare un riquadro in più.
 
 - **AppImage: `linuxdeploy` si blocca sui symlink rotti nel `PATH`** (2026-12-03): sulla
   macchina di sviluppo `/usr/local/bin/kitty -> kitty` (punta a se stesso) dà «Too many
@@ -299,9 +528,6 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Da fare / idee
 
-- [ ] Primo commit.
-- [ ] Verificare il redesign su desktop e mobile (provato solo sul web) e il tema scuro
-      nella webview.
 - [ ] Prova reale di camera e condivisione schermo dalla UI con due browser.
 - [ ] Chiamate: provare microfono e camera reali, il bordo di chi parla e il layout mobile.
       Idee:
@@ -310,12 +536,17 @@ le date sono assolute (AAAA-MM-GG).
       - suoni di entrata e uscita;
       - indicatore «chiamata attiva» nella lista stanze, con polling o webhook LiveKit;
       - reazioni emoji.
-- [ ] Media nativi con il crate `livekit` (Rust) per Linux desktop, Android e iOS, dove la
+- [ ] Media nativi con il crate `livekit` (Rust) anche per Android e iOS, dove la
       webview non supporta bene WebRTC o `getDisplayMedia`.
 - [ ] Eventi MatrixRTC (`org.matrix.msc3401.call.member`) per interoperare con Element Call.
 - [ ] Parsing delle risposte `!admin` più robusto (oggi è euristico, in
       `crates/server/src/homeserver.rs`).
 - [ ] Notifiche push, paginazione infinita della chat, verifica dei dispositivi E2EE.
+- [ ] Reti lente, passi successivi: cache delle cronologie su disco/IndexedDB (oggi ogni
+      avvio le riscarica), coda di invio con eco locale (`SendQueue` di matrix-sdk), upload
+      multipart riprendibili per i file grandi, livekit-client ospitato in locale con
+      versione fissa (oggi `@2` da jsDelivr), cancellare `.thumbs/` insieme al file.
 - [ ] Chat: possibili aggiunte: syntax highlighting, `@room`, notifica delle menzioni,
       anteprime file nella tab File.
 - [ ] `Dockerfile` per il client web e pipeline CI.
+- [ ] Ottimizzazione condivisione schermo. Al momento pochi fps anche con buona connessione

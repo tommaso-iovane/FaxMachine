@@ -1,5 +1,5 @@
 //! Stato globale della UI (signals) alimentato dai task Matrix.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dioxus::{
     core::{Task, spawn_forever},
@@ -10,7 +10,7 @@ use matrix_sdk::Client;
 
 use crate::{
     api::Api,
-    matrix::{self, AppEvent, RoomInfo, TimelineItem},
+    matrix::{self, AppEvent, BOARD_COMMENT_EVENT_TYPE, RoomInfo, TimelineItem},
     ui::call::CallSession,
 };
 
@@ -18,6 +18,30 @@ use crate::{
 pub enum View {
     Rooms,
     Admin,
+    Settings,
+}
+
+/// Parte della cronologia di una stanza caricata (e tenuta in cache) dal client.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum History {
+    Chat,
+    Board,
+}
+
+impl History {
+    fn types(self) -> &'static [&'static str] {
+        match self {
+            History::Chat => &["m.room.message"],
+            History::Board => &[shared::BOARD_POST_EVENT_TYPE, BOARD_COMMENT_EVENT_TYPE],
+        }
+    }
+
+    fn limit(self) -> u32 {
+        match self {
+            History::Chat => 100,
+            History::Board => 500,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -26,6 +50,18 @@ pub struct Store {
     pub api: Signal<Option<Api>>,
     pub rooms: Signal<Vec<RoomInfo>>,
     pub timelines: Signal<HashMap<String, Vec<TimelineItem>>>,
+    /// Cronologie già caricate: cambiando stanza si mostrano subito dalla cache.
+    pub loaded: Signal<HashSet<(String, History)>>,
+    /// Caricamenti in corso (si legge solo con `peek`, non guida il rendering).
+    inflight: Signal<HashSet<(String, History)>>,
+    /// Cronologie in cache con un buco (la sync ha saltato eventi): si ricaricano
+    /// alla prossima apertura. Solo `peek`.
+    stale: Signal<HashSet<(String, History)>>,
+    /// URL presigned dei media già ottenuti, con la scadenza (ms). Riusare lo stesso URL
+    /// permette al browser di servire il file dalla cache invece di riscaricarlo.
+    media_urls: Signal<HashMap<(String, String), (String, u64)>>,
+    /// La sync raggiunge il server. Falso durante un'interruzione di rete.
+    pub online: Signal<bool>,
     pub selected: Signal<Option<String>>,
     pub view: Signal<View>,
     pub error: Signal<Option<String>>,
@@ -33,6 +69,10 @@ pub struct Store {
     pub call: Signal<CallSession>,
     /// Richiesta di aprire la scheda «Chiamata» della stanza selezionata.
     pub call_focus: Signal<bool>,
+    /// Nome visualizzato dell'utente corrente (profilo Matrix).
+    pub display_name: Signal<Option<String>>,
+    /// Tema scuro attivo (specchio di `window.faxTheme`).
+    pub dark: Signal<bool>,
     tasks: Signal<Vec<Task>>,
 }
 
@@ -43,11 +83,18 @@ impl Store {
             api: Signal::new(None),
             rooms: Signal::new(Vec::new()),
             timelines: Signal::new(HashMap::new()),
+            loaded: Signal::new(HashSet::new()),
+            inflight: Signal::new(HashSet::new()),
+            stale: Signal::new(HashSet::new()),
+            media_urls: Signal::new(HashMap::new()),
+            online: Signal::new(true),
             selected: Signal::new(None),
             view: Signal::new(View::Rooms),
             error: Signal::new(None),
             call: Signal::new(CallSession::default()),
             call_focus: Signal::new(false),
+            display_name: Signal::new(None),
+            dark: Signal::new(false),
             tasks: Signal::new(Vec::new()),
         }
     }
@@ -82,6 +129,78 @@ impl Store {
         self.api.peek().as_ref().and_then(|a| a.service_user_id())
     }
 
+    /// La cronologia `kind` della stanza è già in cache?
+    pub fn is_loaded(&self, room_id: &str, kind: History) -> bool {
+        self.loaded.read().contains(&(room_id.to_string(), kind))
+    }
+
+    /// Carica la cronologia solo se non è in cache o se ha un buco: gli eventi nuovi
+    /// arrivano già con la sync, riscaricarla a ogni apertura sprecherebbe banda.
+    pub async fn ensure_history(self, room_id: String, kind: History) {
+        let key = (room_id.clone(), kind);
+        if !self.loaded.peek().contains(&key) || self.stale.peek().contains(&key) {
+            self.load_history(room_id, kind).await;
+        }
+    }
+
+    /// URL presigned (inline) di un file della stanza, dalla cache se ancora valido.
+    /// `fresh` ignora la cache (es. il media ha dato errore).
+    pub async fn media_url(mut self, room_id: &str, path: &str, fresh: bool) -> Option<String> {
+        let key = (room_id.to_string(), path.to_string());
+        let now = crate::net::now_ms();
+        if !fresh
+            && let Some((url, exp)) = self.media_urls.peek().get(&key)
+            && *exp > now
+        {
+            return Some(url.clone());
+        }
+        let (url, ttl) = self
+            .api()
+            .download_url_ttl(room_id, path, true)
+            .await
+            .ok()?;
+        // Margine di un minuto: un URL che scade durante il download fallirebbe.
+        let exp = now + ttl.saturating_sub(60) * 1000;
+        self.media_urls.write().insert(key, (url.clone(), exp));
+        Some(url)
+    }
+
+    /// Carica (o aggiorna) la cronologia `kind` della stanza e la segna come in cache.
+    /// Le richieste doppie per la stessa stanza mentre una è in corso vengono ignorate.
+    pub async fn load_history(mut self, room_id: String, kind: History) {
+        let key = (room_id.clone(), kind);
+        if !self.inflight.write().insert(key.clone()) {
+            return;
+        }
+        let Some(client) = self.client.peek().clone() else {
+            self.inflight.write().remove(&key);
+            return;
+        };
+        let res = match matrix::room(&client, &room_id) {
+            Ok(room) => matrix::load_history(&room, kind.types(), kind.limit()).await,
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(items) => {
+                self.push_items(items);
+                self.stale.write().remove(&key);
+            }
+            Err(e) => {
+                // Si riprova alla prossima apertura o quando torna la rete. Senza rete
+                // l'errore non si mostra: lo dice già l'indicatore di connessione.
+                self.stale.write().insert(key.clone());
+                if *self.online.peek() {
+                    self.set_error(format!("{e:#}"));
+                }
+            }
+        }
+        self.inflight.write().remove(&key);
+        // Anche in caso di errore: lo skeleton non deve restare per sempre.
+        if !self.loaded.peek().contains(&key) {
+            self.loaded.write().insert(key);
+        }
+    }
+
     /// Apre (o crea) il messaggio diretto con `user_id` e lo seleziona.
     pub async fn open_dm(mut self, user_id: &str) -> bool {
         let bot = self.bot();
@@ -99,11 +218,7 @@ impl Store {
     /// Avvia sessione backend, sync Matrix e il ricevitore degli eventi.
     pub async fn start(mut self, client: Client, api_url: &str) {
         let api = Api::new(api_url, client.clone());
-        if let Err(e) = api.login().await {
-            // Il backend non è indispensabile per chat/bacheca: segnala e prosegui.
-            self.set_error(format!("Backend non raggiungibile: {e:#}"));
-        }
-        self.api.set(Some(api));
+        self.api.set(Some(api.clone()));
         // Riapre l'ultima stanza visitata, se l'utente ne fa ancora parte (una stanza
         // non ancora nello store locale, es. dopo un login nuovo, arriva con la sync).
         if let Some(uid) = client.user_id()
@@ -121,12 +236,48 @@ impl Store {
             }
         }
         self.client.set(Some(client.clone()));
+        let profile_client = client.clone();
+        spawn_forever(async move {
+            if let Ok(name) = matrix::display_name(&profile_client).await {
+                self.display_name.set(name);
+            }
+        });
 
         let (tx, mut rx) = mpsc::unbounded::<AppEvent>();
+        // Sessione col backend in sottofondo: con una rete lenta l'app non deve restare
+        // ferma ad aspettarla. Il backend non è indispensabile per chat e bacheca.
+        let login_tx = tx.clone();
+        spawn_forever(async move {
+            match api.login().await {
+                Ok(_) => {
+                    // Aggiorna chi legge `api` (es. il menu admin) e ricalcola le stanze,
+                    // che dipendono dal bot di servizio.
+                    self.api.write();
+                    let _ = login_tx.unbounded_send(AppEvent::RoomsChanged);
+                }
+                Err(e) => self.set_error(format!("Backend non raggiungibile: {e:#}")),
+            }
+        });
         let sync = spawn_forever(matrix::run_sync(client.clone(), tx));
+        // Precarica in sottofondo, una alla volta, la cronologia di ogni stanza in cui si
+        // entra: aprendola dopo, i messaggi sono già pronti.
+        let (pre_tx, mut pre_rx) = mpsc::unbounded::<(String, History)>();
+        let prefetch = spawn_forever(async move {
+            while let Some((rid, kind)) = pre_rx.next().await {
+                // Con una connessione lenta o il risparmio dati si carica solo ciò che
+                // l'utente apre davvero.
+                if crate::net::constrained() || !*self.online.peek() {
+                    continue;
+                }
+                if !self.loaded.peek().contains(&(rid.clone(), kind)) {
+                    self.load_history(rid, kind).await;
+                }
+            }
+        });
         let recv = spawn_forever(async move {
             // Inviti a messaggi diretti già accettati (in attesa che la sync lo confermi).
-            let mut joining = std::collections::HashSet::<String>::new();
+            let mut joining = HashSet::<String>::new();
+            let mut queued = HashSet::<String>::new();
             while let Some(ev) = rx.next().await {
                 match ev {
                     AppEvent::RoomsChanged => {
@@ -150,16 +301,59 @@ impl Store {
                                 });
                             }
                         }
+                        // Prima la stanza aperta, poi le altre.
+                        let selected = self.selected.peek().clone();
+                        let mut joined: Vec<_> = list.iter().filter(|r| !r.invited).collect();
+                        joined.sort_by_key(|r| Some(&r.room_id) != selected.as_ref());
+                        for r in joined {
+                            if queued.insert(r.room_id.clone()) {
+                                let _ = pre_tx.unbounded_send((r.room_id.clone(), History::Chat));
+                                if r.dm.is_none() {
+                                    let _ =
+                                        pre_tx.unbounded_send((r.room_id.clone(), History::Board));
+                                }
+                            }
+                        }
                         if *self.rooms.peek() != list {
                             self.rooms.set(list);
                         }
                     }
-                    AppEvent::Timeline(item) => self.push_items(vec![item]),
-                    AppEvent::SyncError(e) => self.set_error(format!("Sync interrotta: {e}")),
+                    AppEvent::Timeline(item) => self.push_items(vec![*item]),
+                    AppEvent::Online(v) => {
+                        self.online.set(v);
+                        // Tornata la rete: ricarica ciò che la stanza aperta non è riuscita
+                        // a scaricare.
+                        let open = self.selected.peek().clone();
+                        if v && let Some(rid) = open {
+                            for kind in [History::Chat, History::Board] {
+                                let key = (rid.clone(), kind);
+                                if self.stale.peek().contains(&key) {
+                                    spawn_forever(self.load_history(rid.clone(), kind));
+                                }
+                            }
+                        }
+                    }
+                    AppEvent::Gap(rid) => {
+                        let open = self.selected.peek().as_deref() == Some(rid.as_str());
+                        for kind in [History::Chat, History::Board] {
+                            let key = (rid.clone(), kind);
+                            if !self.loaded.peek().contains(&key) {
+                                continue;
+                            }
+                            if open {
+                                spawn_forever(self.load_history(rid.clone(), kind));
+                            } else {
+                                self.stale.write().insert(key);
+                            }
+                        }
+                    }
+                    AppEvent::SyncError(e) => {
+                        self.set_error(format!("Sessione non più valida, rifai l'accesso: {e}"))
+                    }
                 }
             }
         });
-        self.tasks.set(vec![sync, recv]);
+        self.tasks.set(vec![sync, recv, prefetch]);
     }
 
     pub async fn logout(mut self) {
@@ -175,7 +369,13 @@ impl Store {
         self.api.set(None);
         self.rooms.set(Vec::new());
         self.timelines.set(HashMap::new());
+        self.loaded.set(HashSet::new());
+        self.inflight.set(HashSet::new());
+        self.stale.set(HashSet::new());
+        self.media_urls.set(HashMap::new());
+        self.online.set(true);
         self.selected.set(None);
+        self.display_name.set(None);
         self.view.set(View::Rooms);
     }
 

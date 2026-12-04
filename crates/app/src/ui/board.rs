@@ -4,11 +4,10 @@
 //! Rispetto a Teams: anteprima del markdown prima di pubblicare, barra di formattazione
 //! con scorciatoie, trascinamento dei file, ricerca nei post e commenti compressi.
 use dioxus::{html::HasFileData, prelude::*};
-use shared::BOARD_POST_EVENT_TYPE;
 
 use crate::{
     markdown,
-    matrix::{self, BOARD_COMMENT_EVENT_TYPE, ChatFile, ItemKind, POSTS_FOLDER, TimelineItem},
+    matrix::{self, ChatFile, ItemKind, POSTS_FOLDER, TimelineItem},
     store::Store,
     ui::{
         EmptyState,
@@ -183,18 +182,12 @@ pub fn Board(room_id: String) -> Element {
     let mut composing = use_signal(|| false);
     let mut query = use_signal(String::new);
 
+    // Come in chat: dalla cache se c'è, aggiornata in silenzio.
     let rid = room_id.clone();
-    use_resource(move || {
-        let rid = rid.clone();
-        async move {
-            if let Some(room) = store.report(matrix::room(&store.client(), &rid)) {
-                let types = [BOARD_POST_EVENT_TYPE, BOARD_COMMENT_EVENT_TYPE];
-                if let Some(items) = store.report(matrix::load_history(&room, &types, 500).await) {
-                    store.push_items(items);
-                }
-            }
-        }
+    use_hook(move || {
+        dioxus::core::spawn_forever(store.ensure_history(rid, crate::store::History::Board))
     });
+    let loaded = store.is_loaded(&room_id, crate::store::History::Board);
 
     let items: Vec<TimelineItem> = store
         .timelines
@@ -251,7 +244,18 @@ pub fn Board(room_id: String) -> Element {
                     }
                 }
             }
-            if total == 0 && !composing() {
+            if !loaded && total == 0 {
+                div { class: "board-skeleton", aria_busy: "true",
+                    for i in 0..2 {
+                        div { key: "{i}", class: "card sk-post",
+                            div { class: "row", span { class: "skeleton circle sm" } span { class: "skeleton line", style: "width: 30%" } }
+                            span { class: "skeleton line", style: "width: 55%; height: 1rem" }
+                            span { class: "skeleton line", style: "width: 92%" }
+                            span { class: "skeleton line", style: "width: 78%" }
+                        }
+                    }
+                }
+            } else if total == 0 && !composing() {
                 EmptyState {
                     icon: "board",
                     title: "La bacheca è vuota",
@@ -312,10 +316,11 @@ fn PostComposer(room_id: String, on_close: EventHandler<()>) -> Element {
             for (i, f) in pending.into_iter().enumerate() {
                 let name = unique_name(&f.name, &taken);
                 let path = format!("{folder}{name}");
-                let size = f.bytes.len() as u64;
+                let mut cf =
+                    ChatFile::new(path.clone(), name.clone(), f.content_type.clone(), &f.bytes);
                 if store
                     .report(
-                        api.upload_file(&rid, &path, f.content_type.clone(), f.bytes)
+                        api.upload_file(&rid, &path, f.content_type.clone(), f.bytes.clone())
                             .await,
                     )
                     .is_none()
@@ -323,13 +328,9 @@ fn PostComposer(room_id: String, on_close: EventHandler<()>) -> Element {
                     busy.set(None);
                     return;
                 }
+                crate::thumb::attach(&api, &rid, &mut cf, &f.bytes).await;
                 taken.push(name.clone());
-                uploaded.push(ChatFile {
-                    path,
-                    name,
-                    size,
-                    mimetype: f.content_type,
-                });
+                uploaded.push(cf);
                 busy.set(Some((i + 1, busy().map_or(0, |b| b.1))));
             }
             let sent = match store.report(matrix::room(&store.client(), &rid)) {

@@ -1,5 +1,8 @@
 # matrix.<dominio>: homeserver, backend /api e client web
 matrix.{$DOMAIN}, matrix.{$DOMAIN}:8448 {
+	# Compressione (zstd/gzip) delle risposte testuali: le /sync di Matrix, le API JSON e
+	# il wasm del client web si riducono di 3-10 volte. Le immagini restano come sono.
+	encode zstd gzip
 	handle /_matrix/* {
 		reverse_proxy continuwuity:8008
 	}
@@ -11,6 +14,12 @@ matrix.{$DOMAIN}, matrix.{$DOMAIN}:8448 {
 	}
 	handle {
 		root * /srv/web
+		# Gli asset di dx hanno l'hash nel nome (`-dxh<hash>`): non cambiano mai, il
+		# browser li tiene in cache per sempre. index.html invece va sempre ricontrollato
+		# (risposta 304 senza corpo se non è cambiato).
+		@hashed path_regexp -dxh[0-9a-f]+\.
+		header @hashed Cache-Control "public, max-age=31536000, immutable"
+		header !@hashed Cache-Control "no-cache"
 		try_files {path} /index.html
 		file_server
 	}

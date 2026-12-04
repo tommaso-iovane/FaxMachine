@@ -58,6 +58,22 @@ pub fn RoomView(room_id: String) -> Element {
         .find(|r| r.room_id == room_id)
         .cloned();
     let Some(info) = info else {
+        // Prima sync non ancora arrivata (es. riapertura dell'ultima stanza all'avvio).
+        if store.rooms.read().is_empty() {
+            return rsx! {
+                div { class: "room room-skeleton", aria_busy: "true",
+                    header { class: "room-head",
+                        div { class: "room-title",
+                            span { class: "skeleton sq" }
+                            span { class: "skeleton line", style: "width: 9rem; height: 1rem" }
+                        }
+                    }
+                    div { class: "room-body flush", div { class: "chat", div { class: "messages",
+                        crate::ui::chat::ChatSkeleton {}
+                    } } }
+                }
+            };
+        }
         return rsx! {
             crate::ui::EmptyState { icon: "hash", title: "Stanza non disponibile",
                 text: "Potresti non farne più parte, oppure la sincronizzazione è ancora in corso." }

@@ -1,0 +1,43 @@
+# Gateway interno (HTTP, senza TLS) dietro un reverse proxy esterno: vedi
+# docker-compose.npm.yml. Il TLS e i certificati li gestisce il proxy esterno.
+{
+	auto_https off
+	admin off
+}
+
+:80 {
+	# Compressione (zstd/gzip) delle risposte testuali: le /sync di Matrix, le API JSON e
+	# il wasm del client web si riducono di 3-10 volte. Le immagini restano come sono.
+	encode zstd gzip
+	# Homeserver Matrix (client-server API e federazione su 443)
+	handle /_matrix/* {
+		reverse_proxy continuwuity:8008
+	}
+	handle /.well-known/matrix/* {
+		reverse_proxy continuwuity:8008
+	}
+	# Backend fax-server
+	handle /api/* {
+		reverse_proxy fax-server:8080
+	}
+	# S3 per le URL presigned (path-style). L'header Host resta quello pubblico,
+	# altrimenti la firma non torna.
+	handle /fax-machine/* {
+		reverse_proxy s3:9000
+	}
+	handle /fax-machine {
+		reverse_proxy s3:9000
+	}
+	# Client web (SPA)
+	handle {
+		root * /srv/web
+		# Gli asset di dx hanno l'hash nel nome (`-dxh<hash>`): non cambiano mai, il
+		# browser li tiene in cache per sempre. index.html invece va sempre ricontrollato
+		# (risposta 304 senza corpo se non è cambiato).
+		@hashed path_regexp -dxh[0-9a-f]+\.
+		header @hashed Cache-Control "public, max-age=31536000, immutable"
+		header !@hashed Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
+}
