@@ -1,0 +1,82 @@
+# Stack completo: homeserver Matrix (Continuwuity), SFU per le chiamate
+# (LiveKit), storage S3 (RustFS), backend fax-server e reverse proxy (Caddy).
+name: fax-machine
+
+services:
+  continuwuity:
+    image: forgejo.ellis.link/continuwuation/continuwuity:latest
+    command: /sbin/conduwuit
+    restart: unless-stopped
+    stdin_open: true   # console admin: `docker compose attach continuwuity`
+    tty: true
+    volumes:
+      - ./data/continuwuity:/var/lib/continuwuity
+    environment:
+      CONTINUWUITY_SERVER_NAME: ${DOMAIN}
+      CONTINUWUITY_DATABASE_PATH: /var/lib/continuwuity
+      CONTINUWUITY_ADDRESS: 0.0.0.0
+      CONTINUWUITY_PORT: 8008
+      # Nessuna registrazione libera: gli account li crea l'admin.
+      CONTINUWUITY_ALLOW_REGISTRATION: "false"
+      CONTINUWUITY_ADMIN_CONSOLE_AUTOMATIC: "true"
+      CONTINUWUITY_MAX_REQUEST_SIZE: 104857600
+      CONTINUWUITY_WELL_KNOWN__CLIENT: https://matrix.${DOMAIN}
+      CONTINUWUITY_WELL_KNOWN__SERVER: matrix.${DOMAIN}:443
+
+  livekit:
+    image: livekit/livekit-server:latest
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+    ports:
+      - "7881:7881/tcp"
+      - "50000-50100:50000-50100/udp"
+
+  s3:
+    image: rustfs/rustfs:latest
+    restart: unless-stopped
+    volumes:
+      - ./data/s3:/data
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
+
+  fax-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    restart: unless-stopped
+    depends_on: [continuwuity, s3]
+    environment:
+      RUST_LOG: info,server=debug
+      HOMESERVER_URL: http://continuwuity:8008
+      MATRIX_SERVER_NAME: ${DOMAIN}
+      BOT_USER: fax-bot
+      BOT_PASSWORD: ${BOT_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      S3_ENDPOINT: http://s3:9000
+      S3_PUBLIC_ENDPOINT: https://s3.${DOMAIN}
+      S3_BUCKET: fax-machine
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      LIVEKIT_URL: wss://rtc.${DOMAIN}
+      LIVEKIT_API_URL: http://livekit:7880
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "8448:8448"
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./web:/srv/web:ro          # build web dell'app (vedi README)
+      - ./data/caddy:/data

@@ -1,0 +1,6 @@
+/target
+/dist
+.env
+deploy/data/
+deploy/web/*
+!deploy/web/.gitkeep

@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# Build dei client Fax Machine per tutte le piattaforme.
+#
+# Uso:
+#   scripts/build.sh                    # menu interattivo
+#   scripts/build.sh all                # tutte le piattaforme possibili da questo host
+#   scripts/build.sh linux android      # una o più piattaforme
+#   scripts/build.sh --debug web        # build di debug (default: release)
+#
+# Piattaforme: all, linux, windows, mac, android, ios, web
+# I pacchetti finiscono in dist/<piattaforma>/. Con «web» il sito si copia anche in
+# deploy/web/, da dove lo serve Caddy.
+
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_DIR="$ROOT/crates/app"
+DIST="$ROOT/dist"
+PLATFORMS=(linux windows mac android ios web)
+PROFILE_FLAG="--release"
+
+# ---------------------------------------------------------------- output
+
+if [[ -t 1 ]]; then
+  B=$'\e[1m'; R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; N=$'\e[0m'
+else
+  B=""; R=""; G=""; Y=""; C=""; N=""
+fi
+info() { printf '%s==>%s %s\n' "$C$B" "$N" "$*"; }
+warn() { printf '%s!!%s  %s\n' "$Y$B" "$N" "$*" >&2; }
+err()  { printf '%sxx%s  %s\n' "$R$B" "$N" "$*" >&2; }
+
+usage() {
+  sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+# ---------------------------------------------------------------- host
+
+case "$(uname -s)" in
+  Linux*)                HOST=linux ;;
+  Darwin*)               HOST=mac ;;
+  MINGW*|MSYS*|CYGWIN*)  HOST=windows ;;
+  *)                     HOST=unknown ;;
+esac
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Aggiunge i target rustup mancanti (operazione innocua e idempotente).
+ensure_targets() {
+  have rustup || return 0
+  local installed missing=()
+  installed="$(rustup target list --installed)"
+  for t in "$@"; do
+    grep -qx "$t" <<<"$installed" || missing+=("$t")
+  done
+  if ((${#missing[@]})); then
+    info "Installo i target rust: ${missing[*]}"
+    rustup target add "${missing[@]}" || return 1
+  fi
+}
+
+# ---------------------------------------------------------------- prerequisiti
+# Ogni check_<piattaforma> stampa il motivo e restituisce 1 se la build non è possibile.
+
+check_dx() {
+  if ! have dx; then
+    err "dx (dioxus-cli) non trovato: cargo install dioxus-cli --version <versione di dioxus nel Cargo.lock> --locked"
+    exit 1
+  fi
+  local want got
+  want="$(grep -A1 '^name = "dioxus"$' "$ROOT/Cargo.lock" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
+  got="$(dx --version | awk '{print $2}')"
+  if [[ -n "$want" && "$want" != "$got" ]]; then
+    err "dx $got non coincide con dioxus $want nel Cargo.lock"
+    err "installa la versione giusta: cargo binstall dioxus-cli@$want --force"
+    exit 1
+  fi
+}
+
+check_linux() {
+  [[ $HOST == linux ]] || { warn "linux: si compila solo da un host Linux"; return 1; }
+  local miss=()
+  for pc in gtk+-3.0 webkit2gtk-4.1 openssl; do
+    pkg-config --exists "$pc" 2>/dev/null || miss+=("$pc")
+  done
+  if ((${#miss[@]})); then
+    warn "linux: mancano le librerie di sviluppo (${miss[*]})"
+    warn "       sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev"
+    return 1
+  fi
+}
+
+check_windows() {
+  case $HOST in
+    windows) return 0 ;;
+    linux|mac)
+      # Cross-compilazione con mingw: produce l'installer NSIS (serve makensis).
+      have x86_64-w64-mingw32-gcc || { warn "windows: serve mingw-w64 (x86_64-w64-mingw32-gcc) per la cross-compilazione"; return 1; }
+      have makensis || { warn "windows: serve makensis (pacchetto nsis) per l'installer"; return 1; }
+      ensure_targets x86_64-pc-windows-gnu
+      ;;
+    *) warn "windows: host non supportato"; return 1 ;;
+  esac
+}
+
+check_mac() {
+  [[ $HOST == mac ]] || { warn "mac: si compila solo da macOS (serve Xcode)"; return 1; }
+  have xcrun || { warn "mac: serve Xcode / Command Line Tools"; return 1; }
+}
+
+check_ios() {
+  [[ $HOST == mac ]] || { warn "ios: si compila solo da macOS (serve Xcode)"; return 1; }
+  have xcrun && xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1 \
+    || { warn "ios: serve Xcode con l'SDK iOS"; return 1; }
+  ensure_targets aarch64-apple-ios
+}
+
+check_android() {
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  [[ -n "$sdk" && -d "$sdk" ]] || { warn "android: imposta ANDROID_HOME sulla cartella dell'Android SDK"; return 1; }
+  if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
+    local ndk
+    ndk="$(ls -d "$sdk"/ndk/*/ 2>/dev/null | sort -V | tail -1)"
+    [[ -n "$ndk" ]] || { warn "android: NDK non trovato in $sdk/ndk (installalo da sdkmanager \"ndk;<versione>\")"; return 1; }
+    export ANDROID_NDK_HOME="${ndk%/}"
+    info "android: uso l'NDK $ANDROID_NDK_HOME"
+  fi
+  have java || { warn "android: serve un JDK (java) per Gradle"; return 1; }
+  ensure_targets aarch64-linux-android
+}
+
+check_web() {
+  ensure_targets wasm32-unknown-unknown
+}
+
+# ---------------------------------------------------------------- build
+
+# dx attiva da solo la feature del crate che abilita dioxus/<renderer> (web, desktop, mobile).
+run_dx() {
+  local out="$1"; shift
+  info "dx bundle $* $PROFILE_FLAG --out-dir $out"
+  (cd "$APP_DIR" && dx bundle "$@" $PROFILE_FLAG --out-dir "$out")
+}
+
+# Un pacchetto per volta: se un formato fallisce (es. AppImage) gli altri restano.
+# Dopo il primo la compilazione è già in cache, quindi i successivi sono rapidi.
+# Uso: bundle_each <cartella> "<tipi di pacchetto>" <argomenti dx...>
+bundle_each() {
+  local out="$1" types="$2"; shift 2
+  rm -rf "$out"; mkdir -p "$out"
+  local ok=0 failed=()
+  for t in $types; do
+    if run_dx "$out" "$@" --package-types "$t"; then ok=1; else failed+=("$t"); fi
+  done
+  ((${#failed[@]} == 0)) && return 0
+  warn "pacchetti non riusciti: ${failed[*]}"
+  ((ok)) && return 2   # parziale
+  return 1
+}
+
+build_linux()   { bundle_each "$DIST/linux"   "deb appimage" --platform linux; }
+build_mac()     { bundle_each "$DIST/mac"     "macos dmg"    --platform macos; }
+build_ios()     { bundle_each "$DIST/ios"     "ipa"          --platform ios; }
+build_android() { bundle_each "$DIST/android" "apk"          --platform android; }
+
+build_windows() {
+  if [[ $HOST == windows ]]; then
+    bundle_each "$DIST/windows" "nsis msi" --platform windows
+  else
+    bundle_each "$DIST/windows" "nsis" --platform windows --target x86_64-pc-windows-gnu
+  fi
+}
+
+build_web() {
+  rm -rf "$DIST/web"; mkdir -p "$DIST/web"
+  run_dx "$DIST/web" --platform web || return 1
+  # Il sito statico finisce in dist/web/public (o direttamente in dist/web).
+  local site="$DIST/web/public"
+  [[ -f "$site/index.html" ]] || site="$DIST/web"
+  if [[ -f "$site/index.html" ]]; then
+    info "Copio il sito web in deploy/web/"
+    find "$ROOT/deploy/web" -mindepth 1 ! -name .gitkeep -delete
+    cp -r "$site"/. "$ROOT/deploy/web/"
+  else
+    warn "web: index.html non trovato in $DIST/web, deploy/web/ non aggiornato"
+  fi
+}
+
+# ---------------------------------------------------------------- scelta
+
+choose_interactive() {
+  local opts=(all "${PLATFORMS[@]}" esci)
+  echo "${B}Quale build vuoi fare?${N} (host: $HOST)"
+  local PS3="Scelta (numeri separati da spazi per più piattaforme): "
+  local line
+  for i in "${!opts[@]}"; do printf '  %d) %s\n' "$((i + 1))" "${opts[$i]}"; done
+  read -rp "$PS3" line || exit 1
+  SELECTED=()
+  for n in $line; do
+    [[ $n =~ ^[0-9]+$ ]] && ((n >= 1 && n <= ${#opts[@]})) || { err "scelta non valida: $n"; exit 1; }
+    local o="${opts[$((n - 1))]}"
+    [[ $o == esci ]] && exit 0
+    SELECTED+=("$o")
+  done
+  ((${#SELECTED[@]})) || { err "nessuna scelta"; exit 1; }
+}
+
+SELECTED=()
+for a in "$@"; do
+  case "$a" in
+    -h|--help) usage; exit 0 ;;
+    --debug)   PROFILE_FLAG="" ;;
+    --release) PROFILE_FLAG="--release" ;;
+    macos)     SELECTED+=(mac) ;;
+    all|linux|windows|mac|android|ios|web) SELECTED+=("$a") ;;
+    *) err "argomento sconosciuto: $a"; usage; exit 1 ;;
+  esac
+done
+((${#SELECTED[@]})) || choose_interactive
+
+# Espande «all» e toglie i doppioni mantenendo l'ordine.
+EXPLICIT=()
+TARGETS=()
+for s in "${SELECTED[@]}"; do
+  if [[ $s == all ]]; then TARGETS+=("${PLATFORMS[@]}"); else TARGETS+=("$s"); EXPLICIT+=("$s"); fi
+done
+mapfile -t TARGETS < <(printf '%s\n' "${TARGETS[@]}" | awk '!seen[$0]++')
+
+# ---------------------------------------------------------------- esecuzione
+
+check_dx
+mkdir -p "$DIST"
+
+declare -A RESULT
+FAILED=0
+for p in "${TARGETS[@]}"; do
+  echo
+  info "${B}$p${N}"
+  if ! "check_$p"; then
+    RESULT[$p]="${Y}saltata${N} (prerequisiti mancanti)"
+    # Una piattaforma chiesta esplicitamente che non si può fare è un errore; con «all» no.
+    [[ " ${EXPLICIT[*]} " == *" $p "* ]] && FAILED=1
+    continue
+  fi
+  start=$SECONDS
+  "build_$p"
+  case $? in
+    0) RESULT[$p]="${G}ok${N} in $((SECONDS - start))s → dist/$p/" ;;
+    2) RESULT[$p]="${Y}parziale${N} in $((SECONDS - start))s → dist/$p/ (vedi gli avvisi sopra)"; FAILED=1 ;;
+    *) RESULT[$p]="${R}fallita${N} dopo $((SECONDS - start))s"; FAILED=1 ;;
+  esac
+done
+
+echo
+echo "${B}Riepilogo${N}"
+for p in "${TARGETS[@]}"; do printf '  %-8s %s\n' "$p" "${RESULT[$p]}"; done
+exit $FAILED

@@ -1,0 +1,20 @@
+[application]
+name = "fax-machine"
+default_platform = "desktop"
+
+[web.app]
+title = "Fax Machine"
+
+[bundle]
+identifier = "it.faxmachine.app"
+publisher = "Fax Machine"
+
+# WebRTC nella webview WebKitGTK passa da GStreamer: senza questi plugin
+# (soprattutto `nice` per ICE) `RTCPeerConnection` non esiste e le chiamate falliscono.
+[bundle.deb]
+depends = [
+  "gstreamer1.0-nice",
+  "gstreamer1.0-plugins-bad",
+  "gstreamer1.0-plugins-good",
+  "gstreamer1.0-plugins-base",
+]

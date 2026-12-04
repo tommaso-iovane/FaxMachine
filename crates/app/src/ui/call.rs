@@ -1,0 +1,821 @@
+//! Videochiamate della stanza su LiveKit (SFU), con un modello simile a Discord:
+//!
+//! - la chiamata è globale (`Store::call`), non legata alla scheda: si può
+//!   navigare tra stanze e schede senza uscire, e il pannello [`CallDock`]
+//!   nella barra laterale permette di silenziarsi, tornare alla chiamata o uscire;
+//! - il media è gestito da `assets/call.js` (livekit-client), che possiede la
+//!   griglia dei video e la aggancia alla vista quando è visibile;
+//! - nella vista si può alzare la mano, vedere i partecipanti e usare la chat
+//!   della stanza senza lasciare la chiamata.
+use dioxus::{core::spawn_forever, prelude::*};
+use serde::Deserialize;
+
+use crate::{
+    matrix::ItemKind,
+    store::{Store, View},
+    ui::{
+        chat::Chat,
+        files::EnableService,
+        icons::{Avatar, Icon},
+        short_name,
+    },
+};
+
+/// Id del segnaposto in cui `call.js` aggancia la griglia dei video.
+const SLOT_ID: &str = "fax-call-slot";
+
+// ---------- stato ----------
+
+/// Un partecipante come lo descrive `call.js`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Participant {
+    pub id: String,
+    pub user: String,
+    pub name: String,
+    pub local: bool,
+    pub mic: bool,
+    pub cam: bool,
+    pub screen: bool,
+    pub speaking: bool,
+    /// Istante (ms) in cui ha alzato la mano, 0 se abbassata.
+    pub hand: f64,
+}
+
+/// Stato del media inviato da `call.js` a ogni cambiamento.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct MediaState {
+    /// `connecting`, `connected`, `reconnecting` o `idle` (chiamata terminata).
+    pub status: String,
+    pub mic: bool,
+    pub cam: bool,
+    pub screen: bool,
+    pub hand: bool,
+    pub participants: Vec<Participant>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Panel {
+    #[default]
+    None,
+    Chat,
+    People,
+}
+
+/// Chiamata in corso (al massimo una alla volta).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CallSession {
+    /// Stanza della chiamata; `None` se non si è in chiamata.
+    pub room_id: Option<String>,
+    pub connecting: bool,
+    pub media: MediaState,
+    pub started_ms: u64,
+    /// Pannello laterale aperto nella vista chiamata.
+    pub panel: Panel,
+    /// Ultimo messaggio di chat visto dal pannello, per il contatore dei non letti.
+    pub chat_seen_ms: u64,
+    /// Avviso temporaneo (id, testo), es. «Anna ha alzato la mano».
+    pub notice: Option<(u64, String)>,
+    /// Generazione: invalida i task di una chiamata precedente.
+    generation: u64,
+}
+
+impl CallSession {
+    pub fn is_in(&self, room_id: &str) -> bool {
+        self.room_id.as_deref() == Some(room_id)
+    }
+
+    fn reset(&mut self) {
+        *self = CallSession {
+            generation: self.generation + 1,
+            ..Default::default()
+        };
+    }
+}
+
+// ---------- utilità ----------
+
+async fn js(code: &str) -> Result<serde_json::Value, String> {
+    document::eval(code).await.map_err(|e| match e {
+        document::EvalError::InvalidJs(s) | document::EvalError::Communication(s) => js_message(&s),
+        other => other.to_string(),
+    })
+}
+
+/// Riduce l'errore JS (che può includere stack e prefissi) al solo messaggio.
+fn js_message(raw: &str) -> String {
+    let line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or(raw);
+    let msg = line.rsplit("Error: ").next().unwrap_or(line);
+    msg.trim().trim_matches('"').to_string()
+}
+
+async fn sleep_ms(ms: u32) {
+    let _ = js(&format!(
+        "await new Promise(r => setTimeout(r, {ms})); return 0;"
+    ))
+    .await;
+}
+
+fn now_ms() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() as u64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
+fn format_duration(ms: u64) -> String {
+    let s = ms / 1000;
+    let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Sceglie tra due stringhe statiche (in `rsx!` un `if` tra letterali diventa `String`).
+fn pick(cond: bool, yes: &'static str, no: &'static str) -> &'static str {
+    if cond { yes } else { no }
+}
+
+fn room_name(store: &Store, room_id: &str) -> String {
+    store
+        .rooms
+        .read()
+        .iter()
+        .find(|r| r.room_id == room_id)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| "Chiamata".into())
+}
+
+// ---------- azioni ----------
+
+/// Entra nella chiamata della stanza (uscendo da un'eventuale altra chiamata).
+///
+/// Il token si chiede prima di cambiare stato, così gli errori (es. servizio
+/// non membro) restano alla lobby; la connessione vera e propria gira in un
+/// task `spawn_forever`, perché la lobby che l'ha avviata viene smontata
+/// appena la chiamata passa in «connessione».
+pub async fn join_call(store: Store, room_id: String, mic: bool, cam: bool) -> anyhow::Result<()> {
+    let token = store.api().call_token(&room_id).await?;
+    spawn_forever(connect(store, room_id, token, mic, cam));
+    Ok(())
+}
+
+async fn connect(mut store: Store, room_id: String, t: shared::CallToken, mic: bool, cam: bool) {
+    let generation = {
+        let mut c = store.call.write();
+        let panel = c.panel;
+        c.reset();
+        c.room_id = Some(room_id);
+        c.connecting = true;
+        c.panel = panel;
+        c.chat_seen_ms = now_ms();
+        c.generation
+    };
+    let code = format!(
+        "return await window.faxCall.join({}, {}, {{ mic: {mic}, cam: {cam} }});",
+        serde_json::to_string(&t.url).unwrap_or_default(),
+        serde_json::to_string(&t.token).unwrap_or_default(),
+    );
+    let res = js(&code).await;
+    if store.call.peek().generation != generation {
+        // Nel frattempo l'utente è uscito o è entrato in un'altra chiamata.
+        return;
+    }
+    match res {
+        Err(e) => {
+            store.call.write().reset();
+            store.set_error(format!("Connessione alla chiamata fallita: {e}"));
+        }
+        Ok(v) => {
+            if let Some(w) = v.get("warning").and_then(|w| w.as_str()) {
+                store.set_error(w.to_string());
+            }
+            {
+                let mut c = store.call.write();
+                c.connecting = false;
+                c.started_ms = now_ms();
+            }
+            listen(store, generation).await;
+        }
+    }
+}
+
+/// Riceve gli aggiornamenti di stato da `call.js` finché la chiamata è attiva.
+async fn listen(mut store: Store, generation: u64) {
+    let mut ev = document::eval(
+        "window.faxCall.subscribe((s) => { try { dioxus.send(s); } catch (_) {} });\
+         await new Promise(() => {});",
+    );
+    let mut first = true;
+    while let Ok(st) = ev.recv::<MediaState>().await {
+        if store.call.peek().generation != generation {
+            break;
+        }
+        if st.status == "idle" {
+            store.call.write().reset();
+            break;
+        }
+        let prev = store.call.peek().media.participants.clone();
+        let mut notices = Vec::new();
+        if !first {
+            let raised: Vec<_> = st
+                .participants
+                .iter()
+                .filter(|p| !p.local && p.hand > 0.0)
+                .filter(|p| !prev.iter().any(|q| q.id == p.id && q.hand > 0.0))
+                .map(|p| p.name.clone())
+                .collect();
+            if !raised.is_empty() {
+                notices.push(format!("✋ {} ha alzato la mano", raised.join(", ")));
+            }
+            let joined: Vec<_> = st
+                .participants
+                .iter()
+                .filter(|p| !prev.iter().any(|q| q.user == p.user))
+                .map(|p| p.name.clone())
+                .collect();
+            if !joined.is_empty() {
+                notices.push(format!("{} è entrato nella chiamata", joined.join(", ")));
+            }
+            let left: Vec<_> = prev
+                .iter()
+                .filter(|p| !st.participants.iter().any(|q| q.user == p.user))
+                .map(|p| p.name.clone())
+                .collect();
+            if !left.is_empty() {
+                notices.push(format!("{} ha lasciato la chiamata", left.join(", ")));
+            }
+        }
+        first = false;
+        store.call.write().media = st;
+        if !notices.is_empty() {
+            notify(store, notices.join(" · "));
+        }
+    }
+}
+
+fn notify(mut store: Store, text: String) {
+    let id = now_ms();
+    store.call.write().notice = Some((id, text));
+    spawn_forever(async move {
+        sleep_ms(4500).await;
+        if store.call.peek().notice.as_ref().map(|n| n.0) == Some(id) {
+            store.call.write().notice = None;
+        }
+    });
+}
+
+/// Esce dalla chiamata in corso (no-op se non si è in chiamata).
+pub async fn leave_call(mut store: Store) {
+    if store.call.peek().room_id.is_none() {
+        return;
+    }
+    // Prima si chiude il media, poi si aggiorna lo stato: il reset smonta la
+    // vista che ha avviato questo task, che verrebbe così cancellato.
+    let _ = js("return window.faxCall ? await window.faxCall.leave() : true;").await;
+    store.call.write().reset();
+}
+
+async fn toggle(store: Store, what: &str) {
+    if let Err(e) = js(&format!("return await window.faxCall.{what}();")).await {
+        store.set_error(format!("Operazione non riuscita: {e}"));
+    }
+}
+
+/// Porta l'utente alla vista della chiamata in corso.
+pub fn focus_call(mut store: Store) {
+    let rid = store.call.peek().room_id.clone();
+    if let Some(rid) = rid {
+        store.selected.set(Some(rid));
+        store.view.set(View::Rooms);
+        store.call_focus.set(true);
+    }
+}
+
+// ---------- componenti di supporto ----------
+
+/// Icone usate solo qui (tracciati Lucide, ISC).
+#[component]
+fn CallIcon(name: &'static str) -> Element {
+    let path = match name {
+        "hand" => {
+            r#"<path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2"/><path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>"#
+        }
+        "phone-off" => {
+            r#"<path d="M10.1 13.9a14 14 0 0 0 3.732 2.668 1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2 18 18 0 0 1-12.728-5.272"/><path d="M22 2 2 22"/><path d="M4.76 13.582A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 .244.473"/>"#
+        }
+        "arrow-up-right" => r#"<path d="M7 7h10v10"/><path d="M7 17 17 7"/>"#,
+        _ => "",
+    };
+    let svg = format!(
+        r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{path}</svg>"#
+    );
+    rsx! { span { class: "icon", dangerous_inner_html: svg } }
+}
+
+/// Durata della chiamata, aggiornata ogni secondo.
+#[component]
+fn CallTimer(since: u64) -> Element {
+    let mut now = use_signal(now_ms);
+    use_future(move || async move {
+        loop {
+            sleep_ms(1000).await;
+            now.set(now_ms());
+        }
+    });
+    let elapsed = if since == 0 {
+        0
+    } else {
+        now().saturating_sub(since)
+    };
+    rsx! { span { class: "call-timer", "{format_duration(elapsed)}" } }
+}
+
+/// Pulsante della barra dei controlli.
+#[component]
+fn Ctl(
+    label: String,
+    /// `""`, `"on"` (attivo, evidenziato), `"off"` (disattivato, rosso) o `"danger"`.
+    #[props(default)]
+    state: &'static str,
+    #[props(default)] badge: usize,
+    #[props(default)] disabled: bool,
+    onclick: EventHandler<()>,
+    children: Element,
+) -> Element {
+    rsx! {
+        button { r#type: "button", class: "ctl {state}", title: "{label}", aria_label: "{label}",
+            disabled, onclick: move |_| onclick.call(()),
+            span { class: "ctl-icon",
+                {children}
+                if badge > 0 { span { class: "ctl-badge", if badge > 99 { "99+" } else { "{badge}" } } }
+            }
+            span { class: "ctl-label", "{label}" }
+        }
+    }
+}
+
+// ---------- vista della scheda «Chiamata» ----------
+
+#[component]
+pub fn CallPanel(room_id: String) -> Element {
+    let store = use_context::<Store>();
+    if store.call.read().is_in(&room_id) {
+        rsx! { CallView { room_id } }
+    } else {
+        rsx! { CallLobby { room_id } }
+    }
+}
+
+/// Anteprima prima di entrare: chi è già dentro, microfono e camera iniziali.
+#[component]
+fn CallLobby(room_id: String) -> Element {
+    let store = use_context::<Store>();
+    let mut need_service = use_signal(|| false);
+    let mut mic = use_signal(|| true);
+    let mut cam = use_signal(|| false);
+    let mut busy = use_signal(|| false);
+    let mut inside = use_signal(Vec::<String>::new);
+
+    // Chi è in chiamata ora: aggiornato ogni 5 secondi finché la vista è aperta.
+    let rid = room_id.clone();
+    use_future(move || {
+        let rid = rid.clone();
+        async move {
+            loop {
+                if let Some(api) = store.api.peek().clone()
+                    && let Ok(users) = api.call_participants(&rid).await
+                    && *inside.peek() != users
+                {
+                    inside.set(users);
+                }
+                sleep_ms(5000).await;
+            }
+        }
+    });
+
+    let other = store
+        .call
+        .read()
+        .room_id
+        .clone()
+        .filter(|r| *r != room_id)
+        .map(|r| room_name(&store, &r));
+
+    let rid = room_id.clone();
+    let join = move |_| {
+        let rid = rid.clone();
+        spawn(async move {
+            busy.set(true);
+            if let Err(e) = join_call(store, rid, mic(), cam()).await {
+                let msg = format!("{e:#}");
+                if msg.contains("non è membro") {
+                    need_service.set(true);
+                } else {
+                    store.set_error(msg);
+                }
+            }
+            busy.set(false);
+        });
+    };
+
+    let people = inside();
+    let n = people.len();
+    let shown: Vec<_> = people.iter().take(6).cloned().collect();
+
+    rsx! {
+        div { class: "call-lobby",
+            div { class: "lobby-card",
+                if need_service() {
+                    EnableService { room_id: room_id.clone(), on_done: move |_| need_service.set(false) }
+                }
+                div { class: if n > 0 { "lobby-icon live" } else { "lobby-icon" }, Icon { name: "video" } }
+                h2 { if n > 0 { "Chiamata in corso" } else { "Chiamata della stanza" } }
+                if n == 0 {
+                    p { class: "muted", "Nessuno è in chiamata. Entra per primo: gli altri membri vedranno che la chiamata è attiva." }
+                } else {
+                    div { class: "lobby-people",
+                        div { class: "avatar-stack",
+                            for u in shown.iter() {
+                                Avatar { key: "{u}", seed: u.clone(), label: u.clone(), size: "md" }
+                            }
+                            if n > shown.len() { span { class: "avatar-more", "+{n - shown.len()}" } }
+                        }
+                        p { class: "muted",
+                            {shown.iter().map(|u| short_name(u)).collect::<Vec<_>>().join(", ")}
+                            if n > shown.len() { " e altri {n - shown.len()}" }
+                            if n == 1 { " è in chiamata" } else { " sono in chiamata" }
+                        }
+                    }
+                }
+                if let Some(other) = other {
+                    div { class: "lobby-warning",
+                        Icon { name: "alert" }
+                        span { "Sei già in chiamata in «{other}». Entrando qui lascerai quella chiamata." }
+                    }
+                }
+                div { class: "lobby-prefs",
+                    button { r#type: "button", class: if mic() { "pref on" } else { "pref" },
+                        aria_pressed: "{mic()}", onclick: move |_| mic.toggle(),
+                        Icon { name: pick(mic(), "mic", "mic-off") }
+                        span { if mic() { "Microfono attivo" } else { "Microfono spento" } }
+                    }
+                    button { r#type: "button", class: if cam() { "pref on" } else { "pref" },
+                        aria_pressed: "{cam()}", onclick: move |_| cam.toggle(),
+                        Icon { name: pick(cam(), "video", "video-off") }
+                        span { if cam() { "Camera attiva" } else { "Camera spenta" } }
+                    }
+                }
+                button { class: "btn primary lg", disabled: busy(), onclick: join,
+                    if busy() { Icon { name: "loader", class: "spin" } "Connessione…" }
+                    else { Icon { name: "phone" } if n > 0 { "Partecipa" } else { "Avvia la chiamata" } }
+                }
+                p { class: "hint", "Puoi continuare a usare l'app durante la chiamata: resta attiva finché non premi «Esci»." }
+            }
+        }
+    }
+}
+
+/// Vista della chiamata in corso: griglia, controlli e pannello laterale.
+#[component]
+fn CallView(room_id: String) -> Element {
+    let mut store = use_context::<Store>();
+
+    // La griglia dei video appartiene a call.js: la si aggancia qui e la si
+    // parcheggia quando la vista sparisce, senza interrompere la chiamata.
+    use_drop(|| {
+        document::eval(&format!(
+            "window.faxCall && window.faxCall.unmount('{SLOT_ID}')"
+        ));
+    });
+
+    let me = store
+        .client
+        .read()
+        .as_ref()
+        .and_then(|c| c.user_id().map(|u| u.to_string()))
+        .unwrap_or_default();
+
+    // Messaggi arrivati mentre il pannello chat era chiuso.
+    let call = store.call.read().clone();
+    let (latest, unread) = store
+        .timelines
+        .read()
+        .get(&room_id)
+        .map(|l| {
+            let msgs = l
+                .iter()
+                .filter(|i| matches!(i.kind, ItemKind::Message { .. }) && i.sender != me);
+            let latest = l.iter().map(|i| i.ts).max().unwrap_or(0);
+            (latest, msgs.filter(|i| i.ts > call.chat_seen_ms).count())
+        })
+        .unwrap_or((0, 0));
+    if call.panel == Panel::Chat && latest > call.chat_seen_ms {
+        // Aggiornamento fuori dal render.
+        spawn(async move {
+            let mut c = store.call.write();
+            if c.chat_seen_ms < latest {
+                c.chat_seen_ms = latest;
+            }
+        });
+    }
+    let unread = if call.panel == Panel::Chat { 0 } else { unread };
+
+    let m = &call.media;
+    let status = if call.connecting {
+        ("connecting", "Connessione…")
+    } else if m.status == "reconnecting" {
+        ("reconnecting", "Riconnessione…")
+    } else {
+        ("connected", "In chiamata")
+    };
+    let count = m.participants.len();
+    let hands = m.participants.iter().filter(|p| p.hand > 0.0).count();
+    let ready = !call.connecting;
+    let mut set_panel = move |p: Panel| {
+        let mut c = store.call.write();
+        c.panel = if c.panel == p { Panel::None } else { p };
+    };
+
+    rsx! {
+        div { class: if call.panel == Panel::None { "call-view" } else { "call-view with-side" },
+            div { class: "call-main",
+                div { class: "call-topbar",
+                    span { class: "call-status {status.0}", span { class: "status-dot" } "{status.1}" }
+                    if ready { CallTimer { since: call.started_ms } }
+                    span { class: "call-topbar-spacer" }
+                    if hands > 0 {
+                        button { r#type: "button", class: "chip hand", title: "Mani alzate",
+                            onclick: move |_| store.call.write().panel = Panel::People,
+                            CallIcon { name: "hand" } "{hands}"
+                        }
+                    }
+                    button { r#type: "button", class: "chip", title: "Partecipanti",
+                        onclick: move |_| set_panel(Panel::People),
+                        Icon { name: "users" } "{count}"
+                    }
+                }
+                div { class: "call-stage-wrap",
+                    div { id: SLOT_ID, class: "call-slot",
+                        onmounted: move |_| {
+                            document::eval(&format!("window.faxCall && window.faxCall.mount('{SLOT_ID}')"));
+                        },
+                    }
+                    if call.connecting {
+                        div { class: "stage-overlay",
+                            Icon { name: "loader", class: "spin" }
+                            span { "Connessione alla chiamata…" }
+                        }
+                    }
+                    if let Some((_, text)) = &call.notice {
+                        div { class: "call-notice", role: "status", "{text}" }
+                    }
+                }
+                div { class: "call-controls",
+                    div { class: "ctl-group",
+                        Ctl { label: if m.mic { "Silenzia" } else { "Attiva microfono" },
+                            state: pick(m.mic, "", "off"), disabled: !ready,
+                            onclick: move |_| { spawn(toggle(store, "toggleMic")); },
+                            Icon { name: pick(m.mic, "mic", "mic-off") }
+                        }
+                        Ctl { label: if m.cam { "Spegni camera" } else { "Accendi camera" },
+                            state: pick(m.cam, "", "off"), disabled: !ready,
+                            onclick: move |_| { spawn(toggle(store, "toggleCam")); },
+                            Icon { name: pick(m.cam, "video", "video-off") }
+                        }
+                        Ctl { label: if m.screen { "Interrompi condivisione" } else { "Condividi schermo" },
+                            state: pick(m.screen, "on", ""), disabled: !ready,
+                            onclick: move |_| { spawn(toggle(store, "toggleScreen")); },
+                            Icon { name: pick(m.screen, "screen-off", "screen") }
+                        }
+                        Ctl { label: if m.hand { "Abbassa la mano" } else { "Alza la mano" },
+                            state: pick(m.hand, "on hand", ""), disabled: !ready,
+                            onclick: move |_| { spawn(toggle(store, "toggleHand")); },
+                            CallIcon { name: "hand" }
+                        }
+                    }
+                    div { class: "ctl-group",
+                        Ctl { label: "Partecipanti", state: pick(call.panel == Panel::People, "on", ""),
+                            badge: hands, onclick: move |_| set_panel(Panel::People),
+                            Icon { name: "users" }
+                        }
+                        Ctl { label: "Chat", state: pick(call.panel == Panel::Chat, "on", ""),
+                            badge: unread, onclick: move |_| set_panel(Panel::Chat),
+                            Icon { name: "chat" }
+                        }
+                        Ctl { label: "Esci", state: "danger",
+                            onclick: move |_| { spawn(leave_call(store)); },
+                            CallIcon { name: "phone-off" }
+                        }
+                    }
+                }
+            }
+            if call.panel != Panel::None {
+                aside { class: "call-side",
+                    div { class: "call-side-head",
+                        div { class: "side-tabs", role: "tablist",
+                            button { r#type: "button", role: "tab",
+                                class: if call.panel == Panel::Chat { "side-tab active" } else { "side-tab" },
+                                onclick: move |_| store.call.write().panel = Panel::Chat,
+                                "Chat"
+                            }
+                            button { r#type: "button", role: "tab",
+                                class: if call.panel == Panel::People { "side-tab active" } else { "side-tab" },
+                                onclick: move |_| store.call.write().panel = Panel::People,
+                                "Persone ({count})"
+                            }
+                        }
+                        button { r#type: "button", class: "icon-btn ghost sm", title: "Chiudi pannello",
+                            onclick: move |_| store.call.write().panel = Panel::None,
+                            Icon { name: "x" }
+                        }
+                    }
+                    div { class: "call-side-body",
+                        match call.panel {
+                            Panel::Chat => rsx! { Chat { room_id: room_id.clone() } },
+                            _ => rsx! { PeopleList { participants: m.participants.clone() } },
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Partecipanti, con chi ha la mano alzata in cima (in ordine di richiesta).
+#[component]
+fn PeopleList(participants: Vec<Participant>) -> Element {
+    let store = use_context::<Store>();
+    let mut raised: Vec<_> = participants
+        .iter()
+        .filter(|p| p.hand > 0.0)
+        .cloned()
+        .collect();
+    raised.sort_by(|a, b| a.hand.total_cmp(&b.hand));
+    let others: Vec<_> = participants
+        .iter()
+        .filter(|p| p.hand <= 0.0)
+        .cloned()
+        .collect();
+
+    let row = move |p: Participant, pos: Option<usize>| {
+        rsx! {
+            li { key: "{p.id}", class: if p.speaking && p.mic { "person speaking" } else { "person" },
+                Avatar { seed: p.user.clone(), label: p.user.clone(), size: "sm" }
+                div { class: "person-name",
+                    strong { "{p.name}" if p.local { span { class: "muted", " (tu)" } } }
+                    if let Some(i) = pos { span { class: "muted small", "Mano alzata · {i}º in coda" } }
+                }
+                div { class: "person-icons",
+                    if p.screen { span { title: "Condivide lo schermo", Icon { name: "screen" } } }
+                    if p.cam { span { title: "Camera accesa", Icon { name: "video" } } }
+                    if !p.mic { span { class: "off", title: "Microfono spento", Icon { name: "mic-off" } } }
+                    if pos.is_some() {
+                        if p.local {
+                            button { r#type: "button", class: "btn sm", onclick: move |_| { spawn(toggle(store, "toggleHand")); },
+                                "Abbassa"
+                            }
+                        } else {
+                            span { class: "hand", title: "Mano alzata", CallIcon { name: "hand" } }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    rsx! {
+        div { class: "people",
+            if !raised.is_empty() {
+                div { class: "people-label", CallIcon { name: "hand" } "Mani alzate · {raised.len()}" }
+                ul { class: "people-list",
+                    for (i, p) in raised.into_iter().enumerate() { {row(p, Some(i + 1))} }
+                }
+            }
+            if !others.is_empty() || participants.is_empty() {
+                div { class: "people-label", "In chiamata · {others.len()}" }
+                ul { class: "people-list",
+                    for p in others { {row(p, None)} }
+                }
+            }
+        }
+    }
+}
+
+// ---------- pannello della chiamata attiva (barra laterale) ----------
+
+/// Pannello in stile Discord, visibile ovunque durante una chiamata:
+/// stato, stanza, durata e controlli rapidi.
+#[component]
+pub fn CallDock() -> Element {
+    let store = use_context::<Store>();
+    let call = store.call.read().clone();
+    let Some(rid) = call.room_id.clone() else {
+        return rsx! {};
+    };
+    let name = room_name(&store, &rid);
+    let m = &call.media;
+    let (cls, label) = if call.connecting {
+        ("connecting", "Connessione…")
+    } else if m.status == "reconnecting" {
+        ("reconnecting", "Riconnessione…")
+    } else {
+        ("connected", "In chiamata")
+    };
+    let ready = !call.connecting;
+    rsx! {
+        div { class: "call-dock",
+            button { r#type: "button", class: "dock-info", title: "Torna alla chiamata",
+                onclick: move |_| focus_call(store),
+                span { class: "call-status {cls}", span { class: "status-dot" } "{label}" }
+                span { class: "dock-room",
+                    "{name}"
+                    if ready { " · " CallTimer { since: call.started_ms } }
+                }
+            }
+            div { class: "dock-actions",
+                button { r#type: "button", class: if m.mic { "icon-btn ghost sm" } else { "icon-btn ghost sm off" },
+                    title: if m.mic { "Silenzia" } else { "Attiva microfono" }, disabled: !ready,
+                    onclick: move |_| { spawn(toggle(store, "toggleMic")); },
+                    Icon { name: pick(m.mic, "mic", "mic-off") }
+                }
+                button { r#type: "button", class: if m.cam { "icon-btn ghost sm" } else { "icon-btn ghost sm off" },
+                    title: if m.cam { "Spegni camera" } else { "Accendi camera" }, disabled: !ready,
+                    onclick: move |_| { spawn(toggle(store, "toggleCam")); },
+                    Icon { name: pick(m.cam, "video", "video-off") }
+                }
+                button { r#type: "button", class: "icon-btn ghost sm", title: "Torna alla chiamata",
+                    onclick: move |_| focus_call(store),
+                    CallIcon { name: "arrow-up-right" }
+                }
+                button { r#type: "button", class: "icon-btn ghost sm danger", title: "Esci dalla chiamata",
+                    onclick: move |_| { spawn(leave_call(store)); },
+                    CallIcon { name: "phone-off" }
+                }
+            }
+        }
+    }
+}
+
+/// Indicatore compatto per la barra mobile: tocca per tornare alla chiamata.
+#[component]
+pub fn CallPill() -> Element {
+    let store = use_context::<Store>();
+    let call = store.call.read();
+    if call.room_id.is_none() {
+        return rsx! {};
+    }
+    let muted = !call.media.mic && !call.connecting;
+    rsx! {
+        button { r#type: "button", class: "call-pill", title: "Torna alla chiamata",
+            onclick: move |_| focus_call(store),
+            span { class: "status-dot" }
+            Icon { name: pick(muted, "mic-off", "phone") }
+            span { "In chiamata" }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messaggio_js() {
+        assert_eq!(
+            js_message(
+                "Failed to eval: Error: could not establish pc connection\n    at foo (x.js:1)"
+            ),
+            "could not establish pc connection"
+        );
+        assert_eq!(js_message("boom"), "boom");
+    }
+
+    #[test]
+    fn durata() {
+        assert_eq!(format_duration(0), "00:00");
+        assert_eq!(format_duration(65_000), "01:05");
+        assert_eq!(format_duration(3_725_000), "1:02:05");
+    }
+
+    #[test]
+    fn stato_js() {
+        let v = serde_json::json!({
+            "status": "connected", "mic": true,
+            "participants": [{ "id": "@a:x|1", "user": "@a:x", "name": "a", "hand": 17.0 }]
+        });
+        let s: MediaState = serde_json::from_value(v).unwrap();
+        assert!(s.mic && !s.cam);
+        assert_eq!(s.participants[0].hand, 17.0);
+    }
+}
