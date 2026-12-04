@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 use crate::{
     markdown::{self, Highlight},
     matrix::{self, CHAT_FOLDER, ChatFile, ItemKind, MediaKind, MemberInfo},
-    store::Store,
+    store::{History, Store},
     ui::{
         EmptyState, day_of,
         files::{human_size, open_url},
@@ -57,19 +57,12 @@ pub fn Chat(room_id: String) -> Element {
     let mut closed = use_signal(|| false);
     let mut uploading = use_signal(|| 0usize);
 
-    // Carica la cronologia una volta per stanza.
+    // Cronologia: se è già in cache (precaricata) si vede subito; si scarica solo se manca
+    // o se la sync ha saltato eventi. `spawn_forever`: cambiare stanza a metà non deve
+    // lasciare il caricamento segnato come in corso.
     let rid = room_id.clone();
-    use_resource(move || {
-        let rid = rid.clone();
-        async move {
-            if let Some(room) = store.report(matrix::room(&store.client(), &rid))
-                && let Some(items) =
-                    store.report(matrix::load_history(&room, &["m.room.message"], 100).await)
-            {
-                store.push_items(items);
-            }
-        }
-    });
+    use_hook(move || dioxus::core::spawn_forever(store.ensure_history(rid, History::Chat)));
+    let loaded = store.is_loaded(&room_id, History::Chat);
 
     // Membri della stanza, per l'autocompletamento delle menzioni.
     let rid = room_id.clone();
@@ -137,7 +130,11 @@ pub fn Chat(room_id: String) -> Element {
         let list = members.read().clone().flatten().unwrap_or_default();
         spawn(async move {
             if let Some(room) = store.report(matrix::room(&store.client(), &rid)) {
-                store.report(matrix::send_text(&room, &text, &list).await);
+                let sent = store.report(matrix::send_text(&room, &text, &list).await);
+                // Invio fallito (rete assente): il testo torna nel composer, non si perde.
+                if sent.is_none() && draft.peek().trim().is_empty() {
+                    draft.set(text);
+                }
             }
         });
     });
@@ -163,8 +160,8 @@ pub fn Chat(room_id: String) -> Element {
                 let ct = file.content_type();
                 match file.read_bytes().await {
                     Ok(bytes) => {
-                        let size = bytes.len() as u64;
                         let path = format!("{folder}{name}");
+                        let mut cf = ChatFile::new(path.clone(), name.clone(), ct.clone(), &bytes);
                         if store
                             .report(
                                 api.upload_file(&rid, &path, ct.clone(), bytes.to_vec())
@@ -173,12 +170,7 @@ pub fn Chat(room_id: String) -> Element {
                             .is_some()
                         {
                             taken.push(name.clone());
-                            let cf = ChatFile {
-                                path,
-                                name,
-                                size,
-                                mimetype: ct,
-                            };
+                            crate::thumb::attach(&api, &rid, &mut cf, &bytes).await;
                             store.report(matrix::send_file(&room, &cf).await);
                         }
                     }
@@ -230,7 +222,9 @@ pub fn Chat(room_id: String) -> Element {
     rsx! {
         div { class: "chat",
             div { class: "messages",
-                if rows.is_empty() {
+                if !loaded {
+                    ChatSkeleton {}
+                } else if rows.is_empty() {
                     EmptyState {
                         icon: "chat",
                         title: "Ancora nessun messaggio",
@@ -375,6 +369,33 @@ pub fn Chat(room_id: String) -> Element {
     }
 }
 
+/// Segnaposto dei messaggi mentre arriva la cronologia (la lista è `column-reverse`).
+#[component]
+pub(crate) fn ChatSkeleton() -> Element {
+    // (mio, larghezze delle bolle in rem)
+    const ROWS: [(bool, &[u8]); 5] = [
+        (false, &[14, 9]),
+        (true, &[11]),
+        (false, &[18]),
+        (true, &[8, 13]),
+        (false, &[12, 16]),
+    ];
+    rsx! {
+        div { class: "chat-skeleton", aria_busy: "true", aria_label: "Caricamento dei messaggi",
+            for (i , (mine , widths)) in ROWS.iter().enumerate() {
+                div { key: "{i}", class: if *mine { "sk-msg mine" } else { "sk-msg" },
+                    if !mine { span { class: "skeleton circle sm" } }
+                    div { class: "sk-bubbles",
+                        for (j , w) in widths.iter().enumerate() {
+                            span { key: "{j}", class: "skeleton sk-bubble", style: "width: min({w}rem, 70vw)" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// File condiviso in chat: immagini, video e audio si vedono/riproducono qui.
 #[component]
 pub(crate) fn Attachment(room_id: String, file: ChatFile) -> Element {
@@ -383,16 +404,22 @@ pub(crate) fn Attachment(room_id: String, file: ChatFile) -> Element {
     let mut retried = use_signal(|| false);
 
     let (rid, path) = (room_id.clone(), file.path.clone());
+    // Anteprima ridotta, se esiste: costa molta meno banda dell'originale.
+    let thumb = file.thumb.clone();
     let mut src = use_resource(move || {
-        let (rid, path) = (rid.clone(), path.clone());
+        let (rid, path, thumb) = (rid.clone(), path.clone(), thumb.clone());
         async move {
             media?;
-            store.api().download_url(&rid, &path, true).await.ok()
+            // Dopo un errore (URL scaduto o anteprima mancante) si chiede un URL nuovo
+            // dell'originale.
+            let retry = *retried.peek();
+            let p = if retry { path } else { thumb.unwrap_or(path) };
+            store.media_url(&rid, &p, retry).await
         }
     });
     // Gli URL presigned scadono: al primo errore di caricamento ne chiede uno nuovo.
     let mut on_error = move || {
-        if !retried() {
+        if !*retried.peek() {
             retried.set(true);
             src.restart();
         }
@@ -422,29 +449,22 @@ pub(crate) fn Attachment(room_id: String, file: ChatFile) -> Element {
         .filter(|e| e.len() <= 4)
         .unwrap_or_default();
 
+    // Riquadro a dimensione fissa: riserva lo spazio prima che il media arrivi, così la
+    // chat non salta. Con le dimensioni note usa le proporzioni vere, senza ingrandire.
+    let frame_style = match (file.w, file.h) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => {
+            format!("--ar: {w} / {h}; --fit-w: min({w}px, calc(var(--frame-max-h) * {w} / {h}));")
+        }
+        _ => String::new(),
+    };
+    let frame_class = match media {
+        Some(MediaKind::Video) => "media-frame video",
+        _ => "media-frame",
+    };
+
     rsx! {
         div { class: "attachment",
             match (media, url) {
-                (Some(MediaKind::Image), Some(u)) => rsx! {
-                    img {
-                        src: "{u}",
-                        alt: "{file.name}",
-                        loading: "lazy",
-                        onclick: {
-                            let u = u.clone();
-                            move |_| open_url(&u)
-                        },
-                        onerror: move |_| on_error(),
-                    }
-                },
-                (Some(MediaKind::Video), Some(u)) => rsx! {
-                    video {
-                        src: "{u}",
-                        controls: true,
-                        preload: "metadata",
-                        onerror: move |_| on_error(),
-                    }
-                },
                 (Some(MediaKind::Audio), Some(u)) => rsx! {
                     audio {
                         src: "{u}",
@@ -453,11 +473,49 @@ pub(crate) fn Attachment(room_id: String, file: ChatFile) -> Element {
                         onerror: move |_| on_error(),
                     }
                 },
-                (Some(_), None) if pending => rsx! {
-                    div { class: "attachment-note", "Caricamento anteprima…" }
+                (Some(MediaKind::Audio), None) => rsx! {
+                    div { class: "attachment-note",
+                        if pending { "Caricamento anteprima…" } else { "Anteprima non disponibile" }
+                    }
                 },
-                (Some(_), None) => rsx! {
-                    div { class: "attachment-note", "Anteprima non disponibile" }
+                (Some(kind), u) => rsx! {
+                    div {
+                        class: if pending { "{frame_class} skeleton" } else { "{frame_class}" },
+                        style: "{frame_style}",
+                        match (kind, u) {
+                            (MediaKind::Image, Some(u)) => rsx! {
+                                img {
+                                    src: "{u}",
+                                    alt: "{file.name}",
+                                    loading: "lazy",
+                                    onclick: {
+                                        let (rid, path) = (room_id.clone(), file.path.clone());
+                                        move |_| {
+                                            let (rid, path) = (rid.clone(), path.clone());
+                                            async move {
+                                                if let Some(u) = store.media_url(&rid, &path, false).await {
+                                                    open_url(&u);
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onerror: move |_| on_error(),
+                                }
+                            },
+                            (_, Some(u)) => rsx! {
+                                video {
+                                    src: "{u}",
+                                    controls: true,
+                                    preload: "metadata",
+                                    onerror: move |_| on_error(),
+                                }
+                            },
+                            (_, None) if !pending => rsx! {
+                                div { class: "attachment-note", "Anteprima non disponibile" }
+                            },
+                            _ => rsx! {},
+                        }
+                    }
                 },
                 _ => rsx! {},
             }
@@ -487,6 +545,19 @@ pub(crate) fn Attachment(room_id: String, file: ChatFile) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_file_reads_image_size() {
+        // Intestazione PNG minima: firma + chunk IHDR 640x480.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let f = ChatFile::new("__chat/a.png".into(), "a.png".into(), None, &png);
+        assert_eq!((f.w, f.h), (Some(640), Some(480)));
+        let t = ChatFile::new("__chat/a.txt".into(), "a.txt".into(), None, b"ciao");
+        assert_eq!((t.w, t.h, t.size), (None, None, 4));
+    }
 
     #[test]
     fn mention_query_detects_last_token() {

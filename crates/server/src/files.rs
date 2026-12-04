@@ -2,7 +2,7 @@
 //! Gli oggetti stanno sotto `rooms/<room_id codificato>/<percorso>`; i client
 //! caricano e scaricano direttamente da S3 tramite URL presigned, il backend
 //! controlla solo che chi le chiede sia membro della stanza.
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_s3::{
     Client,
@@ -26,6 +26,16 @@ use crate::{
 };
 
 const PRESIGN_TTL: Duration = Duration::from_secs(15 * 60);
+/// Finestra degli URL inline (anteprime media in chat e bacheca). Dentro la stessa
+/// finestra lo stesso file ha sempre lo stesso URL, quindi il browser lo prende dalla
+/// cache invece di riscaricarlo a ogni cambio stanza. Ogni URL vale da 1 a 2 finestre.
+const INLINE_WINDOW: u64 = 60 * 60;
+
+/// Inizio della finestra corrente e validità residua (s) di un URL inline firmato ora.
+fn inline_window(now_secs: u64) -> (u64, u64) {
+    let start = now_secs - now_secs % INLINE_WINDOW;
+    (start, start + 2 * INLINE_WINDOW - now_secs)
+}
 const FOLDER_MARKER: &str = ".keep";
 
 pub struct Storage {
@@ -259,7 +269,7 @@ pub async fn download_url(
     let path = clean_path(&q.path, false)?;
     let key = format!("{}{path}", room_root(&room_id));
     let filename = path.rsplit('/').next().unwrap_or("file").replace('"', "");
-    let presigned = st
+    let mut op = st
         .storage
         .public
         .get_object()
@@ -268,14 +278,34 @@ pub async fn download_url(
         .response_content_disposition(format!(
             "{}; filename=\"{filename}\"",
             if q.inline { "inline" } else { "attachment" }
-        ))
-        .presigned(PresigningConfig::expires_in(PRESIGN_TTL).map_err(s3_err)?)
-        .await
-        .map_err(s3_err)?;
+        ));
+    let (presign, expires_in) = if q.inline {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let (start, left) = inline_window(now);
+        // I media in chat e in bacheca hanno nomi unici e non cambiano: il browser può
+        // tenerli in cache. Il valore è fisso perché fa parte dell'URL firmato (un valore
+        // che cambia a ogni secondo darebbe un URL diverso a ogni richiesta).
+        op = op.response_cache_control(format!("private, max-age={INLINE_WINDOW}, immutable"));
+        let cfg = PresigningConfig::builder()
+            .start_time(UNIX_EPOCH + Duration::from_secs(start))
+            .expires_in(Duration::from_secs(2 * INLINE_WINDOW))
+            .build()
+            .map_err(s3_err)?;
+        (cfg, left)
+    } else {
+        (
+            PresigningConfig::expires_in(PRESIGN_TTL).map_err(s3_err)?,
+            PRESIGN_TTL.as_secs(),
+        )
+    };
+    let presigned = op.presigned(presign).await.map_err(s3_err)?;
     Ok(Json(PresignedUrl {
         url: presigned.uri().to_string(),
         method: "GET".into(),
-        expires_in: PRESIGN_TTL.as_secs(),
+        expires_in,
     }))
 }
 
@@ -361,7 +391,19 @@ pub async fn delete(
 
 #[cfg(test)]
 mod tests {
-    use super::clean_path;
+    use super::{INLINE_WINDOW, clean_path, inline_window};
+
+    #[test]
+    fn inline_url_stable_within_window() {
+        let base = 1_700_000_000 - 1_700_000_000 % INLINE_WINDOW;
+        let (s1, left1) = inline_window(base + 10);
+        let (s2, left2) = inline_window(base + INLINE_WINDOW - 1);
+        assert_eq!(s1, s2, "stesso inizio firma = stesso URL");
+        // Valido almeno un'altra finestra intera, al massimo due.
+        assert_eq!(left1, 2 * INLINE_WINDOW - 10);
+        assert_eq!(left2, INLINE_WINDOW + 1);
+        assert_ne!(inline_window(base + INLINE_WINDOW).0, s1);
+    }
 
     #[test]
     fn rejects_traversal() {

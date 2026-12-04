@@ -8,7 +8,8 @@
 //! - nella vista si può alzare la mano, vedere i partecipanti e usare la chat
 //!   della stanza senza lasciare la chiamata.
 use dioxus::{core::spawn_forever, prelude::*};
-use serde::Deserialize;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     matrix::ItemKind,
@@ -26,8 +27,8 @@ const SLOT_ID: &str = "fax-call-slot";
 
 // ---------- stato ----------
 
-/// Un partecipante come lo descrive `call.js`.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+/// Un partecipante come lo descrive `call.js` (o il motore nativo, `rtc`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Participant {
     pub id: String,
@@ -40,10 +41,15 @@ pub struct Participant {
     pub speaking: bool,
     /// Istante (ms) in cui ha alzato la mano, 0 se abbassata.
     pub hand: f64,
+    /// Solo chiamate native: flussi MJPEG locali della camera e dello schermo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cam_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_url: Option<String>,
 }
 
-/// Stato del media inviato da `call.js` a ogni cambiamento.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+/// Stato del media inviato da `call.js` (o dal motore nativo) a ogni cambiamento.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct MediaState {
     /// `connecting`, `connected`, `reconnecting` o `idle` (chiamata terminata).
@@ -96,7 +102,7 @@ impl CallSession {
 
 // ---------- utilità ----------
 
-async fn js(code: &str) -> Result<serde_json::Value, String> {
+pub(crate) async fn js(code: &str) -> Result<serde_json::Value, String> {
     document::eval(code).await.map_err(|e| match e {
         document::EvalError::InvalidJs(s) | document::EvalError::Communication(s) => js_message(&s),
         other => other.to_string(),
@@ -181,12 +187,7 @@ async fn connect(mut store: Store, room_id: String, t: shared::CallToken, mic: b
         c.chat_seen_ms = now_ms();
         c.generation
     };
-    let code = format!(
-        "return await window.faxCall.join({}, {}, {{ mic: {mic}, cam: {cam} }});",
-        serde_json::to_string(&t.url).unwrap_or_default(),
-        serde_json::to_string(&t.token).unwrap_or_default(),
-    );
-    let res = js(&code).await;
+    let res = backend::join(t, mic, cam).await;
     if store.call.peek().generation != generation {
         // Nel frattempo l'utente è uscito o è entrato in un'altra chiamata.
         return;
@@ -196,9 +197,9 @@ async fn connect(mut store: Store, room_id: String, t: shared::CallToken, mic: b
             store.call.write().reset();
             store.set_error(format!("Connessione alla chiamata fallita: {e}"));
         }
-        Ok(v) => {
-            if let Some(w) = v.get("warning").and_then(|w| w.as_str()) {
-                store.set_error(w.to_string());
+        Ok(warning) => {
+            if let Some(w) = warning {
+                store.set_error(w);
             }
             {
                 let mut c = store.call.write();
@@ -212,12 +213,9 @@ async fn connect(mut store: Store, room_id: String, t: shared::CallToken, mic: b
 
 /// Riceve gli aggiornamenti di stato da `call.js` finché la chiamata è attiva.
 async fn listen(mut store: Store, generation: u64) {
-    let mut ev = document::eval(
-        "window.faxCall.subscribe((s) => { try { dioxus.send(s); } catch (_) {} });\
-         await new Promise(() => {});",
-    );
+    let mut states = backend::states();
     let mut first = true;
-    while let Ok(st) = ev.recv::<MediaState>().await {
+    while let Some(st) = states.next().await {
         if store.call.peek().generation != generation {
             break;
         }
@@ -282,13 +280,150 @@ pub async fn leave_call(mut store: Store) {
     }
     // Prima si chiude il media, poi si aggiorna lo stato: il reset smonta la
     // vista che ha avviato questo task, che verrebbe così cancellato.
-    let _ = js("return window.faxCall ? await window.faxCall.leave() : true;").await;
+    backend::leave().await;
     store.call.write().reset();
 }
 
 async fn toggle(store: Store, what: &str) {
-    if let Err(e) = js(&format!("return await window.faxCall.{what}();")).await {
+    if let Err(e) = backend::toggle(what).await {
         store.set_error(format!("Operazione non riuscita: {e}"));
+    }
+}
+
+/// Dove gira il media: `livekit-client` nella pagina (web, mobile, desktop
+/// non Linux) oppure il motore nativo `rtc` (desktop Linux, dove WebKitGTK non
+/// ha WebRTC). In entrambi i casi `call.js` disegna la griglia dei video.
+pub(crate) mod backend {
+    use super::{MediaState, js};
+    use futures::Stream;
+    use std::pin::Pin;
+
+    pub async fn join(
+        t: shared::CallToken,
+        mic: bool,
+        cam: bool,
+    ) -> Result<Option<String>, String> {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        {
+            let prefs = js("return window.faxCall ? window.faxCall.prefs() : null")
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            crate::rtc::join(t.url, t.token, mic, cam, prefs).await
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        {
+            let code = format!(
+                "return await window.faxCall.join({}, {}, {{ mic: {mic}, cam: {cam} }});",
+                serde_json::to_string(&t.url).unwrap_or_default(),
+                serde_json::to_string(&t.token).unwrap_or_default(),
+            );
+            let v = js(&code).await?;
+            Ok(v.get("warning")
+                .and_then(|w| w.as_str())
+                .map(str::to_string))
+        }
+    }
+
+    /// Flusso degli stati della chiamata. Col motore nativo ogni stato va anche a
+    /// `call.js`, che aggiorna i riquadri.
+    pub fn states() -> Pin<Box<dyn Stream<Item = MediaState>>> {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        {
+            let rx = crate::rtc::subscribe();
+            Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+                rx.changed().await.ok()?;
+                let st = rx.borrow_and_update().clone();
+                render(&st);
+                Some((st, rx))
+            }))
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        {
+            let ev = dioxus::prelude::document::eval(
+                "window.faxCall.subscribe((s) => { try { dioxus.send(s); } catch (_) {} });\
+                 await new Promise(() => {});",
+            );
+            Box::pin(futures::stream::unfold(ev, |mut ev| async move {
+                let st = ev.recv::<MediaState>().await.ok()?;
+                Some((st, ev))
+            }))
+        }
+    }
+
+    /// Passa lo stato nativo a `call.js` per disegnare i riquadri.
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    pub fn render(st: &MediaState) {
+        let json = serde_json::to_string(st).unwrap_or_else(|_| "null".into());
+        dioxus::prelude::document::eval(&format!(
+            "window.faxCall && window.faxCall.nativeState({json})"
+        ));
+    }
+
+    pub async fn leave() {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        {
+            crate::rtc::leave().await;
+            render(&MediaState {
+                status: "idle".into(),
+                ..Default::default()
+            });
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        {
+            let _ = js("return window.faxCall ? await window.faxCall.leave() : true;").await;
+        }
+    }
+
+    /// `what` è il nome della funzione di `call.js` (`toggleMic`, `toggleCam`…).
+    pub async fn toggle(what: &str) -> Result<(), String> {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        {
+            use crate::rtc::Toggle;
+            let t = match what {
+                "toggleMic" => Toggle::Mic,
+                "toggleCam" => Toggle::Cam,
+                "toggleScreen" => Toggle::Screen,
+                "toggleHand" => Toggle::Hand,
+                other => return Err(format!("azione sconosciuta: {other}")),
+            };
+            crate::rtc::toggle(t).await.map(|_| ())
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        {
+            js(&format!("return await window.faxCall.{what}();"))
+                .await
+                .map(|_| ())
+        }
+    }
+
+    /// Dispositivi disponibili, nella forma di `faxCall.devices()`.
+    pub async fn devices(ask: bool) -> Result<serde_json::Value, String> {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        {
+            let _ = ask;
+            Ok(crate::rtc::devices().await)
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        {
+            js(&format!(
+                "return window.faxCall ? await window.faxCall.devices({ask}) : {{ supported: false }}"
+            ))
+            .await
+        }
+    }
+
+    /// Salva le preferenze (localStorage via `call.js`) e le applica alla chiamata.
+    pub async fn set_prefs(json: &str) -> Result<(), String> {
+        let v = js(&format!("return await window.faxCall.setPrefs({json})")).await?;
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        if let Ok(p) = serde_json::from_value(v) {
+            crate::rtc::set_prefs(p);
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        let _ = v;
+        Ok(())
     }
 }
 
@@ -386,6 +521,17 @@ fn CallLobby(room_id: String) -> Element {
     let mut cam = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut inside = use_signal(Vec::<String>::new);
+    // Microfono e camera iniziali dalle impostazioni delle chiamate.
+    use_hook(move || {
+        spawn(async move {
+            if let Ok(p) = js("return window.faxCall ? window.faxCall.prefs() : null").await
+                && p.is_object()
+            {
+                mic.set(p["joinMic"].as_bool().unwrap_or(true));
+                cam.set(p["joinCam"].as_bool().unwrap_or(false));
+            }
+        });
+    });
 
     // Chi è in chiamata ora: aggiornato ogni 5 secondi finché la vista è aperta.
     let rid = room_id.clone();

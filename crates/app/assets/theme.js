@@ -22,5 +22,15 @@
       try { localStorage.setItem(KEY, dark ? "dark" : "light"); } catch (_) {}
       return dark;
     },
+    // "light", "dark" oppure "system" (segue la preferenza del sistema).
+    mode: () => saved() || "system",
+    set: (mode) => {
+      try {
+        if (mode === "system") localStorage.removeItem(KEY);
+        else localStorage.setItem(KEY, mode);
+      } catch (_) {}
+      apply(mode === "system" ? !!(media && media.matches) : mode === "dark");
+      return root.classList.contains("dark");
+    },
   };
 })();

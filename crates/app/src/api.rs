@@ -1,5 +1,8 @@
 //! Client HTTP per il backend `fax-server` (admin, file, token chiamate).
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use matrix_sdk::{Client, ruma::api::client::account::request_openid_token};
 use reqwest::{Method, StatusCode};
@@ -26,11 +29,41 @@ fn enc(s: &str) -> String {
     urlencoding::encode(s).into_owned()
 }
 
+/// Tempo massimo di una chiamata JSON al backend: oltre, con una rete pessima, è meglio
+/// fallire e riprovare che restare appesi per sempre (su wasm non c'è un default).
+const API_TIMEOUT: Duration = Duration::from_secs(30);
+/// Tentativi per le richieste idempotenti (GET, PUT su S3) in caso di errore di rete.
+const ATTEMPTS: u32 = 3;
+
+/// Errore di rete (connessione caduta, timeout): ha senso riprovare.
+fn transient(e: &reqwest::Error) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        e.is_connect() || e.is_timeout() || e.is_request() || e.is_body()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Su wasm fetch non distingue i casi: ogni errore senza stato HTTP è di rete.
+        e.status().is_none()
+    }
+}
+
+fn http_client() -> reqwest::Client {
+    let b = reqwest::Client::builder();
+    #[cfg(not(target_arch = "wasm32"))]
+    // Niente timeout totale (gli upload grandi su linee lente durano minuti), ma una
+    // connessione che non si apre o resta muta viene chiusa.
+    let b = b
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60));
+    b.build().unwrap_or_default()
+}
+
 impl Api {
     pub fn new(base: &str, matrix: Client) -> Self {
         Self {
             base: base.trim_end_matches('/').to_string(),
-            http: reqwest::Client::new(),
+            http: http_client(),
             matrix,
             session: Arc::new(Mutex::new(None)),
         }
@@ -50,6 +83,7 @@ impl Api {
         let res: SessionResponse = self
             .http
             .post(format!("{}/api/session", self.base))
+            .timeout(API_TIMEOUT)
             .json(&SessionRequest {
                 openid_token: openid.access_token,
             })
@@ -93,14 +127,30 @@ impl Api {
         body: Option<&B>,
     ) -> anyhow::Result<reqwest::Response> {
         let url = format!("{}/api{path}", self.base);
-        for attempt in 0..2 {
-            let token = self.token(attempt > 0).await?;
-            let mut req = self.http.request(method.clone(), &url).bearer_auth(token);
+        let idempotent = method == Method::GET;
+        let mut renewed = false;
+        let mut net_errors = 0;
+        loop {
+            let token = self.token(renewed).await?;
+            let mut req = self
+                .http
+                .request(method.clone(), &url)
+                .bearer_auth(token)
+                .timeout(API_TIMEOUT);
             if let Some(b) = body {
                 req = req.json(b);
             }
-            let res = req.send().await?;
-            if res.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+            let res = match req.send().await {
+                Ok(r) => r,
+                Err(e) if idempotent && transient(&e) && net_errors + 1 < ATTEMPTS => {
+                    net_errors += 1;
+                    matrix_sdk::sleep::sleep(Duration::from_secs(1 << net_errors)).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if res.status() == StatusCode::UNAUTHORIZED && !renewed {
+                renewed = true;
                 continue; // JWT scaduto: rinnova e riprova
             }
             if !res.status().is_success() {
@@ -115,7 +165,6 @@ impl Api {
             }
             return Ok(res);
         }
-        unreachable!()
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
@@ -184,12 +233,25 @@ impl Api {
                 },
             )
             .await?;
-        let mut req = self.http.put(&url.url).body(bytes);
-        if let Some(ct) = content_type {
-            req = req.header(reqwest::header::CONTENT_TYPE, ct);
+        // Il PUT su un URL presigned è idempotente: se la rete cade a metà si riprova.
+        let mut attempt = 1;
+        loop {
+            let mut req = self.http.put(&url.url).body(bytes.clone());
+            if let Some(ct) = &content_type {
+                req = req.header(reqwest::header::CONTENT_TYPE, ct);
+            }
+            match req.send().await {
+                Ok(res) => {
+                    res.error_for_status()?;
+                    return Ok(());
+                }
+                Err(e) if transient(&e) && attempt < ATTEMPTS => {
+                    attempt += 1;
+                    matrix_sdk::sleep::sleep(Duration::from_secs(2)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        req.send().await?.error_for_status()?;
-        Ok(())
     }
 
     /// URL presigned di download. Con `inline` il browser può mostrare/riprodurre il
@@ -200,6 +262,16 @@ impl Api {
         path: &str,
         inline: bool,
     ) -> anyhow::Result<String> {
+        Ok(self.download_url_ttl(room_id, path, inline).await?.0)
+    }
+
+    /// Come `download_url`, con la validità residua dell'URL in secondi.
+    pub async fn download_url_ttl(
+        &self,
+        room_id: &str,
+        path: &str,
+        inline: bool,
+    ) -> anyhow::Result<(String, u64)> {
         let u: PresignedUrl = self
             .get(&format!(
                 "/rooms/{}/files/download-url?path={}&inline={inline}",
@@ -207,7 +279,7 @@ impl Api {
                 enc(path)
             ))
             .await?;
-        Ok(u.url)
+        Ok((u.url, u.expires_in))
     }
 
     pub async fn create_folder(&self, room_id: &str, path: &str) -> anyhow::Result<()> {

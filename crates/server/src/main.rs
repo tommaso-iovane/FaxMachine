@@ -12,7 +12,7 @@ use axum::{
     Router,
     routing::{get, post},
 };
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
 use crate::{config::Config, files::Storage, homeserver::Homeserver};
@@ -75,6 +75,8 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .nest("/api", api)
+        // Risposte JSON compresse (elenchi file, rubrica): meno byte su reti lente.
+        .layer(CompressionLayer::new())
         .layer(CorsLayer::very_permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state);

@@ -87,6 +87,36 @@ docker compose logs -f fax-server
 
 Dentro la rete docker il backend ascolta su `0.0.0.0:8080`; Caddy lo espone sotto `/api`.
 
+### Dietro un reverse proxy esistente (es. Nginx Proxy Manager)
+
+`deploy/docker-compose.npm.yml` non apre 80/443: un gateway interno (`fax-gateway`, Caddy
+senza TLS, `deploy/Caddyfile.npm`) mette su **un solo host** client web, `/api`,
+`/_matrix` e S3 (path-style, `/fax-machine/...`). Basta quindi un DNS per l'app e uno per
+LiveKit. I container `fax-gateway`, `fax-livekit` e `fax-continuwuity` entrano nella rete
+docker del proxy (`PROXY_NETWORK`, per NPM `npm_default`).
+
+```bash
+cd deploy
+cp npm.env.example npm.env    # host, rete del proxy e segreti; bot e admin si creano da soli
+docker compose -f docker-compose.npm.yml --env-file npm.env up -d
+```
+
+Proxy host da creare nel proxy esterno (SSL Let's Encrypt, Force SSL, *Websockets Support*):
+
+| Host | Destinazione |
+|---|---|
+| `PUBLIC_HOST` | `http://fax-gateway:80` |
+| `RTC_HOST` | `http://fax-livekit:7880` |
+| host del solo homeserver (opzionale) | `http://fax-continuwuity:8008` |
+
+In NPM conviene alzare il limite del body per gli upload (tab *Advanced*:
+`client_max_body_size 0;`). Le porte 7881/tcp e 50000-50100/udp restano pubblicate
+direttamente dall'host.
+
+Su una VM piccola conviene compilare l'immagine del backend altrove e caricarla:
+`docker build -f deploy/Dockerfile.server -t fax-machine/fax-server:latest .` e poi
+`docker save fax-machine/fax-server:latest | ssh <host> docker load`.
+
 ## Sviluppo locale
 
 ```bash
@@ -144,8 +174,14 @@ il sito web viene copiato anche in `deploy/web/`. Le piattaforme che l'host non 
 compilare (mac/ios fuori da macOS, Windows senza mingw + makensis, Android senza
 SDK/NDK) vengono saltate con il motivo.
 
-Dipendenze per Linux desktop: `libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libssl-dev`
-(oltre ai plugin GStreamer per audio e video).
+Dipendenze per Linux desktop: `libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libssl-dev
+libclang-dev` (`libclang` serve ai binding V4L2 della camera), oltre ai plugin GStreamer per
+audio e video in chat. La libwebrtc delle chiamate la scarica già compilata `webrtc-sys`.
+
+Le chiamate sul desktop Linux non usano la webview: la WebKitGTK delle distro è compilata
+senza WebRTC. Il media passa dal SDK Rust di LiveKit (`crates/app/src/rtc/`): microfono e
+casse con PulseAudio/PipeWire, camera con V4L2, condivisione schermo con il portale xdg
+(PipeWire). Su web, mobile e sugli altri desktop resta `livekit-client` nella pagina.
 
 Al login si indica l'URL del server (`https://matrix.<dominio>`). Il backend si
 aspetta di default sullo stesso host, sotto `/api`; in «Avanzate» si può cambiare.

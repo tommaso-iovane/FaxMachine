@@ -1,0 +1,101 @@
+# Variante dello stack per un host che ha già un reverse proxy con TLS
+# (es. Nginx Proxy Manager). Niente Caddy pubblico: un gateway interno (Caddy senza TLS)
+# instrada homeserver, /api, S3 e client web su un solo host, e il proxy esterno
+# lo raggiunge sulla rete docker condivisa `${PROXY_NETWORK}`.
+#
+#   docker compose -f docker-compose.npm.yml --env-file npm.env up -d
+#
+# Host da configurare nel proxy esterno (tutti con websocket attivi):
+#   ${PUBLIC_HOST}   -> fax-gateway:80     (app web, /api, /_matrix, S3 /fax-machine)
+#   ${RTC_HOST}      -> fax-livekit:7880   (segnalazione LiveKit)
+#   ${HS_HOST}       -> fax-continuwuity:8008 (opzionale: homeserver per altri client Matrix)
+name: fax-machine
+
+services:
+  continuwuity:
+    image: forgejo.ellis.link/continuwuation/continuwuity:latest
+    container_name: fax-continuwuity
+    command: /sbin/conduwuit
+    restart: unless-stopped
+    stdin_open: true   # console admin: `docker compose attach continuwuity`
+    tty: true
+    volumes:
+      - ./data/continuwuity:/var/lib/continuwuity
+    environment:
+      CONTINUWUITY_SERVER_NAME: ${SERVER_NAME}
+      CONTINUWUITY_DATABASE_PATH: /var/lib/continuwuity
+      CONTINUWUITY_ADDRESS: 0.0.0.0
+      CONTINUWUITY_PORT: 8008
+      # Nessuna registrazione libera: gli account li crea l'admin.
+      CONTINUWUITY_ALLOW_REGISTRATION: "false"
+      CONTINUWUITY_MAX_REQUEST_SIZE: 104857600
+      CONTINUWUITY_WELL_KNOWN__CLIENT: https://${PUBLIC_HOST}
+      CONTINUWUITY_WELL_KNOWN__SERVER: ${PUBLIC_HOST}:443
+      # Bootstrap: account di servizio e primo admin (errori ignorati ai riavvii).
+      CONTINUWUITY_ADMIN_EXECUTE: '["users create fax-bot ${BOT_PASSWORD}", "users make-user-admin @fax-bot:${SERVER_NAME}", "users create ${ADMIN_USER} ${ADMIN_PASSWORD}", "users make-user-admin @${ADMIN_USER}:${SERVER_NAME}"]'
+      CONTINUWUITY_ADMIN_EXECUTE_ERRORS_IGNORE: "true"
+    networks: [default, proxy]
+
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: fax-livekit
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+    ports:
+      - "7881:7881/tcp"
+      - "50000-50100:50000-50100/udp"
+    networks: [default, proxy]
+
+  s3:
+    image: rustfs/rustfs:latest
+    restart: unless-stopped
+    volumes:
+      - ./data/s3:/data
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
+
+  fax-server:
+    image: fax-machine/fax-server:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    restart: unless-stopped
+    depends_on: [continuwuity, s3]
+    environment:
+      RUST_LOG: info,server=debug
+      HOMESERVER_URL: http://continuwuity:8008
+      MATRIX_SERVER_NAME: ${SERVER_NAME}
+      BOT_USER: fax-bot
+      BOT_PASSWORD: ${BOT_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      S3_ENDPOINT: http://s3:9000
+      # S3 esposto dal gateway sullo stesso host (path-style: /<bucket>/...).
+      S3_PUBLIC_ENDPOINT: https://${PUBLIC_HOST}
+      S3_BUCKET: fax-machine
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_CORS_ORIGINS: "*"
+      LIVEKIT_URL: wss://${RTC_HOST}
+      LIVEKIT_API_URL: http://livekit:7880
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+
+  gateway:
+    image: caddy:2
+    container_name: fax-gateway
+    restart: unless-stopped
+    depends_on: [continuwuity, fax-server, s3]
+    volumes:
+      - ./Caddyfile.npm:/etc/caddy/Caddyfile:ro
+      - ./web:/srv/web:ro          # build web dell'app (vedi README)
+    networks: [default, proxy]
+
+networks:
+  proxy:
+    name: ${PROXY_NETWORK}
+    external: true

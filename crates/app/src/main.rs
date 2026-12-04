@@ -1,22 +1,77 @@
 mod api;
 mod markdown;
 mod matrix;
+mod net;
 mod persist;
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+mod rtc;
 mod store;
+mod thumb;
 mod ui;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod webview;
 
 use dioxus::prelude::*;
 
-const MAIN_CSS: Asset = asset!("/assets/main.css");
+// Stili e tema devono esserci prima del primo frame, altrimenti per un istante si vede
+// la pagina senza CSS (sfondo nero della webview e logo enorme). Su web `with_static_head`
+// fa scrivere a `dx` i tag direttamente nell'index.html; sul desktop li inietta
+// `desktop_config` con `with_custom_head`; solo su mobile restano i tag nel componente.
+const MAIN_CSS: Asset = asset!(
+    "/assets/main.css",
+    AssetOptions::css().with_static_head(cfg!(feature = "web"))
+);
+// call.css sovrascrive main.css e deve venire dopo: `dx` non garantisce l'ordine dei tag
+// statici, quindi su web resta nel componente (serve solo per le chiamate, niente flash).
 const CALL_CSS: Asset = asset!("/assets/call.css");
 const CALL_JS: Asset = asset!("/assets/call.js");
-const THEME_JS: Asset = asset!("/assets/theme.js");
+const THEME_JS: Asset = asset!(
+    "/assets/theme.js",
+    AssetOptions::js().with_static_head(cfg!(feature = "web"))
+);
 
 fn main() {
+    #[cfg(feature = "desktop")]
+    dioxus::LaunchBuilder::desktop()
+        .with_cfg(desktop_config())
+        .launch(App);
+    #[cfg(not(feature = "desktop"))]
     dioxus::launch(App);
 }
+
+/// Finestra desktop senza la barra del titolo di sistema: la disegna
+/// `ui::titlebar::Titlebar`. Su macOS la barra nativa diventa trasparente e
+/// restano solo i semafori, che l'utente si aspetta (e con loro il menu globale).
+#[cfg(feature = "desktop")]
+fn desktop_config() -> dioxus::desktop::Config {
+    use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
+
+    let window = WindowBuilder::new()
+        .with_title("Fax Machine")
+        .with_inner_size(LogicalSize::new(1280.0, 820.0))
+        .with_min_inner_size(LogicalSize::new(720.0, 480.0));
+    #[cfg(target_os = "macos")]
+    let window = {
+        use dioxus::desktop::tao::platform::macos::WindowBuilderExtMacOS;
+        window
+            .with_titlebar_transparent(true)
+            .with_fullsize_content_view(true)
+            .with_title_hidden(true)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let window = window.with_decorations(false);
+
+    // Tema applicato in modo sincrono (script inline) e CSS bloccanti nell'<head>:
+    // il primo frame è già quello definitivo.
+    let head = format!(
+        r#"<link rel="stylesheet" href="{MAIN_CSS}"><link rel="stylesheet" href="{CALL_CSS}"><script>{}</script>"#,
+        include_str!("../assets/theme.js")
+    );
+    Config::new().with_window(window).with_custom_head(head)
+}
+
+/// Vero solo dove stili e tema non sono già nell'<head> della pagina (mobile).
+const HEAD_IN_RSX: bool = !cfg!(any(feature = "web", feature = "desktop"));
 
 #[component]
 fn App() -> Element {
@@ -24,6 +79,9 @@ fn App() -> Element {
 
     #[cfg(all(feature = "desktop", target_os = "linux"))]
     use_hook(webview::enable_media);
+
+    #[cfg(all(debug_assertions, feature = "desktop"))]
+    use_hook(dev_script);
 
     // Al primo avvio prova a ripristinare la sessione salvata.
     use_hook(move || {
@@ -41,16 +99,61 @@ fn App() -> Element {
     });
 
     rsx! {
-        document::Stylesheet { href: MAIN_CSS }
-        document::Stylesheet { href: CALL_CSS }
-        document::Script { src: THEME_JS }
+        if HEAD_IN_RSX {
+            document::Stylesheet { href: MAIN_CSS }
+            document::Script { src: THEME_JS }
+        }
+        if !cfg!(feature = "desktop") {
+            document::Stylesheet { href: CALL_CSS }
+        }
         document::Script { src: CALL_JS }
         document::Meta { name: "viewport", content: "width=device-width, initial-scale=1, viewport-fit=cover" }
-        if store.client.read().is_some() {
-            ui::shell::Shell {}
-        } else {
-            ui::login::Login {}
+        div { class: if cfg!(feature = "desktop") { "app-root framed" } else { "app-root" },
+            {titlebar()}
+            if store.client.read().is_some() {
+                ui::shell::Shell {}
+            } else {
+                ui::login::Login {}
+            }
         }
         ui::Toast {}
     }
+}
+
+/// Solo build di debug del desktop: con `FAX_DEV_SCRIPT=<file.js>` esegue il file
+/// nella webview ogni volta che cambia e stampa il risultato su stderr. Serve a
+/// pilotare l'app nei test: su Wayland non ci sono xdotool né screenshot.
+#[cfg(all(debug_assertions, feature = "desktop"))]
+fn dev_script() {
+    let Some(path) = std::env::var_os("FAX_DEV_SCRIPT") else {
+        return;
+    };
+    spawn(async move {
+        let mut seen = None;
+        loop {
+            let _ = document::eval("await new Promise(r => setTimeout(r, 500)); return 0;").await;
+            let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if seen == Some(mtime) {
+                continue;
+            }
+            seen = Some(mtime);
+            let Ok(code) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let res = document::eval(&code).await;
+            eprintln!("[dev-script] {res:?}");
+        }
+    });
+}
+
+#[cfg(feature = "desktop")]
+fn titlebar() -> Element {
+    rsx! { ui::titlebar::Titlebar {} }
+}
+
+#[cfg(not(feature = "desktop"))]
+fn titlebar() -> Element {
+    rsx! {}
 }

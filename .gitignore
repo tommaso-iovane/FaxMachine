@@ -1,6 +1,7 @@
 /target
 /dist
 .env
+deploy/npm.env
 deploy/data/
 deploy/web/*
 !deploy/web/.gitkeep

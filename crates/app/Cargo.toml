@@ -11,7 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 web = ["dioxus/web"]
-desktop = ["dioxus/desktop", "dep:webkit2gtk"]
+desktop = ["dioxus/desktop", "dep:webkit2gtk", "dep:livekit", "dep:v4l", "dep:zune-jpeg", "dep:jpeg-encoder", "dep:tokio"]
 mobile = ["dioxus/mobile"]
 
 [dependencies]
@@ -25,6 +25,8 @@ dioxus = { version = "0.7", features = ["router"] }
 futures = "0.3"
 urlencoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+imagesize = "0.15.0"
+base64 = "0.22"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 matrix-sdk = { version = "0.20", features = ["bundled-sqlite", "markdown"] }
@@ -35,9 +37,16 @@ open = "5"
 # La versione deve coincidere con quella usata da wry.
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "=2.0.1", features = ["v2_38"], optional = true }
+# Chiamate native sul desktop Linux: la WebKitGTK delle distro non ha WebRTC, quindi il
+# media passa dal SDK Rust di LiveKit (libwebrtc), camera da V4L2, video alla webview in MJPEG.
+livekit = { version = "0.12.2", features = ["rustls-tls-native-roots"], optional = true }
+v4l = { version = "0.14", optional = true }
+zune-jpeg = { version = "0.5", optional = true }
+jpeg-encoder = { version = "0.7", features = ["simd"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 matrix-sdk = { version = "0.20", default-features = false, features = ["indexeddb", "js", "e2e-encryption", "markdown"] }
-web-sys = { version = "0.3", features = ["Window", "Storage"] }
+web-sys = { version = "0.3", features = ["Window", "Storage", "Navigator"] }
 js-sys = "0.3"
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
