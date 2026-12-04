@@ -1,0 +1,90 @@
+mod admin;
+mod auth;
+mod calls;
+mod config;
+mod error;
+mod files;
+mod homeserver;
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    routing::{get, post},
+};
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tracing_subscriber::EnvFilter;
+
+use crate::{config::Config, files::Storage, homeserver::Homeserver};
+
+pub struct AppState {
+    pub cfg: Config,
+    pub hs: Homeserver,
+    pub storage: Storage,
+}
+
+pub type SharedState = Arc<AppState>;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let cfg = Config::from_env()?;
+    let hs = Homeserver::new(&cfg);
+    hs.bot_login().await?;
+    tracing::info!("account di servizio {} autenticato", hs.bot_user_id);
+    let storage = Storage::new(&cfg);
+    storage.ensure_bucket().await?;
+
+    let bind = cfg.bind_addr.clone();
+    let state: SharedState = Arc::new(AppState { cfg, hs, storage });
+    {
+        let st = state.clone();
+        tokio::spawn(async move { st.hs.run_invite_loop().await });
+    }
+
+    let api = Router::new()
+        .route("/session", post(auth::create_session))
+        .route("/users", get(admin::directory))
+        .route(
+            "/admin/users",
+            get(admin::list_users).post(admin::create_user),
+        )
+        .route(
+            "/admin/users/{user_id}/deactivate",
+            post(admin::deactivate_user),
+        )
+        .route(
+            "/rooms/{room_id}/files",
+            get(files::list).delete(files::delete),
+        )
+        .route("/rooms/{room_id}/files/upload-url", post(files::upload_url))
+        .route(
+            "/rooms/{room_id}/files/download-url",
+            get(files::download_url),
+        )
+        .route("/rooms/{room_id}/folders", post(files::create_folder))
+        .route("/rooms/{room_id}/call-token", post(calls::call_token))
+        .route(
+            "/rooms/{room_id}/call-participants",
+            get(calls::call_participants),
+        );
+
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .nest("/api", api)
+        .layer(CorsLayer::very_permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    tracing::info!("fax-server in ascolto su {bind}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}

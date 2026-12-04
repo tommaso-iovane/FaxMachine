@@ -1,0 +1,155 @@
+use dioxus::prelude::*;
+
+use crate::{
+    matrix,
+    matrix::Mx,
+    store::Store,
+    ui::{
+        icons::{Avatar, Icon},
+        short_name,
+    },
+};
+
+#[component]
+pub fn Members(room_id: String) -> Element {
+    let mut store = use_context::<Store>();
+    let mut invitee = use_signal(String::new);
+    let mut confirm_leave = use_signal(|| false);
+    let rid = room_id.clone();
+    let mut members = use_resource(move || {
+        let rid = rid.clone();
+        async move {
+            let room = matrix::room(&store.client(), &rid).ok()?;
+            store.report(matrix::members(&room).await)
+        }
+    });
+    let me = store
+        .client
+        .read()
+        .as_ref()
+        .and_then(|c| c.user_id().map(|u| u.to_string()))
+        .unwrap_or_default();
+    let my_power = members
+        .read()
+        .as_ref()
+        .and_then(|m| {
+            m.as_ref()?
+                .iter()
+                .find(|x| x.user_id == me)
+                .map(|x| x.power)
+        })
+        .unwrap_or(0);
+    let bot = store
+        .api
+        .read()
+        .as_ref()
+        .and_then(|a| a.service_user_id())
+        .unwrap_or_default();
+    let count = members
+        .read()
+        .as_ref()
+        .and_then(|m| m.as_ref().map(|l| l.len()))
+        .unwrap_or(0);
+
+    let invite_rid = room_id.clone();
+    let leave_rid = room_id.clone();
+
+    rsx! {
+        div { class: "page narrow",
+            div { class: "page-head",
+                div {
+                    h2 { "Membri" span { class: "pill", "{count}" } }
+                    p { class: "muted", "Chi fa parte della stanza e con quale ruolo." }
+                }
+            }
+            form { class: "inline-form",
+                onsubmit: move |evt: FormEvent| {
+                    evt.prevent_default();
+                    let (rid, uid) = (invite_rid.clone(), invitee().trim().to_string());
+                    spawn(async move {
+                        if let Some(room) = store.report(matrix::room(&store.client(), &rid))
+                            && store.report(matrix::invite(&room, &uid).await).is_some() {
+                                invitee.set(String::new());
+                                members.restart();
+                            }
+                    });
+                },
+                div { class: "input-icon grow",
+                    Icon { name: "user-plus" }
+                    input { class: "input", value: "{invitee}", placeholder: "@utente:server", oninput: move |e| invitee.set(e.value()) }
+                }
+                button { r#type: "submit", class: "btn primary", disabled: invitee().trim().is_empty(), "Invita" }
+            }
+            div { class: "list-card",
+                match members.read().as_ref() {
+                    Some(Some(list)) => rsx! {
+                        for m in list.clone() {
+                            div { key: "{m.user_id}", class: "list-item",
+                                Avatar { seed: m.user_id.clone(), label: m.name.clone() }
+                                div { class: "list-meta",
+                                    strong {
+                                        "{m.name}"
+                                        if m.user_id == me { span { class: "muted", " (tu)" } }
+                                    }
+                                    span { "{m.user_id}" }
+                                }
+                                if m.user_id == bot { span { class: "pill", "Servizio" } }
+                                else if m.power >= 100 { span { class: "pill primary", "Admin" } }
+                                else if m.power >= 50 { span { class: "pill success", "Moderatore" } }
+                                if m.user_id != me && m.user_id != bot {
+                                    button { class: "icon-btn ghost sm", title: "Messaggio diretto a {short_name(&m.user_id)}",
+                                        onclick: {
+                                            let uid = m.user_id.clone();
+                                            move |_| { let uid = uid.clone(); async move { store.open_dm(&uid).await; } }
+                                        },
+                                        Icon { name: "chat" }
+                                    }
+                                }
+                                if my_power >= 50 && m.user_id != me && m.power < my_power && m.user_id != bot {
+                                    button { class: "icon-btn ghost sm danger-hover", title: "Rimuovi {short_name(&m.user_id)}",
+                                        onclick: {
+                                            let (rid, uid) = (room_id.clone(), m.user_id.clone());
+                                            move |_| { let (rid, uid) = (rid.clone(), uid.clone()); async move {
+                                                if let Some(room) = store.report(matrix::room(&store.client(), &rid)) {
+                                                    store.report(matrix::kick(&room, &uid).await);
+                                                    members.restart();
+                                                }
+                                            }}
+                                        },
+                                        Icon { name: "user-x" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    _ => rsx! {
+                        for i in 0..3 { div { key: "{i}", class: "skeleton-row", span { class: "skeleton circle" } span { class: "skeleton line" } } }
+                    },
+                }
+            }
+            div { class: "callout danger",
+                span { class: "callout-icon", Icon { name: "logout" } }
+                div { class: "callout-body",
+                    strong { "Esci dalla stanza" }
+                    p { "Non riceverai più messaggi; per rientrare servirà un nuovo invito." }
+                }
+                if confirm_leave() {
+                    div { class: "row",
+                        button { class: "btn ghost", onclick: move |_| confirm_leave.set(false), "Annulla" }
+                        button { class: "btn danger",
+                            onclick: move |_| { let rid = leave_rid.clone(); async move {
+                                if let Some(room) = store.report(matrix::room(&store.client(), &rid))
+                                    && store.report(room.leave().await.mx()).is_some() {
+                                        store.selected.set(None);
+                                    }
+                            }},
+                            "Conferma uscita"
+                        }
+                    }
+                } else {
+                    button { class: "btn danger-outline", onclick: move |_| confirm_leave.set(true), "Esci" }
+                }
+            }
+        }
+    }
+}

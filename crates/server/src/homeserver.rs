@@ -1,0 +1,480 @@
+//! Integrazione con Continuwuity.
+//!
+//! Continuwuity non espone un'API HTTP di amministrazione: la gestione utenti
+//! avviene inviando comandi `!admin ...` nella admin room. Il backend usa un
+//! account di servizio ("bot"), amministratore del server, che:
+//! - esegue i comandi admin e legge la risposta del server;
+//! - entra nelle stanze dell'app (su invito) per poter verificare i membri;
+//! - valida gli OpenID token dei client.
+use std::{collections::HashSet, time::Duration};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use shared::UserSummary;
+use tokio::sync::{Mutex, RwLock};
+
+use crate::{
+    config::Config,
+    error::{ApiError, ApiResult},
+};
+
+pub struct Homeserver {
+    http: reqwest::Client,
+    base: String,
+    pub server_name: String,
+    bot_localpart: String,
+    bot_password: String,
+    admin_room_alias: String,
+    token: RwLock<Option<String>>,
+    pub bot_user_id: String,
+    admin_room_id: RwLock<Option<String>>,
+    /// Serializza i comandi admin per poter associare le risposte.
+    admin_lock: Mutex<()>,
+}
+
+fn enc(s: &str) -> String {
+    urlencoding::encode(s).into_owned()
+}
+
+fn txn_id() -> String {
+    format!(
+        "fax{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+}
+
+impl Homeserver {
+    pub fn new(cfg: &Config) -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap(),
+            base: cfg.homeserver_url.clone(),
+            server_name: cfg.server_name.clone(),
+            bot_localpart: cfg.bot_user.clone(),
+            bot_password: cfg.bot_password.clone(),
+            admin_room_alias: cfg.admin_room_alias.clone(),
+            token: RwLock::new(None),
+            bot_user_id: format!("@{}:{}", cfg.bot_user, cfg.server_name),
+            admin_room_id: RwLock::new(None),
+            admin_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn user_id(&self, localpart: &str) -> String {
+        format!("@{localpart}:{}", self.server_name)
+    }
+
+    fn is_local(&self, user_id: &str) -> bool {
+        user_id
+            .rsplit_once(':')
+            .is_some_and(|(_, s)| s == self.server_name)
+    }
+
+    // ---------------- sessione bot ----------------
+
+    async fn password_login(&self, user: &str, password: &str) -> ApiResult<String> {
+        let res = self
+            .http
+            .post(format!("{}/_matrix/client/v3/login", self.base))
+            .json(&json!({
+                "type": "m.login.password",
+                "identifier": { "type": "m.id.user", "user": user },
+                "password": password,
+                "initial_device_display_name": "fax-server",
+            }))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(ApiError::Upstream(format!(
+                "login {user}: {}",
+                res.text().await.unwrap_or_default()
+            )));
+        }
+        let v: Value = res.json().await?;
+        v["access_token"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::Upstream("login senza access_token".into()))
+    }
+
+    pub async fn bot_login(&self) -> ApiResult<()> {
+        let t = self
+            .password_login(&self.bot_localpart, &self.bot_password)
+            .await?;
+        *self.token.write().await = Some(t);
+        Ok(())
+    }
+
+    async fn bot_token(&self) -> ApiResult<String> {
+        if let Some(t) = self.token.read().await.clone() {
+            return Ok(t);
+        }
+        self.bot_login().await?;
+        Ok(self.token.read().await.clone().unwrap_or_default())
+    }
+
+    /// Richiesta client-server autenticata come bot, con re-login su 401.
+    async fn bot_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> ApiResult<reqwest::Response> {
+        for attempt in 0..2 {
+            let mut req = self
+                .http
+                .request(method.clone(), format!("{}{path}", self.base))
+                .bearer_auth(self.bot_token().await?);
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            let res = req.send().await?;
+            if res.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                *self.token.write().await = None;
+                continue;
+            }
+            return Ok(res);
+        }
+        unreachable!()
+    }
+
+    async fn bot_json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> ApiResult<Value> {
+        let res = self.bot_request(method, path, body).await?;
+        let status = res.status();
+        if !status.is_success() {
+            return Err(ApiError::Upstream(format!(
+                "{path}: {status} {}",
+                res.text().await.unwrap_or_default()
+            )));
+        }
+        Ok(res.json().await?)
+    }
+
+    // ---------------- identità ----------------
+
+    /// Valida un OpenID token emesso dall'homeserver e restituisce l'MXID.
+    pub async fn openid_userinfo(&self, token: &str) -> ApiResult<String> {
+        #[derive(Deserialize)]
+        struct UserInfo {
+            sub: String,
+        }
+        let res = self
+            .http
+            .get(format!(
+                "{}/_matrix/federation/v1/openid/userinfo",
+                self.base
+            ))
+            .query(&[("access_token", token)])
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(ApiError::Unauthorized);
+        }
+        let info: UserInfo = res.json().await?;
+        if !self.is_local(&info.sub) {
+            return Err(ApiError::Forbidden);
+        }
+        Ok(info.sub)
+    }
+
+    // ---------------- membri ----------------
+
+    async fn joined_members(&self, room_id: &str) -> ApiResult<Option<HashSet<String>>> {
+        let res = self
+            .bot_request(
+                reqwest::Method::GET,
+                &format!("/_matrix/client/v3/rooms/{}/joined_members", enc(room_id)),
+                None,
+            )
+            .await?;
+        if res.status() == reqwest::StatusCode::FORBIDDEN
+            || res.status() == reqwest::StatusCode::NOT_FOUND
+        {
+            return Ok(None); // il bot non è nella stanza
+        }
+        if !res.status().is_success() {
+            return Err(ApiError::Upstream(format!(
+                "joined_members: {}",
+                res.status()
+            )));
+        }
+        let v: Value = res.json().await?;
+        Ok(Some(
+            v["joined"]
+                .as_object()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default(),
+        ))
+    }
+
+    /// `Ok(true)` se l'utente è membro; errore esplicito se il bot non è nella stanza.
+    pub async fn is_room_member(&self, room_id: &str, user_id: &str) -> ApiResult<bool> {
+        match self.joined_members(room_id).await? {
+            Some(m) => Ok(m.contains(user_id)),
+            None => Err(ApiError::BadRequest(format!(
+                "il servizio {} non è membro della stanza: invitalo per abilitare file e chiamate",
+                self.bot_user_id
+            ))),
+        }
+    }
+
+    async fn admin_room(&self) -> ApiResult<String> {
+        if let Some(id) = self.admin_room_id.read().await.clone() {
+            return Ok(id);
+        }
+        let v = self
+            .bot_json(
+                reqwest::Method::GET,
+                &format!(
+                    "/_matrix/client/v3/directory/room/{}",
+                    enc(&self.admin_room_alias)
+                ),
+                None,
+            )
+            .await?;
+        let id = v["room_id"]
+            .as_str()
+            .ok_or_else(|| ApiError::Upstream("admin room non trovata".into()))?
+            .to_string();
+        *self.admin_room_id.write().await = Some(id.clone());
+        Ok(id)
+    }
+
+    /// Gli admin del server sono i membri della admin room.
+    pub async fn is_admin(&self, user_id: &str) -> ApiResult<bool> {
+        let room = self.admin_room().await?;
+        Ok(self
+            .joined_members(&room)
+            .await?
+            .is_some_and(|m| m.contains(user_id)))
+    }
+
+    // ---------------- comandi admin ----------------
+
+    /// Invia `!admin <cmd>` nella admin room e attende la risposta del server.
+    async fn admin_command(&self, cmd: &str) -> ApiResult<String> {
+        let _guard = self.admin_lock.lock().await;
+        let room = self.admin_room().await?;
+        let sent = self
+            .bot_json(
+                reqwest::Method::PUT,
+                &format!(
+                    "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
+                    enc(&room),
+                    txn_id()
+                ),
+                Some(&json!({ "msgtype": "m.text", "body": format!("!admin {cmd}") })),
+            )
+            .await?;
+        let our_event = sent["event_id"].as_str().unwrap_or_default().to_string();
+
+        // Il server risponde con un messaggio (di norma in reply al nostro).
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let page = self
+                .bot_json(
+                    reqwest::Method::GET,
+                    &format!(
+                        "/_matrix/client/v3/rooms/{}/messages?dir=b&limit=20",
+                        enc(&room)
+                    ),
+                    None,
+                )
+                .await?;
+            let Some(chunk) = page["chunk"].as_array() else {
+                continue;
+            };
+            // chunk è in ordine dal più recente: considera solo eventi successivi al nostro.
+            let mut after_ours = Vec::new();
+            for ev in chunk {
+                if ev["event_id"].as_str() == Some(our_event.as_str()) {
+                    break;
+                }
+                after_ours.push(ev);
+            }
+            let reply = after_ours.iter().rev().find(|ev| {
+                ev["type"] == "m.room.message"
+                    && ev["sender"].as_str() != Some(self.bot_user_id.as_str())
+                    && (ev["content"]["m.relates_to"]["m.in_reply_to"]["event_id"].as_str()
+                        == Some(our_event.as_str())
+                        || ev["content"]["m.relates_to"].is_null())
+            });
+            if let Some(ev) = reply {
+                return Ok(ev["content"]["body"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string());
+            }
+        }
+        Err(ApiError::Upstream(format!(
+            "nessuna risposta al comando admin `{cmd}`"
+        )))
+    }
+
+    pub async fn list_users(&self) -> ApiResult<Vec<UserSummary>> {
+        let out = self.admin_command("users list").await?;
+        let admins = {
+            let room = self.admin_room().await?;
+            self.joined_members(&room).await?.unwrap_or_default()
+        };
+        let prefix = format!(":{}", self.server_name);
+        let mut users = Vec::new();
+        for token in out.split_whitespace() {
+            let t = token.trim_matches(|c: char| c == '`' || c == ',');
+            if t.starts_with('@') && t.ends_with(&prefix) && t != self.bot_user_id {
+                users.push(UserSummary {
+                    user_id: t.to_string(),
+                    displayname: self.displayname(t).await,
+                    admin: admins.contains(t),
+                    deactivated: false,
+                });
+            }
+        }
+        users.sort_by(|a, b| a.user_id.cmp(&b.user_id));
+        users.dedup_by(|a, b| a.user_id == b.user_id);
+        Ok(users)
+    }
+
+    async fn displayname(&self, user_id: &str) -> Option<String> {
+        let v = self
+            .bot_json(
+                reqwest::Method::GET,
+                &format!("/_matrix/client/v3/profile/{}", enc(user_id)),
+                None,
+            )
+            .await
+            .ok()?;
+        v["displayname"].as_str().map(str::to_string)
+    }
+
+    pub async fn user_exists(&self, user_id: &str) -> ApiResult<bool> {
+        let res = self
+            .bot_request(
+                reqwest::Method::GET,
+                &format!("/_matrix/client/v3/profile/{}", enc(user_id)),
+                None,
+            )
+            .await?;
+        Ok(res.status().is_success())
+    }
+
+    pub async fn create_user(
+        &self,
+        localpart: &str,
+        password: &str,
+        displayname: Option<&str>,
+        admin: bool,
+    ) -> ApiResult<()> {
+        let user_id = self.user_id(localpart);
+        let out = self
+            .admin_command(&format!("users create {localpart} {password}"))
+            .await?;
+        if !out.contains("Created user") {
+            return Err(ApiError::Upstream(out));
+        }
+        if admin {
+            self.admin_command(&format!("users make-user-admin {user_id}"))
+                .await?;
+        }
+        if let Some(name) = displayname.filter(|n| !n.is_empty()) {
+            // Il comando admin non imposta il nome: lo fa un login temporaneo.
+            let token = self.password_login(localpart, password).await?;
+            let _ = self
+                .http
+                .put(format!(
+                    "{}/_matrix/client/v3/profile/{}/displayname",
+                    self.base,
+                    enc(&user_id)
+                ))
+                .bearer_auth(&token)
+                .json(&json!({ "displayname": name }))
+                .send()
+                .await;
+            let _ = self
+                .http
+                .post(format!("{}/_matrix/client/v3/logout", self.base))
+                .bearer_auth(&token)
+                .send()
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn deactivate_user(&self, user_id: &str) -> ApiResult<()> {
+        let out = self
+            .admin_command(&format!("users deactivate {user_id}"))
+            .await?;
+        if !out.contains("deactivated") {
+            return Err(ApiError::Upstream(out));
+        }
+        Ok(())
+    }
+
+    // ---------------- auto-join ----------------
+
+    /// Loop di sync del bot: accetta gli inviti a stanze provenienti da utenti locali.
+    pub async fn run_invite_loop(&self) {
+        let filter = json!({
+            "room": { "timeline": { "limit": 0 }, "state": { "lazy_load_members": true } },
+            "presence": { "types": [] }, "account_data": { "types": [] }
+        })
+        .to_string();
+        let mut since: Option<String> = None;
+        loop {
+            let mut path = format!(
+                "/_matrix/client/v3/sync?timeout=30000&filter={}",
+                enc(&filter)
+            );
+            if let Some(s) = &since {
+                path.push_str(&format!("&since={}", enc(s)));
+            }
+            match self.bot_json(reqwest::Method::GET, &path, None).await {
+                Ok(v) => {
+                    since = v["next_batch"].as_str().map(str::to_string);
+                    if let Some(invites) = v["rooms"]["invite"].as_object() {
+                        for (room_id, data) in invites {
+                            let inviter = data["invite_state"]["events"]
+                                .as_array()
+                                .and_then(|evs| {
+                                    evs.iter().find(|e| {
+                                        e["type"] == "m.room.member"
+                                            && e["state_key"].as_str()
+                                                == Some(self.bot_user_id.as_str())
+                                    })
+                                })
+                                .and_then(|e| e["sender"].as_str())
+                                .unwrap_or_default();
+                            let path = if self.is_local(inviter) {
+                                tracing::info!(%room_id, %inviter, "bot: entro nella stanza");
+                                format!("/_matrix/client/v3/rooms/{}/join", enc(room_id))
+                            } else {
+                                tracing::warn!(%room_id, %inviter, "bot: invito esterno rifiutato");
+                                format!("/_matrix/client/v3/rooms/{}/leave", enc(room_id))
+                            };
+                            if let Err(e) = self
+                                .bot_json(reqwest::Method::POST, &path, Some(&json!({})))
+                                .await
+                            {
+                                tracing::warn!("bot: join/leave {room_id}: {e}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("bot sync: {e}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+    }
+}

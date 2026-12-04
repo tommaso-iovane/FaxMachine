@@ -1,0 +1,37 @@
+# matrix.<dominio>: homeserver, backend /api e client web
+matrix.{$DOMAIN}, matrix.{$DOMAIN}:8448 {
+	handle /_matrix/* {
+		reverse_proxy continuwuity:8008
+	}
+	handle /.well-known/matrix/* {
+		reverse_proxy continuwuity:8008
+	}
+	handle /api/* {
+		reverse_proxy fax-server:8080
+	}
+	handle {
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+}
+
+# Delega del server_name: @utente:<dominio> -> matrix.<dominio>
+{$DOMAIN} {
+	handle /.well-known/matrix/* {
+		reverse_proxy continuwuity:8008
+	}
+	handle {
+		redir https://matrix.{$DOMAIN}{uri}
+	}
+}
+
+# SFU LiveKit (segnalazione websocket)
+rtc.{$DOMAIN} {
+	reverse_proxy livekit:7880
+}
+
+# S3 pubblico per le URL presigned (l'header Host deve restare invariato)
+s3.{$DOMAIN} {
+	reverse_proxy s3:9000
+}

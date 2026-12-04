@@ -1,0 +1,43 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fax-machine"
+path = "src/main.rs"
+
+[features]
+default = []
+web = ["dioxus/web"]
+desktop = ["dioxus/desktop", "dep:webkit2gtk"]
+mobile = ["dioxus/mobile"]
+
+[dependencies]
+shared.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+dioxus = { version = "0.7", features = ["router"] }
+futures = "0.3"
+urlencoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+matrix-sdk = { version = "0.20", features = ["bundled-sqlite", "markdown"] }
+directories = "6"
+open = "5"
+
+# Webview del desktop Linux: serve per accendere WebRTC e concedere i permessi media.
+# La versione deve coincidere con quella usata da wry.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "=2.0.1", features = ["v2_38"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+matrix-sdk = { version = "0.20", default-features = false, features = ["indexeddb", "js", "e2e-encryption", "markdown"] }
+web-sys = { version = "0.3", features = ["Window", "Storage"] }
+js-sys = "0.3"
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
