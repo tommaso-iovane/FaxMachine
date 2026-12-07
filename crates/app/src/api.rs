@@ -35,6 +35,22 @@ const API_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tentativi per le richieste idempotenti (GET, PUT su S3) in caso di errore di rete.
 const ATTEMPTS: u32 = 3;
 
+/// Oltre questa dimensione i file si caricano a parti (upload multipart riprendibile).
+pub const MULTIPART_THRESHOLD: usize = 16 << 20;
+/// Dimensione di una parte (S3 vuole almeno 5 MiB, tranne l'ultima).
+const PART_SIZE: usize = 8 << 20;
+/// URL di parti chiesti per volta.
+const PART_URL_BATCH: usize = 4;
+
+/// MD5 esadecimale: l'ETag che S3 dà a una parte di un upload multipart.
+fn md5_hex(data: &[u8]) -> String {
+    use md5::Digest;
+    md5::Md5::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Errore di rete (connessione caduta, timeout): ha senso riprovare.
 fn transient(e: &reqwest::Error) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -224,6 +240,28 @@ impl Api {
         content_type: Option<String>,
         bytes: Vec<u8>,
     ) -> anyhow::Result<()> {
+        self.upload_file_progress(room_id, path, content_type, bytes, &|_, _| {})
+            .await
+    }
+
+    /// Carica un file nella cartella della stanza. Oltre `MULTIPART_THRESHOLD` usa un
+    /// upload multipart a parti da `PART_SIZE`: se la rete cade, un nuovo tentativo sullo
+    /// stesso percorso riprende dalle parti già presenti su S3. `progress(caricati, totale)`
+    /// si chiama dopo ogni parte.
+    pub async fn upload_file_progress(
+        &self,
+        room_id: &str,
+        path: &str,
+        content_type: Option<String>,
+        bytes: Vec<u8>,
+        progress: &dyn Fn(u64, u64),
+    ) -> anyhow::Result<()> {
+        let total = bytes.len() as u64;
+        if bytes.len() > MULTIPART_THRESHOLD {
+            return self
+                .upload_multipart(room_id, path, content_type, &bytes, progress)
+                .await;
+        }
         let url: PresignedUrl = self
             .post(
                 &format!("/rooms/{}/files/upload-url", enc(room_id)),
@@ -233,25 +271,125 @@ impl Api {
                 },
             )
             .await?;
-        // Il PUT su un URL presigned è idempotente: se la rete cade a metà si riprova.
+        self.put_retry(&url.url, &bytes, content_type.as_deref())
+            .await?;
+        progress(total, total);
+        Ok(())
+    }
+
+    /// PUT su un URL presigned, ripetuto se la rete cade (è idempotente). Restituisce
+    /// l'ETag della risposta, senza virgolette.
+    async fn put_retry(
+        &self,
+        url: &str,
+        body: &[u8],
+        content_type: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
         let mut attempt = 1;
         loop {
-            let mut req = self.http.put(&url.url).body(bytes.clone());
-            if let Some(ct) = &content_type {
+            let mut req = self.http.put(url).body(body.to_vec());
+            if let Some(ct) = content_type {
                 req = req.header(reqwest::header::CONTENT_TYPE, ct);
             }
             match req.send().await {
                 Ok(res) => {
-                    res.error_for_status()?;
-                    return Ok(());
+                    let res = res.error_for_status()?;
+                    return Ok(res
+                        .headers()
+                        .get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| v.trim_matches('"').to_string()));
                 }
                 Err(e) if transient(&e) && attempt < ATTEMPTS => {
                     attempt += 1;
-                    matrix_sdk::sleep::sleep(Duration::from_secs(2)).await;
+                    matrix_sdk::sleep::sleep(Duration::from_secs(2 << attempt)).await;
                 }
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    async fn upload_multipart(
+        &self,
+        room_id: &str,
+        path: &str,
+        content_type: Option<String>,
+        bytes: &[u8],
+        progress: &dyn Fn(u64, u64),
+    ) -> anyhow::Result<()> {
+        let base = format!("/rooms/{}/files/multipart", enc(room_id));
+        let total = bytes.len() as u64;
+        let up: MultipartUpload = self
+            .post(
+                &base,
+                &MultipartStartRequest {
+                    path: path.to_string(),
+                    content_type,
+                },
+            )
+            .await?;
+        let chunks: Vec<&[u8]> = bytes.chunks(PART_SIZE).collect();
+        // Parti già su S3 (upload ripreso): si tengono solo se identiche a quelle locali.
+        let mut done: Vec<UploadedPart> = Vec::new();
+        let mut todo: Vec<i32> = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let number = i as i32 + 1;
+            match up.parts.iter().find(|p| p.number == number) {
+                Some(p) if p.size == chunk.len() as u64 && p.etag == md5_hex(chunk) => {
+                    done.push(p.clone())
+                }
+                _ => todo.push(number),
+            }
+        }
+        let sent = |done: &[UploadedPart]| done.iter().map(|p| p.size).sum::<u64>();
+        if !done.is_empty() {
+            tracing::info!(
+                "upload di {path} ripreso: {} parti già caricate",
+                done.len()
+            );
+        }
+        progress(sent(&done), total);
+
+        // Gli URL si chiedono a gruppi, poco prima di usarli: valgono 15 minuti.
+        for batch in todo.chunks(PART_URL_BATCH) {
+            let urls: Vec<MultipartPartUrl> = self
+                .post(
+                    &format!("{base}/part-urls"),
+                    &MultipartPartsRequest {
+                        path: path.to_string(),
+                        upload_id: up.upload_id.clone(),
+                        numbers: batch.to_vec(),
+                    },
+                )
+                .await?;
+            for u in urls {
+                let chunk = chunks[(u.number - 1) as usize];
+                let etag = match self.put_retry(&u.url, chunk, None).await? {
+                    Some(e) => e,
+                    // Senza ETag esposto (CORS dello storage) si usa l'MD5, che per una
+                    // parte non cifrata coincide.
+                    None => md5_hex(chunk),
+                };
+                done.push(UploadedPart {
+                    number: u.number,
+                    etag,
+                    size: chunk.len() as u64,
+                });
+                progress(sent(&done), total);
+            }
+        }
+
+        self.send(
+            Method::POST,
+            &format!("{base}/complete"),
+            Some(&MultipartCompleteRequest {
+                path: path.to_string(),
+                upload_id: up.upload_id.clone(),
+                parts: done,
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     /// URL presigned di download. Con `inline` il browser può mostrare/riprodurre il
@@ -316,5 +454,14 @@ impl Api {
             .get(&format!("/rooms/{}/call-participants", enc(room_id)))
             .await?;
         Ok(p.users)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn md5_come_etag_s3() {
+        assert_eq!(super::md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(super::md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
     }
 }

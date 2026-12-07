@@ -868,3 +868,104 @@ html.dark .select-icon > select { background-color: var(--shell); }
 .meter span.on { background: var(--success); }
 .meter span.on:nth-child(n+12) { background: #f59e0b; }
 .meter span.on:nth-child(n+15) { background: var(--danger); }
+
+/* --- Chiamata in arrivo (banner globale) ------------------------------------ */
+.incoming-call {
+  position: fixed; top: calc(var(--titlebar-h, 0px) + 1rem); left: 50%; z-index: 60;
+  transform: translateX(-50%); width: min(26rem, calc(100vw - 2rem));
+  display: flex; align-items: center; gap: .875rem; padding: .875rem 1rem;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-lg); animation: incoming-in .25s var(--ease);
+}
+@keyframes incoming-in { from { opacity: 0; transform: translate(-50%, -.75rem); } }
+.incoming-avatar { position: relative; flex: none; border-radius: 999px; }
+.incoming-avatar.ringing::after {
+  content: ""; position: absolute; inset: -4px; border-radius: 999px;
+  border: 2px solid var(--success); animation: incoming-pulse 1.4s ease-out infinite;
+}
+@keyframes incoming-pulse { from { opacity: .9; transform: scale(.95); } to { opacity: 0; transform: scale(1.35); } }
+.incoming-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: .125rem; font-size: .8125rem; }
+.incoming-text strong { color: var(--text-strong); font-size: .9375rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.incoming-actions { display: flex; gap: .5rem; flex: none; }
+.icon-btn.round { border-radius: 999px; width: 2.75rem; height: 2.75rem; }
+.icon-btn.accept { background: var(--success); border-color: transparent; color: #fff; }
+.icon-btn.accept:hover { filter: brightness(1.1); background: var(--success); color: #fff; }
+.icon-btn.danger:hover { background: var(--danger-hover); color: #fff; }
+@media (prefers-reduced-motion: reduce) {
+  .incoming-call, .incoming-avatar.ringing::after { animation: none; }
+}
+
+/* --- Evidenziazione della sintassi (src/highlight.rs) ---------------------- */
+:root {
+  --hl-kw: #7c3aed; --hl-str: #047857; --hl-com: #6b7280; --hl-num: #b45309;
+  --hl-lit: #be123c; --hl-fn: #1d4ed8; --hl-var: #0e7490;
+}
+html.dark {
+  --hl-kw: #c4b5fd; --hl-str: #6ee7b7; --hl-com: #9ca3af; --hl-num: #fcd34d;
+  --hl-lit: #fda4af; --hl-fn: #93c5fd; --hl-var: #67e8f9;
+}
+.hl-kw { color: var(--hl-kw); font-weight: 600; }
+.hl-str { color: var(--hl-str); }
+.hl-com { color: var(--hl-com); font-style: italic; }
+.hl-num { color: var(--hl-num); }
+.hl-lit { color: var(--hl-lit); }
+.hl-fn { color: var(--hl-fn); }
+.hl-var { color: var(--hl-var); }
+/* Nelle bolle proprie il fondo è viola: colori chiari come nel tema scuro. */
+.msg.mine .bubble .md {
+  --hl-kw: #e9d5ff; --hl-str: #a7f3d0; --hl-com: #d8b4fe; --hl-num: #fde68a;
+  --hl-lit: #fecdd3; --hl-fn: #bfdbfe; --hl-var: #a5f3fc;
+}
+
+/* Non letti (DM e menzioni) nella barra laterale. */
+.nav-item .badge { margin-left: 0; background: var(--primary); color: #fff; border-color: transparent; min-width: 1.25rem; justify-content: center; padding: .0625rem .375rem; }
+
+/* --- Anteprime nella scheda File ------------------------------------------- */
+.file-thumb { overflow: hidden; background: var(--surface-3); border: 1px solid var(--line); }
+.file-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.modal.preview-modal { width: min(64rem, 100%); height: min(48rem, calc(100dvh - 2rem)); }
+.preview-title { min-width: 0; }
+.preview-body {
+  flex: 1; min-height: 0; display: grid; place-items: center; overflow: auto;
+  background: var(--surface-2); padding: 1rem;
+}
+.preview-media { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: var(--radius); }
+.preview-pdf { width: 100%; height: 100%; border: 0; border-radius: var(--radius); background: #fff; }
+.preview-loading { color: var(--muted); }
+.preview-text { align-self: stretch; justify-self: stretch; min-width: 0; }
+.preview-text .code-block pre { margin: 0; max-height: none; }
+
+/* Cima della chat: caricamento della cronologia vecchia o inizio della conversazione. */
+.history-head { display: flex; align-items: center; justify-content: center; gap: .5rem; padding: .75rem 0 1rem; font-size: .75rem; color: var(--muted); }
+
+/* --- Effetti della webcam (Impostazioni) ----------------------------------- */
+.fx-image-row { display: flex; align-items: center; gap: .75rem; }
+.fx-image-thumb { width: 5rem; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--radius); border: 1px solid var(--line); }
+.fx-preview-wrap {
+  position: relative; width: min(24rem, 100%); aspect-ratio: 16 / 9; border-radius: var(--radius-lg);
+  overflow: hidden; background: var(--surface-3); border: 1px solid var(--line); display: grid; place-items: center;
+}
+.fx-preview { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); opacity: 0; }
+.fx-preview.on { opacity: 1; }
+/* Il fondo del `code` in linea non va applicato riga per riga dentro i blocchi di codice. */
+.msg.mine .bubble .md .code-block pre code { background: none; border: 0; padding: 0; }
+
+/* --- Coda di invio: messaggi non ancora confermati ------------------------- */
+.msg.sending .bubble { opacity: .6; }
+.msg.failed .bubble { opacity: .75; outline: 1.5px solid var(--danger, #d33); outline-offset: 1px; }
+.delivery { display: flex; align-items: center; gap: .35rem; justify-content: flex-end;
+  font-size: .75rem; color: var(--text-muted); margin-top: .2rem; }
+.delivery svg { width: .85rem; height: .85rem; }
+.delivery.failed { color: var(--danger, #d33); }
+.delivery .link-btn { font-size: .75rem; padding: 0 .2rem; }
+
+/* --- Verifica delle sessioni (E2EE) ---------------------------------------- */
+.callout.success { background: var(--success-soft); color: var(--success-soft-text); }
+.callout.success .callout-icon { color: var(--success); }
+.verify-modal { max-width: 34rem; }
+.verify-wait { display: flex; align-items: center; gap: .5rem; color: var(--text-muted); padding: .5rem 0; }
+.sas-emojis { display: grid; grid-template-columns: repeat(7, 1fr); gap: .5rem; margin-top: .75rem; }
+.sas-emoji { display: flex; flex-direction: column; align-items: center; gap: .25rem; text-align: center; }
+.sas-symbol { font-size: 2rem; line-height: 1; }
+.sas-name { font-size: .7rem; color: var(--text-muted); }
+@media (max-width: 520px) { .sas-emojis { grid-template-columns: repeat(4, 1fr); } }

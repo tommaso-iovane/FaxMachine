@@ -27,7 +27,7 @@ use std::{
 use futures::StreamExt;
 use livekit::{
     AudioProcessingOptions, PlatformAudio,
-    options::{TrackPublishOptions, VideoCodec},
+    options::{DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoding, screenshare},
     prelude::*,
     webrtc::{
         video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource},
@@ -49,6 +49,15 @@ pub struct Prefs {
     pub echo_cancellation: bool,
     pub noise_suppression: bool,
     pub auto_gain_control: bool,
+    /// Condivisione schermo: `motion` (fluida, 30 fps) o `detail` (testo nitido, 15 fps).
+    pub screen_mode: String,
+}
+
+impl Prefs {
+    /// Fotogrammi al secondo della condivisione schermo.
+    fn screen_fps(&self) -> u64 {
+        if self.screen_mode == "detail" { 15 } else { 30 }
+    }
 }
 
 impl Default for Prefs {
@@ -60,6 +69,7 @@ impl Default for Prefs {
             echo_cancellation: true,
             noise_suppression: true,
             auto_gain_control: true,
+            screen_mode: "motion".into(),
         }
     }
 }
@@ -626,7 +636,8 @@ impl Call {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (slot, preview) = video::hub().create();
-        let (cap, ready, setter) = screen::start(preview, move || {
+        let fps = self.prefs.screen_fps();
+        let (cap, ready, setter) = screen::start(preview, fps, move || {
             let _ = me.send(Cmd::ScreenEnded(id));
         });
         let (w, h) = match ready.await {
@@ -659,6 +670,18 @@ impl Call {
                     source: TrackSource::Screenshare,
                     video_codec: VideoCodec::VP9,
                     simulcast: true,
+                    // Senza, l'SDK usa 15 fps e uno strato ridotto a 3 fps: chi guarda in un
+                    // riquadro piccolo (o con poca banda) vede quasi un'immagine ferma.
+                    video_encoding: Some(VideoEncoding {
+                        max_bitrate: if fps >= 30 { 4_000_000 } else { 2_500_000 },
+                        max_framerate: fps as f64,
+                    }),
+                    simulcast_layers: Some(vec![screenshare::H720_FPS15]),
+                    degradation_preference: Some(if fps >= 30 {
+                        DegradationPreference::MaintainFramerate
+                    } else {
+                        DegradationPreference::MaintainResolution
+                    }),
                     ..Default::default()
                 },
             )

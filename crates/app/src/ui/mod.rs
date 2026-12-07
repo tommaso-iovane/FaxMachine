@@ -11,6 +11,7 @@ pub mod settings;
 pub mod shell;
 #[cfg(feature = "desktop")]
 pub mod titlebar;
+pub mod verify;
 
 use dioxus::prelude::*;
 

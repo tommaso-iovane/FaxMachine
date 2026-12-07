@@ -15,6 +15,8 @@ use crate::{
 };
 
 const MAX_SUGGESTIONS: usize = 6;
+/// Nome della voce `@room` nell'autocompletamento.
+const ROOM_LABEL: &str = "Tutta la stanza";
 /// Messaggi consecutivi dello stesso autore entro questo intervallo si raggruppano.
 const GROUP_MS: u64 = 5 * 60 * 1000;
 
@@ -56,6 +58,7 @@ pub fn Chat(room_id: String) -> Element {
     let mut sel = use_signal(|| 0usize);
     let mut closed = use_signal(|| false);
     let mut uploading = use_signal(|| 0usize);
+    let mut percent = use_signal(|| None::<u8>);
 
     // Cronologia: se è già in cache (precaricata) si vede subito; si scarica solo se manca
     // o se la sync ha saltato eventi. `spawn_forever`: cambiare stanza a metà non deve
@@ -63,6 +66,21 @@ pub fn Chat(room_id: String) -> Element {
     let rid = room_id.clone();
     use_hook(move || dioxus::core::spawn_forever(store.ensure_history(rid, History::Chat)));
     let loaded = store.is_loaded(&room_id, History::Chat);
+    let has_older = store.has_older(&room_id, History::Chat);
+    let paginating = store
+        .paginating
+        .read()
+        .contains(&(room_id.clone(), History::Chat));
+    // Scorrimento infinito: vicino alla cima si carica la pagina precedente. La lista è
+    // `column-reverse`, quindi `scrollTop` è 0 in fondo e negativo salendo.
+    let older_rid = room_id.clone();
+    let on_scroll = move |e: ScrollEvent| {
+        let d = e.data();
+        let from_top = d.scroll_height() as f64 - d.client_height() as f64 - d.scroll_top().abs();
+        if from_top < 400.0 {
+            dioxus::core::spawn_forever(store.load_older(older_rid.clone(), History::Chat));
+        }
+    };
 
     // Membri della stanza, per l'autocompletamento delle menzioni.
     let rid = room_id.clone();
@@ -73,6 +91,16 @@ pub fn Chat(room_id: String) -> Element {
             matrix::members(&room).await.ok()
         }
     });
+    // Permesso di menzionare tutta la stanza (`@room`).
+    let rid = room_id.clone();
+    let can_room = use_resource(move || {
+        let rid = rid.clone();
+        async move {
+            let room = matrix::room(&store.client(), &rid).ok()?;
+            Some(matrix::can_mention_room(&room).await)
+        }
+    });
+    let can_room = can_room.read().flatten().unwrap_or(false);
     let bot = store
         .api
         .read()
@@ -101,17 +129,30 @@ pub fn Chat(room_id: String) -> Element {
     let suggestions: Vec<MemberInfo> = match mention_query(&draft()) {
         Some(q) if !closed() => {
             let q = q.to_lowercase();
-            members
-                .read()
-                .clone()
-                .flatten()
-                .unwrap_or_default()
+            // `@room` in cima, se permesso: «Tutta la stanza».
+            let everyone = MemberInfo {
+                user_id: format!("@{}:", matrix::ROOM_MENTION),
+                name: ROOM_LABEL.into(),
+                power: 0,
+            };
+            let room_match =
+                can_room && (matrix::ROOM_MENTION.starts_with(&q) || "tutti".starts_with(&q));
+            room_match
+                .then_some(everyone)
                 .into_iter()
-                .filter(|m| m.user_id != bot && m.user_id != me)
-                .filter(|m| {
-                    short_name(&m.user_id).to_lowercase().contains(&q)
-                        || m.name.to_lowercase().contains(&q)
-                })
+                .chain(
+                    members
+                        .read()
+                        .clone()
+                        .flatten()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|m| m.user_id != bot && m.user_id != me)
+                        .filter(|m| {
+                            short_name(&m.user_id).to_lowercase().contains(&q)
+                                || m.name.to_lowercase().contains(&q)
+                        }),
+                )
                 .take(MAX_SUGGESTIONS)
                 .collect()
         }
@@ -130,7 +171,7 @@ pub fn Chat(room_id: String) -> Element {
         let list = members.read().clone().flatten().unwrap_or_default();
         spawn(async move {
             if let Some(room) = store.report(matrix::room(&store.client(), &rid)) {
-                let sent = store.report(matrix::send_text(&room, &text, &list).await);
+                let sent = store.report(matrix::send_text(&room, &text, &list, can_room).await);
                 // Invio fallito (rete assente): il testo torna nel composer, non si perde.
                 if sent.is_none() && draft.peek().trim().is_empty() {
                     draft.set(text);
@@ -162,13 +203,31 @@ pub fn Chat(room_id: String) -> Element {
                     Ok(bytes) => {
                         let path = format!("{folder}{name}");
                         let mut cf = ChatFile::new(path.clone(), name.clone(), ct.clone(), &bytes);
-                        if store
-                            .report(
-                                api.upload_file(&rid, &path, ct.clone(), bytes.to_vec())
-                                    .await,
+                        let big = bytes.len() > crate::api::MULTIPART_THRESHOLD;
+                        let on_progress = move |sent: u64, total: u64| {
+                            if big && total > 0 {
+                                let mut p = percent;
+                                p.set(Some((sent * 100 / total) as u8));
+                            }
+                        };
+                        let res = api
+                            .upload_file_progress(
+                                &rid,
+                                &path,
+                                ct.clone(),
+                                bytes.to_vec(),
+                                &on_progress,
                             )
-                            .is_some()
-                        {
+                            .await;
+                        percent.set(None);
+                        if let Err(e) = &res {
+                            store.set_error(crate::ui::files::upload_error(
+                                &name,
+                                big,
+                                anyhow::anyhow!("{e}"),
+                            ));
+                        }
+                        if res.is_ok() {
                             taken.push(name.clone());
                             crate::thumb::attach(&api, &rid, &mut cf, &bytes).await;
                             store.report(matrix::send_file(&room, &cf).await);
@@ -219,9 +278,10 @@ pub fn Chat(room_id: String) -> Element {
         prev = Some(m);
     }
 
+    let rows_empty = rows.is_empty();
     rsx! {
         div { class: "chat",
-            div { class: "messages",
+            div { class: "messages", onscroll: on_scroll,
                 if !loaded {
                     ChatSkeleton {}
                 } else if rows.is_empty() {
@@ -232,9 +292,11 @@ pub fn Chat(room_id: String) -> Element {
                     }
                 }
                 for (m , head , day) in rows.into_iter().rev() {
-                    if let ItemKind::Message { body, mentions, file } = &m.kind {
+                    if let ItemKind::Message { body, mentions, room_mention, file } = &m.kind {
                         div {
-                            key: "{m.event_id}",
+                            // Il transaction id resta uguale tra eco locale ed evento vero:
+                            // la riga non si ricrea quando il messaggio viene confermato.
+                            key: "{m.txn.as_deref().unwrap_or(&m.event_id)}",
                             class: if head { "msg-row head" } else { "msg-row" },
                             if let Some(d) = day {
                                 div { class: "day-divider",
@@ -243,9 +305,14 @@ pub fn Chat(room_id: String) -> Element {
                             }
                             div {
                                 class: format!(
-                                    "msg{}{}",
+                                    "msg{}{}{}",
                                     if m.sender == me { " mine" } else { "" },
-                                    if mentions.contains(&me) { " mentioned" } else { "" },
+                                    match m.delivery {
+                                        matrix::Delivery::Sent => "",
+                                        matrix::Delivery::Sending => " sending",
+                                        matrix::Delivery::Failed { .. } => " failed",
+                                    },
+                                    if m.sender != me && (*room_mention || mentions.contains(&me)) { " mentioned" } else { "" },
                                 ),
                                 div { class: "msg-gutter",
                                     if head && m.sender != me {
@@ -281,13 +348,39 @@ pub fn Chat(room_id: String) -> Element {
                                                             localpart: short_name(u),
                                                             is_me: *u == me,
                                                         })
+                                                        .chain(room_mention.then(|| Highlight {
+                                                            localpart: matrix::ROOM_MENTION.into(),
+                                                            is_me: true,
+                                                        }))
                                                         .collect::<Vec<_>>(),
                                                 ),
                                             }
                                         }
                                     }
+                                    if m.delivery != matrix::Delivery::Sent {
+                                        DeliveryStatus { item: m.clone() }
+                                    }
                                 }
                             }
+                        }
+                    }
+                }
+                // In cima alla lista (che è `column-reverse`): stato della cronologia vecchia.
+                if loaded && !rows_empty {
+                    div { class: "history-head",
+                        if paginating {
+                            Icon { name: "loader", class: "spin" }
+                            span { "Caricamento dei messaggi precedenti…" }
+                        } else if has_older {
+                            button { r#type: "button", class: "btn ghost sm",
+                                onclick: {
+                                    let rid = room_id.clone();
+                                    move |_| { dioxus::core::spawn_forever(store.load_older(rid.clone(), History::Chat)); }
+                                },
+                                "Carica messaggi precedenti"
+                            }
+                        } else {
+                            span { "Inizio della conversazione" }
                         }
                     }
                 }
@@ -360,7 +453,9 @@ pub fn Chat(room_id: String) -> Element {
                 }
                 div { class: "composer-hint",
                     if uploading() > 0 {
-                        "Caricamento di {uploading} file… · "
+                        "Caricamento di {uploading} file…"
+                        if let Some(p) = percent() { " {p}%" }
+                        " · "
                     }
                     "Invio per inviare · Maiusc+Invio per andare a capo · markdown e `codice` · @ per menzionare"
                 }
@@ -574,5 +669,55 @@ mod tests {
         assert_eq!(unique_name("b.png", &taken), "b.png");
         assert_eq!(unique_name("a.png", &taken), "a-3.png");
         assert_eq!(unique_name(".env", &[".env".into()]), ".env-2");
+    }
+}
+
+/// Stato di un messaggio proprio non ancora confermato dal server, con le azioni per
+/// riprovare o annullare l'invio.
+#[component]
+fn DeliveryStatus(item: matrix::TimelineItem) -> Element {
+    let store = use_context::<Store>();
+    let txn = item.txn.clone().unwrap_or_default();
+    let rid = item.room_id.clone();
+    let act = move |retry: bool| {
+        let (rid, txn) = (rid.clone(), txn.clone());
+        spawn(async move {
+            let Some(room) = store.report(matrix::room(&store.client(), &rid)) else {
+                return;
+            };
+            let res = if retry {
+                matrix::retry_local(&room, &txn).await
+            } else {
+                matrix::cancel_local(&room, &txn).await
+            };
+            store.report(res);
+        });
+    };
+    let retry = act.clone();
+    let cancel = act;
+    match &item.delivery {
+        matrix::Delivery::Sent => rsx! {},
+        matrix::Delivery::Sending => rsx! {
+            div { class: "delivery",
+                Icon { name: "clock" }
+                if *store.online.read() { "Invio…" } else { "In attesa della rete" }
+                button { class: "link-btn", onclick: move |_| cancel(false), "Annulla" }
+            }
+        },
+        matrix::Delivery::Failed { error, recoverable } => {
+            let text = if *recoverable {
+                "Non inviato: rete assente, nuovo tentativo a breve".to_string()
+            } else {
+                format!("Non inviato: {error}")
+            };
+            rsx! {
+                div { class: "delivery failed", title: "{error}",
+                    Icon { name: "alert" }
+                    "{text}"
+                    button { class: "link-btn", onclick: move |_| retry(true), "Riprova" }
+                    button { class: "link-btn", onclick: move |_| cancel(false), "Annulla" }
+                }
+            }
+        }
     }
 }

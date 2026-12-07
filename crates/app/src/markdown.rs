@@ -167,6 +167,9 @@ pub fn render(md: &str, hl: &[Highlight]) -> String {
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut events: Vec<Event> = Vec::new();
     let mut in_code = false;
+    // Blocco di codice in corso: linguaggio e testo, evidenziati alla chiusura.
+    let mut code_lang = String::new();
+    let mut code_buf = String::new();
     let mut link_depth = 0usize;
     for ev in Parser::new_ext(md, opts) {
         match ev {
@@ -189,10 +192,15 @@ pub fn render(md: &str, hl: &[Highlight]) -> String {
                 events.push(Event::Html(CowStr::from(format!(
                     r#"<div class="code-block">{label}<pre><code>"#
                 ))));
+                code_lang = lang.to_string();
+                code_buf.clear();
             }
             Event::End(TagEnd::CodeBlock) => {
                 in_code = false;
-                events.push(Event::Html(CowStr::from("</code></pre></div>")));
+                let body = crate::highlight::highlight(&code_buf, &code_lang);
+                events.push(Event::Html(CowStr::from(format!(
+                    "{body}</code></pre></div>"
+                ))));
             }
             Event::Start(Tag::Link { dest_url, .. })
             | Event::Start(Tag::Image { dest_url, .. }) => {
@@ -203,7 +211,7 @@ pub fn render(md: &str, hl: &[Highlight]) -> String {
                 link_depth = link_depth.saturating_sub(1);
                 events.push(Event::InlineHtml(CowStr::from("</a>")));
             }
-            Event::Text(t) if in_code => events.push(Event::Text(t)),
+            Event::Text(t) if in_code => code_buf.push_str(&t),
             Event::Text(t) => decorate(&t, hl, link_depth > 0, &mut events),
             other => events.push(other),
         }
@@ -234,7 +242,11 @@ mod tests {
     fn renders_code_block() {
         let h = render("```rust\nlet a = 1 < 2;\n```", &[]);
         assert!(h.contains("code-lang"));
-        assert!(h.contains("let a = 1 &lt; 2;"));
+        assert!(h.contains(r#"<span class="hl-kw">let</span> a = <span class="hl-num">1</span> &lt; <span class="hl-num">2</span>;"#));
+        // senza linguaggio: solo escape
+        let h = render("```\n<b>x</b>\n```", &[]);
+        assert!(h.contains("&lt;b&gt;x&lt;/b&gt;"));
+        assert!(!h.contains("hl-"));
     }
 
     #[test]

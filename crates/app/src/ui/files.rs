@@ -1,11 +1,71 @@
 //! Cartella file della stanza (S3 tramite il backend).
 use dioxus::prelude::*;
 
+use std::collections::HashSet;
+
+use shared::FileEntry;
+
 use crate::{
     matrix,
     store::Store,
+    thumb::THUMBS_DIR,
     ui::{EmptyState, icons::Icon},
 };
+
+/// Cosa si può mostrare di un file nell'anteprima.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Preview {
+    Image,
+    Video,
+    Audio,
+    Pdf,
+    Text,
+    None,
+}
+
+/// File di testo oltre questa dimensione non si scaricano per l'anteprima.
+const MAX_TEXT_PREVIEW: u64 = 512 * 1024;
+/// Le immagini senza anteprima ridotta si mostrano in miniatura solo sotto questa soglia.
+const MAX_INLINE_THUMB: u64 = 2 * 1024 * 1024;
+
+fn ext(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn preview_kind(name: &str, size: u64) -> Preview {
+    let e = ext(name);
+    match e.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "svg" => Preview::Image,
+        "mp4" | "webm" | "mov" | "m4v" | "ogv" => Preview::Video,
+        "mp3" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "aac" | "flac" => Preview::Audio,
+        "pdf" => Preview::Pdf,
+        _ if size <= MAX_TEXT_PREVIEW
+            && (crate::highlight::supported(&e)
+                || matches!(
+                    e.as_str(),
+                    "txt" | "md" | "markdown" | "csv" | "tsv" | "log" | "rst" | "srt" | "vtt"
+                )) =>
+        {
+            Preview::Text
+        }
+        _ => Preview::None,
+    }
+}
+
+/// Percorso dell'anteprima ridotta di un'immagine, se esiste (vedi `thumb.rs`).
+fn thumb_for(entry: &FileEntry, thumbs: &HashSet<String>) -> Option<String> {
+    let (dir, name) = match entry.path.rsplit_once('/') {
+        Some((d, n)) => (format!("{d}/"), n),
+        None => (String::new(), entry.path.as_str()),
+    };
+    ["webp", "jpg"]
+        .iter()
+        .map(|x| format!("{name}.{x}"))
+        .find(|t| thumbs.contains(t))
+        .map(|t| format!("{dir}{THUMBS_DIR}/{t}"))
+}
 
 pub fn open_url(url: &str) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -77,22 +137,27 @@ pub fn Files(room_id: String) -> Element {
     let mut new_folder = use_signal(String::new);
     let mut show_new_folder = use_signal(|| false);
     let mut uploading = use_signal(|| 0usize);
+    // Avanzamento del file in caricamento (percentuale), solo per i file grandi.
+    let mut percent = use_signal(|| None::<u8>);
     let mut confirm_delete = use_signal(|| None::<String>);
+
+    let mut preview = use_signal(|| None::<FileEntry>);
 
     let rid = room_id.clone();
     let mut listing = use_resource(move || {
         let (rid, p) = (rid.clone(), prefix());
         async move {
-            store
-                .api()
-                .list_files(&rid, &p)
-                .await
-                .map(|mut l| {
-                    // Le anteprime delle immagini (`.thumbs/`) sono un dettaglio interno.
-                    l.entries.retain(|e| !e.name.starts_with('.'));
-                    l
-                })
-                .map_err(|e| e.to_string())
+            let api = store.api();
+            let mut l = api.list_files(&rid, &p).await.map_err(|e| e.to_string())?;
+            // Le anteprime delle immagini (`.thumbs/`) sono un dettaglio interno: non si
+            // elencano, ma servono per le miniature.
+            let has_thumbs = l.entries.iter().any(|e| e.is_dir && e.name == THUMBS_DIR);
+            l.entries.retain(|e| !e.name.starts_with('.'));
+            let mut thumbs = HashSet::new();
+            if has_thumbs && let Ok(t) = api.list_files(&rid, &format!("{p}{THUMBS_DIR}/")).await {
+                thumbs.extend(t.entries.into_iter().map(|e| e.name));
+            }
+            Ok::<_, String>((l, thumbs))
         }
     });
 
@@ -121,12 +186,21 @@ pub fn Files(room_id: String) -> Element {
                 let path = format!("{}{}", prefix.peek(), name);
                 match file.read_bytes().await {
                     Ok(bytes) => {
-                        store.report(
-                            store
-                                .api()
-                                .upload_file(&rid, &path, ct, bytes.to_vec())
-                                .await,
-                        );
+                        let big = bytes.len() > crate::api::MULTIPART_THRESHOLD;
+                        let on_progress = move |sent: u64, total: u64| {
+                            if big && total > 0 {
+                                let mut p = percent;
+                                p.set(Some((sent * 100 / total) as u8));
+                            }
+                        };
+                        let res = store
+                            .api()
+                            .upload_file_progress(&rid, &path, ct, bytes.to_vec(), &on_progress)
+                            .await;
+                        percent.set(None);
+                        if let Err(e) = res {
+                            store.set_error(upload_error(&name, big, e));
+                        }
                     }
                     Err(e) => store.set_error(format!("Lettura {name}: {e}")),
                 }
@@ -159,6 +233,9 @@ pub fn Files(room_id: String) -> Element {
 
     rsx! {
         div { class: "page",
+            if let Some(f) = preview() {
+                FilePreview { room_id: room_id.clone(), entry: f, on_close: move |_| preview.set(None) }
+            }
             div { class: "page-head",
                 div {
                     h2 { "File" }
@@ -179,6 +256,7 @@ pub fn Files(room_id: String) -> Element {
                     label { class: "btn primary",
                         if uploading() > 0 {
                             Icon { name: "loader", class: "spin" } "Caricamento ({uploading})"
+                            if let Some(p) = percent() { " · {p}%" }
                         } else {
                             Icon { name: "upload" } "Carica"
                         }
@@ -207,11 +285,11 @@ pub fn Files(room_id: String) -> Element {
                     EnableService { room_id: room_id.clone(), on_done: move |_| listing.restart() }
                 },
                 Some(Err(e)) => rsx! { div { class: "callout danger", span { class: "callout-icon", Icon { name: "alert" } } p { "{e}" } } },
-                Some(Ok(l)) if l.entries.is_empty() => rsx! {
+                Some(Ok((l, _))) if l.entries.is_empty() => rsx! {
                     EmptyState { icon: "folder", title: "Cartella vuota",
                         text: "Carica i primi file o crea una cartella per organizzarli." }
                 },
-                Some(Ok(l)) => rsx! {
+                Some(Ok((l, thumbs))) => rsx! {
                     div { class: "table-card",
                         table { class: "table",
                             thead { tr { th { "Nome" } th { class: "hide-sm", "Dimensione" } th {} } }
@@ -225,19 +303,9 @@ pub fn Files(room_id: String) -> Element {
                                                     span { class: "truncate", "{f.name}" }
                                                 }
                                             } else {
-                                                button { class: "file-name", title: "Scarica",
-                                                    onclick: {
-                                                        let (rid, p) = (room_id.clone(), f.path.clone());
-                                                        move |_| { let (rid, p) = (rid.clone(), p.clone()); async move {
-                                                            if let Some(url) = store.report(store.api().download_url(&rid, &p, false).await) {
-                                                                open_url(&url);
-                                                            }
-                                                        }}
-                                                    },
-                                                    {
-                                                        let (k, label) = file_kind(&f.name);
-                                                        rsx! { span { class: "file-icon {k}", span { class: "file-ext", "{label}" } } }
-                                                    }
+                                                button { class: "file-name", title: "Apri anteprima",
+                                                    onclick: { let f = f.clone(); move |_| preview.set(Some(f.clone())) },
+                                                    FileThumb { room_id: room_id.clone(), entry: f.clone(), thumb: thumb_for(&f, thumbs) }
                                                     span { class: "truncate", "{f.name}" }
                                                 }
                                             }
@@ -290,5 +358,130 @@ pub fn human_size(b: u64) -> String {
         format!("{b} B")
     } else {
         format!("{v:.1} {}", U[i])
+    }
+}
+
+/// Icona del file, o una miniatura per le immagini (l'anteprima ridotta se c'è, altrimenti
+/// l'originale se è piccolo). Dimensione fissa: il caricamento non sposta la tabella.
+#[component]
+fn FileThumb(room_id: String, entry: FileEntry, thumb: Option<String>) -> Element {
+    let store = use_context::<Store>();
+    let mut failed = use_signal(|| false);
+    let src_path = match preview_kind(&entry.name, entry.size) {
+        Preview::Image => {
+            thumb.or_else(|| (entry.size <= MAX_INLINE_THUMB).then(|| entry.path.clone()))
+        }
+        _ => None,
+    };
+    let url = use_resource(move || {
+        let (rid, p) = (room_id.clone(), src_path.clone());
+        async move {
+            match p {
+                Some(p) => store.media_url(&rid, &p, false).await,
+                None => None,
+            }
+        }
+    });
+    let (k, label) = file_kind(&entry.name);
+    match url.read().clone().flatten() {
+        Some(u) if !failed() => rsx! {
+            span { class: "file-icon file-thumb",
+                img { src: "{u}", alt: "", loading: "lazy", decoding: "async",
+                    onerror: move |_| failed.set(true) }
+            }
+        },
+        _ => rsx! { span { class: "file-icon {k}", span { class: "file-ext", "{label}" } } },
+    }
+}
+
+/// Anteprima di un file in un riquadro: immagini, video, audio, PDF e testo (con la
+/// sintassi evidenziata). Gli altri file si scaricano.
+#[component]
+fn FilePreview(room_id: String, entry: FileEntry, on_close: EventHandler<()>) -> Element {
+    let store = use_context::<Store>();
+    let kind = preview_kind(&entry.name, entry.size);
+    let (rid, path) = (room_id.clone(), entry.path.clone());
+    let url = use_resource(move || {
+        let (rid, path) = (rid.clone(), path.clone());
+        async move { store.media_url(&rid, &path, false).await }
+    });
+    // Testo: si scarica e si mostra (solo file piccoli, vedi MAX_TEXT_PREVIEW).
+    let text = use_resource(move || async move {
+        if kind != Preview::Text {
+            return None;
+        }
+        let u = url.read().clone().flatten()?;
+        let res = reqwest::get(&u).await.ok()?;
+        res.error_for_status().ok()?.text().await.ok()
+    });
+    let lang = ext(&entry.name);
+    let (rid, path) = (room_id.clone(), entry.path.clone());
+    let download = move |_| {
+        let (rid, path) = (rid.clone(), path.clone());
+        async move {
+            if let Some(u) = store.report(store.api().download_url(&rid, &path, false).await) {
+                open_url(&u);
+            }
+        }
+    };
+    let src = url.read().clone().flatten();
+
+    rsx! {
+        div { class: "modal-backdrop", onclick: move |_| on_close.call(()),
+            onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { on_close.call(()) },
+            div { class: "modal preview-modal", role: "dialog", aria_label: "Anteprima di {entry.name}",
+                onclick: move |e| e.stop_propagation(),
+                div { class: "modal-head",
+                    div { class: "preview-title",
+                        h2 { class: "truncate", "{entry.name}" }
+                        p { class: "muted", "{human_size(entry.size)}" }
+                    }
+                    div { class: "row",
+                        button { class: "btn sm", onclick: download, Icon { name: "download" } "Scarica" }
+                        button { r#type: "button", class: "icon-btn ghost sm", title: "Chiudi",
+                            onmounted: move |e| async move { let _ = e.set_focus(true).await; },
+                            onclick: move |_| on_close.call(()), Icon { name: "x" } }
+                    }
+                }
+                div { class: "preview-body",
+                    match (kind, src) {
+                        (_, None) if kind != Preview::None => rsx! {
+                            div { class: "preview-loading", Icon { name: "loader", class: "spin" } }
+                        },
+                        (Preview::Image, Some(u)) => rsx! { img { class: "preview-media", src: "{u}", alt: "{entry.name}" } },
+                        (Preview::Video, Some(u)) => rsx! { video { class: "preview-media", src: "{u}", controls: true, autoplay: true } },
+                        (Preview::Audio, Some(u)) => rsx! { audio { src: "{u}", controls: true, autoplay: true } },
+                        (Preview::Pdf, Some(u)) => rsx! { iframe { class: "preview-pdf", src: "{u}", title: "{entry.name}" } },
+                        (Preview::Text, Some(_)) => match text.read().clone() {
+                            None => rsx! { div { class: "preview-loading", Icon { name: "loader", class: "spin" } } },
+                            Some(None) => rsx! { p { class: "muted", "Impossibile leggere il file." } },
+                            Some(Some(t)) => rsx! {
+                                div { class: "md preview-text",
+                                    div { class: "code-block",
+                                        pre { code { dangerous_inner_html: crate::highlight::highlight(&t, &lang) } }
+                                    }
+                                }
+                            },
+                        },
+                        _ => rsx! {
+                            EmptyState { icon: "file", title: "Anteprima non disponibile",
+                                text: "Questo tipo di file si apre dopo averlo scaricato." }
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Messaggio per un upload fallito: per i file grandi ricorda che riprovando si riparte
+/// dalle parti già caricate.
+pub(crate) fn upload_error(name: &str, resumable: bool, e: anyhow::Error) -> String {
+    if resumable {
+        format!(
+            "Caricamento di {name} interrotto: {e}. Caricalo di nuovo nella stessa cartella per riprendere da dove si è fermato."
+        )
+    } else {
+        format!("Caricamento di {name} non riuscito: {e}")
     }
 }

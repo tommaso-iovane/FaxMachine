@@ -67,9 +67,17 @@ services:
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
 
+  web:
+    image: fax-machine/web:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+    restart: unless-stopped
+
   caddy:
     image: caddy:2
     restart: unless-stopped
+    depends_on: [web, fax-server]
     ports:
       - "80:80"
       - "443:443"
@@ -78,5 +86,4 @@ services:
       DOMAIN: ${DOMAIN}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./web:/srv/web:ro          # build web dell'app (vedi README)
       - ./data/caddy:/data

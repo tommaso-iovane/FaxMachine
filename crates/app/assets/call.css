@@ -86,6 +86,10 @@
 .call-stage.focus .stage-grid { display: none; }
 .call-stage.focus .stage-main { display: flex; flex: 1; min-height: 0; }
 .call-stage.focus .stage-main > .tile { flex: 1; height: auto; }
+/* Più schermi condivisi: affiancati (2) o in una griglia 2×2 (3-4). */
+.call-stage.focus .stage-main:not([data-n="1"]) { display: grid; gap: 8px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.call-stage.focus .stage-main[data-n="3"], .call-stage.focus .stage-main[data-n="4"] { grid-template-rows: repeat(2, minmax(0, 1fr)); }
+.call-stage.focus .stage-main:not([data-n="1"]) > .tile { min-width: 0; min-height: 0; }
 .call-stage.focus .stage-strip { display: flex; gap: 8px; overflow-x: auto; flex: none; padding-bottom: 2px; }
 .stage-strip > .tile { flex: none; height: 6.5rem; width: calc(6.5rem * 16 / 9); }
 .stage-strip:empty { display: none !important; }
@@ -260,5 +264,6 @@
   .call-side { position: absolute; inset: 0; z-index: 20; width: auto; border-left: 0; }
   .call-view { position: relative; }
   .stage-strip > .tile { height: 5rem; width: calc(5rem * 16 / 9); }
+  .call-stage.focus .stage-main:not([data-n="1"]) { grid-template-columns: minmax(0, 1fr); grid-auto-rows: minmax(0, 1fr); grid-template-rows: none; }
   .tile-actions { opacity: 1; }
 }

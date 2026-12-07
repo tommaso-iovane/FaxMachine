@@ -19,7 +19,7 @@ use matrix_sdk::{
         },
         api::error::ErrorKind,
         events::{
-            AnySyncTimelineEvent, Mentions,
+            AnyMessageLikeEventContent, AnySyncTimelineEvent, Mentions,
             room::{
                 message::{FormattedBody, RoomMessageEventContent},
                 power_levels::UserPowerLevel,
@@ -27,6 +27,7 @@ use matrix_sdk::{
         },
         serde::Raw,
     },
+    send_queue::{LocalEcho, LocalEchoContent, RoomSendQueueUpdate},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -130,12 +131,14 @@ impl ChatFile {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ItemKind {
     Message {
         body: String,
         /// MXID menzionati (`m.mentions.user_ids`).
         mentions: Vec<String>,
+        /// Menzione di tutta la stanza (`@room`, `m.mentions.room`).
+        room_mention: bool,
         file: Option<ChatFile>,
     },
     Post {
@@ -154,10 +157,52 @@ pub enum ItemKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimelineItem {
     pub room_id: String,
+    /// Id dell'evento; per un'eco locale non ancora inviata è `~<transaction id>`.
     pub event_id: String,
     pub sender: String,
     pub ts: u64,
     pub kind: ItemKind,
+    /// Transaction id dell'invio (solo per i propri eventi): lega l'eco locale
+    /// all'evento vero che arriva con la sync.
+    pub txn: Option<String>,
+    pub delivery: Delivery,
+}
+
+/// Stato di consegna di un messaggio proprio inviato dalla coda (`SendQueue`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum Delivery {
+    #[default]
+    Sent,
+    /// In coda o in invio: la coda riprova da sola quando torna la rete, anche dopo un
+    /// riavvio dell'app (la coda sta nello store locale).
+    Sending,
+    /// Rifiutato dal server (`recoverable` = errore di rete, si riproverà).
+    Failed { error: String, recoverable: bool },
+}
+
+/// Aggiornamento della coda di invio, tradotto per la UI.
+#[derive(Clone, Debug)]
+pub enum LocalUpdate {
+    New(Box<TimelineItem>),
+    Sent {
+        room_id: String,
+        txn: String,
+        event_id: String,
+    },
+    Failed {
+        room_id: String,
+        txn: String,
+        error: String,
+        recoverable: bool,
+    },
+    Retrying {
+        room_id: String,
+        txn: String,
+    },
+    Cancelled {
+        room_id: String,
+        txn: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -177,6 +222,60 @@ pub struct MemberInfo {
     pub power: i64,
 }
 
+/// Avviso di chiamata MatrixRTC (MSC4075): lo invia chi avvia una chiamata, e i client
+/// degli altri membri suonano o mostrano un avviso. È lo stesso evento di Element Call.
+pub const RTC_NOTIFICATION_TYPE: &str = "org.matrix.msc4075.rtc.notification";
+/// Forme precedenti dello stesso avviso, inviate dalle versioni più vecchie di Element.
+const LEGACY_CALL_NOTIFY_TYPES: [&str; 2] = ["org.matrix.msc4075.call.notify", "m.call.notify"];
+/// Durata predefinita dello squillo, in ms.
+pub const RING_LIFETIME_MS: u64 = 30_000;
+
+/// Chiamata avviata da un altro membro di una stanza.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallNotify {
+    pub room_id: String,
+    pub event_id: String,
+    pub sender: String,
+    /// Istante dell'avviso (ms, orologio del server).
+    pub ts: u64,
+    /// `true`: squilla (messaggi diretti); `false`: solo un avviso.
+    pub ring: bool,
+    /// Per quanto tempo l'avviso è valido, in ms.
+    pub lifetime: u64,
+}
+
+impl CallNotify {
+    /// L'avviso è scaduto all'istante `now` (ms)?
+    pub fn expired(&self, now: u64) -> bool {
+        now > self.ts.saturating_add(self.lifetime)
+    }
+}
+
+/// Riconosce un avviso di chiamata (forma attuale o vecchia).
+fn parse_call_notify(room_id: &str, v: &Value) -> Option<CallNotify> {
+    let ty = v["type"].as_str()?;
+    let content = &v["content"];
+    let ring = if ty == RTC_NOTIFICATION_TYPE {
+        content["notification_type"].as_str()? == "ring"
+    } else if LEGACY_CALL_NOTIFY_TYPES.contains(&ty) {
+        content["notify_type"].as_str()? == "ring"
+    } else {
+        return None;
+    };
+    let origin = v["origin_server_ts"].as_u64().unwrap_or(0);
+    Some(CallNotify {
+        room_id: room_id.to_string(),
+        event_id: v["event_id"].as_str()?.to_string(),
+        sender: v["sender"].as_str()?.to_string(),
+        ts: origin,
+        ring,
+        lifetime: content["lifetime"]
+            .as_u64()
+            .unwrap_or(RING_LIFETIME_MS)
+            .min(120_000),
+    })
+}
+
 /// Eventi che i task Matrix inviano alla UI.
 pub enum AppEvent {
     RoomsChanged,
@@ -185,6 +284,15 @@ pub enum AppEvent {
     /// La sync ha saltato eventi della stanza: la cronologia in cache ha un buco.
     Gap(String),
     Timeline(Box<TimelineItem>),
+    /// Un'altra sessione chiede di verificare questa (evento to-device).
+    VerificationRequest {
+        user_id: String,
+        flow_id: String,
+    },
+    /// Eco locale o cambio di stato di un messaggio in coda di invio.
+    Local(Box<LocalUpdate>),
+    /// Un membro ha avviato una chiamata (anche eventi vecchi: la UI scarta i scaduti).
+    CallNotify(CallNotify),
     SyncError(String),
 }
 
@@ -280,6 +388,7 @@ fn parse_event(room_id: &str, raw: &Raw<AnySyncTimelineEvent>) -> Option<Timelin
                         .collect()
                 })
                 .unwrap_or_default(),
+            room_mention: content["m.mentions"]["room"].as_bool().unwrap_or(false),
             file: serde_json::from_value(content[CHAT_FILE_KEY].clone()).ok(),
         },
         BOARD_POST_EVENT_TYPE => ItemKind::Post {
@@ -299,7 +408,164 @@ fn parse_event(room_id: &str, raw: &Raw<AnySyncTimelineEvent>) -> Option<Timelin
         sender: v["sender"].as_str()?.to_string(),
         ts: v["origin_server_ts"].as_u64().unwrap_or(0),
         kind,
+        txn: v["unsigned"]["transaction_id"].as_str().map(str::to_string),
+        delivery: Delivery::Sent,
     })
+}
+
+/// Eco locale di un evento in coda: lo stesso parsing degli eventi veri, su un evento
+/// costruito con il contenuto in coda.
+fn parse_local(room_id: &str, me: &str, echo: &LocalEcho) -> Option<TimelineItem> {
+    let LocalEchoContent::Event {
+        serialized_event,
+        send_handle,
+        send_error,
+    } = &echo.content
+    else {
+        return None;
+    };
+    let (raw, ty) = serialized_event.raw();
+    let txn = echo.transaction_id.to_string();
+    let ev = json!({
+        "type": ty,
+        "content": raw.deserialize_as::<Value>().ok()?,
+        "event_id": format!("~{txn}"),
+        "sender": me,
+        "origin_server_ts": u64::from(send_handle.created_at.get()),
+    });
+    let raw = Raw::from_json(serde_json::value::to_raw_value(&ev).ok()?);
+    let mut item = parse_event(room_id, &raw)?;
+    item.txn = Some(txn);
+    item.delivery = match send_error {
+        Some(e) => Delivery::Failed {
+            error: e.to_string(),
+            recoverable: false,
+        },
+        None => Delivery::Sending,
+    };
+    Some(item)
+}
+
+/// Accende la coda di invio e ne inoltra gli aggiornamenti alla UI: prima le eco dei
+/// messaggi rimasti in coda (anche da una sessione precedente), poi i cambi di stato.
+pub async fn run_send_queue(client: Client, tx: UnboundedSender<AppEvent>) {
+    let queue = client.send_queue();
+    let mut updates = queue.subscribe();
+    queue.set_enabled(true).await;
+    let me = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    if let Ok(all) = queue.local_echoes().await {
+        for (room_id, echoes) in all {
+            for echo in &echoes {
+                if let Some(item) = parse_local(room_id.as_str(), &me, echo) {
+                    let _ = tx.unbounded_send(AppEvent::Local(Box::new(LocalUpdate::New(
+                        Box::new(item),
+                    ))));
+                }
+            }
+        }
+    }
+    loop {
+        let up = match updates.recv().await {
+            Ok(u) => u,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        };
+        let room_id = up.room_id.to_string();
+        let local = match up.update {
+            RoomSendQueueUpdate::NewLocalEvent(echo) => {
+                parse_local(&room_id, &me, &echo).map(|i| LocalUpdate::New(Box::new(i)))
+            }
+            RoomSendQueueUpdate::SentEvent {
+                transaction_id,
+                event_id,
+            } => Some(LocalUpdate::Sent {
+                room_id,
+                txn: transaction_id.to_string(),
+                event_id: event_id.to_string(),
+            }),
+            RoomSendQueueUpdate::SendError {
+                transaction_id,
+                error,
+                is_recoverable,
+            } => {
+                if is_recoverable {
+                    // Errore di rete: la coda della stanza si ferma. Si riaccende dopo
+                    // una pausa (e comunque quando la sync torna online).
+                    let c = client.clone();
+                    let rid = up.room_id.clone();
+                    matrix_sdk::executor::spawn(async move {
+                        matrix_sdk::sleep::sleep(SEND_RETRY_PAUSE).await;
+                        if let Some(room) = c.get_room(&rid) {
+                            room.send_queue().set_enabled(true);
+                        }
+                    });
+                }
+                Some(LocalUpdate::Failed {
+                    room_id,
+                    txn: transaction_id.to_string(),
+                    error: error.to_string(),
+                    recoverable: is_recoverable,
+                })
+            }
+            RoomSendQueueUpdate::RetryEvent { transaction_id } => Some(LocalUpdate::Retrying {
+                room_id,
+                txn: transaction_id.to_string(),
+            }),
+            RoomSendQueueUpdate::CancelledLocalEvent { transaction_id } => {
+                Some(LocalUpdate::Cancelled {
+                    room_id,
+                    txn: transaction_id.to_string(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(l) = local {
+            let _ = tx.unbounded_send(AppEvent::Local(Box::new(l)));
+        }
+    }
+}
+
+/// Pausa prima di riaccendere la coda di una stanza dopo un errore di rete.
+const SEND_RETRY_PAUSE: Duration = Duration::from_secs(5);
+
+/// Eco locale con quel transaction id, per riprovare o annullare l'invio.
+async fn local_echo(room: &Room, txn: &str) -> anyhow::Result<LocalEcho> {
+    let (echoes, _) = room.send_queue().subscribe().await.mx()?;
+    echoes
+        .into_iter()
+        .find(|e| e.transaction_id.as_str() == txn)
+        .ok_or_else(|| anyhow::anyhow!("il messaggio non è più in coda"))
+}
+
+/// Riprova un invio fallito.
+pub async fn retry_local(room: &Room, txn: &str) -> anyhow::Result<()> {
+    room.send_queue().set_enabled(true);
+    if let LocalEchoContent::Event {
+        send_handle,
+        send_error: Some(_),
+        ..
+    } = local_echo(room, txn).await?.content
+    {
+        send_handle.unwedge().await.mx()?;
+    }
+    Ok(())
+}
+
+/// Toglie dalla coda un messaggio non ancora inviato.
+pub async fn cancel_local(room: &Room, txn: &str) -> anyhow::Result<()> {
+    if let LocalEchoContent::Event { send_handle, .. } = local_echo(room, txn).await?.content {
+        send_handle.abort().await.mx()?;
+    }
+    Ok(())
+}
+
+/// Mette in coda un messaggio: l'eco locale compare subito, l'invio avviene in
+/// background e sopravvive a cadute di rete e riavvii.
+async fn enqueue(room: &Room, ty: &str, content: &Value) -> anyhow::Result<()> {
+    let raw: Raw<AnyMessageLikeEventContent> =
+        Raw::from_json(serde_json::value::to_raw_value(content)?);
+    room.send_queue().send_raw(raw, ty.to_string()).await.mx()?;
+    Ok(())
 }
 
 /// Attesa massima di una sync long-poll lato server.
@@ -328,12 +594,29 @@ const SYNC_TIMELINE_LIMIT: u32 = 20;
 /// riprova con un'attesa crescente e segnala lo stato della connessione con
 /// `AppEvent::Online`. Esce solo se il server rifiuta la sessione.
 pub async fn run_sync(client: Client, tx: UnboundedSender<AppEvent>) {
+    let tx_ver = tx.clone();
+    client.add_event_handler(
+        move |ev: matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent| {
+            let tx = tx_ver.clone();
+            async move {
+                let _ = tx.unbounded_send(AppEvent::VerificationRequest {
+                    user_id: ev.sender.to_string(),
+                    flow_id: ev.content.transaction_id.to_string(),
+                });
+            }
+        },
+    );
     let tx_ev = tx.clone();
     client.add_event_handler(move |ev: Raw<AnySyncTimelineEvent>, room: Room| {
         let tx = tx_ev.clone();
         async move {
-            if let Some(item) = parse_event(room.room_id().as_str(), &ev) {
+            let rid = room.room_id().as_str();
+            if let Some(item) = parse_event(rid, &ev) {
                 let _ = tx.unbounded_send(AppEvent::Timeline(Box::new(item)));
+            } else if let Ok(v) = ev.deserialize_as::<Value>()
+                && let Some(n) = parse_call_notify(rid, &v)
+            {
+                let _ = tx.unbounded_send(AppEvent::CallNotify(n));
             }
         }
     });
@@ -577,17 +860,27 @@ pub async fn create_room(
     Ok(room.room_id().to_string())
 }
 
-/// Carica la cronologia filtrata per tipo di evento (chat o bacheca).
+/// Una pagina di cronologia, dalla più recente: gli elementi in ordine cronologico e il
+/// token per andare ancora indietro (`None` se si è arrivati all'inizio della stanza).
+pub struct HistoryPage {
+    pub items: Vec<TimelineItem>,
+    pub older: Option<String>,
+}
+
+/// Carica la cronologia filtrata per tipo di evento (chat o bacheca): le pagine più
+/// recenti se `from` è `None`, altrimenti quelle prima del token.
 pub async fn load_history(
     room: &Room,
     types: &[&str],
     limit: u32,
-) -> anyhow::Result<Vec<TimelineItem>> {
+    from: Option<String>,
+) -> anyhow::Result<HistoryPage> {
     let mut filter = RoomEventFilter::default();
     filter.types = Some(types.iter().map(|s| s.to_string()).collect());
     let mut opts = MessagesOptions::backward();
     opts.filter = filter;
     opts.limit = limit.into();
+    opts.from = from;
     // Su wasm la richiesta non ha timeout: senza, una connessione morta la lascerebbe
     // appesa per sempre e la stanza non si caricherebbe più.
     let msgs = matrix_sdk::timeout::timeout(room.messages(opts), Duration::from_secs(45))
@@ -601,12 +894,130 @@ pub async fn load_history(
         .filter_map(|ev| parse_event(&rid, ev.raw()))
         .collect();
     items.reverse();
-    Ok(items)
+    // Senza `end` (o con una pagina vuota) non c'è altro prima.
+    let older = msgs.end.filter(|_| !msgs.chunk.is_empty());
+    Ok(HistoryPage { items, older })
+}
+
+// ---------------- cache della cronologia ----------------
+
+/// Versione del formato in cache: cambiandola, le cache vecchie si ignorano.
+const HISTORY_CACHE_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct CachedItem {
+    event_id: String,
+    sender: String,
+    ts: u64,
+    kind: ItemKind,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedPage {
+    v: u32,
+    items: Vec<CachedItem>,
+    older: Option<String>,
+}
+
+fn history_key(room: &Room, tag: &str) -> Vec<u8> {
+    format!("fax-history:{}:{tag}", room.room_id()).into_bytes()
+}
+
+/// Le stanze cifrate (o non ancora note) non si mettono in cache: il loro testo in
+/// chiaro non deve finire sul disco.
+fn cacheable(room: &Room) -> bool {
+    let state = room.encryption_state();
+    !state.is_encrypted() && !state.is_unknown()
+}
+
+/// Salva nello store locale (sqlite o IndexedDB) l'ultima pagina di cronologia, per
+/// mostrarla subito al prossimo avvio anche senza rete.
+pub async fn cache_history(room: &Room, tag: &str, page: &HistoryPage) {
+    if !cacheable(room) {
+        return;
+    }
+    let cached = CachedPage {
+        v: HISTORY_CACHE_VERSION,
+        items: page
+            .items
+            .iter()
+            .map(|i| CachedItem {
+                event_id: i.event_id.clone(),
+                sender: i.sender.clone(),
+                ts: i.ts,
+                kind: i.kind.clone(),
+            })
+            .collect(),
+        older: page.older.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&cached) else {
+        return;
+    };
+    if let Err(e) = room
+        .client()
+        .state_store()
+        .set_custom_value_no_read(&history_key(room, tag), bytes)
+        .await
+    {
+        tracing::warn!("cronologia non salvata in cache: {e}");
+    }
+}
+
+/// Ultima pagina di cronologia salvata con [`cache_history`].
+pub async fn cached_history(room: &Room, tag: &str) -> Option<HistoryPage> {
+    if !cacheable(room) {
+        return None;
+    }
+    let bytes = room
+        .client()
+        .state_store()
+        .get_custom_value(&history_key(room, tag))
+        .await
+        .ok()??;
+    let cached: CachedPage = serde_json::from_slice(&bytes).ok()?;
+    if cached.v != HISTORY_CACHE_VERSION {
+        return None;
+    }
+    let rid = room.room_id().to_string();
+    Some(HistoryPage {
+        items: cached
+            .items
+            .into_iter()
+            .map(|c| TimelineItem {
+                room_id: rid.clone(),
+                event_id: c.event_id,
+                sender: c.sender,
+                ts: c.ts,
+                kind: c.kind,
+                txn: None,
+                delivery: Delivery::Sent,
+            })
+            .collect(),
+        older: cached.older,
+    })
+}
+
+/// Localpart riservato alla menzione di tutta la stanza.
+pub const ROOM_MENTION: &str = "room";
+
+/// L'utente corrente può menzionare tutta la stanza (`@room`)? Lo decide il livello
+/// `notifications.room` dei permessi della stanza (di norma 50, moderatori).
+pub async fn can_mention_room(room: &Room) -> bool {
+    match room.power_levels().await {
+        Ok(pl) => pl.user_can_trigger_room_notification(room.own_user_id()),
+        Err(_) => false,
+    }
 }
 
 /// Invia un messaggio markdown. Le occorrenze `@localpart` di membri della stanza
 /// diventano menzioni (`m.mentions`) e, nel corpo HTML, link `matrix.to` (pill).
-pub async fn send_text(room: &Room, body: &str, members: &[MemberInfo]) -> anyhow::Result<()> {
+/// `@room` menziona tutta la stanza, solo se `room_allowed` (vedi [`can_mention_room`]).
+pub async fn send_text(
+    room: &Room,
+    body: &str,
+    members: &[MemberInfo],
+    room_allowed: bool,
+) -> anyhow::Result<()> {
     let localparts: Vec<String> = members
         .iter()
         .map(|m| crate::ui::short_name(&m.user_id))
@@ -633,25 +1044,48 @@ pub async fn send_text(room: &Room, body: &str, members: &[MemberInfo]) -> anyho
     }
     md.push_str(&body[pos..]);
 
+    let mut mentions = Mentions::with_user_ids(ids);
+    mentions.room = room_allowed
+        && members
+            .iter()
+            .all(|m| crate::ui::short_name(&m.user_id) != ROOM_MENTION)
+        && !crate::markdown::find_mentions(body, &[ROOM_MENTION]).is_empty();
     let content = match FormattedBody::markdown(&md) {
         Some(html) => RoomMessageEventContent::text_html(body, html.body),
         None => RoomMessageEventContent::text_plain(body),
     }
-    .add_mentions(Mentions::with_user_ids(ids));
-    send_raw_retry(room, "m.room.message", serde_json::to_value(&content)?).await
+    .add_mentions(mentions);
+    enqueue(room, "m.room.message", &serde_json::to_value(&content)?).await
 }
 
 /// Annuncia in chat un file già caricato nella cartella della stanza.
 /// Per gli altri client Matrix resta un messaggio di testo leggibile.
 pub async fn send_file(room: &Room, file: &ChatFile) -> anyhow::Result<()> {
-    send_raw_retry(
+    enqueue(
         room,
         "m.room.message",
-        json!({
+        &json!({
             "msgtype": "m.text",
             "body": format!("📎 {} (cartella File → {})", file.name, file.path),
             CHAT_FILE_KEY: file,
             "m.mentions": {},
+        }),
+    )
+    .await
+}
+
+/// Avvisa i membri della stanza che è iniziata una chiamata (MSC4075). Nei messaggi
+/// diretti il telefono squilla (`ring`), nelle stanze compare solo un avviso.
+pub async fn send_call_notify(room: &Room, ring: bool) -> anyhow::Result<()> {
+    let now = js_now_ms();
+    send_raw_retry(
+        room,
+        RTC_NOTIFICATION_TYPE,
+        json!({
+            "notification_type": if ring { "ring" } else { "notification" },
+            "sender_ts": now,
+            "lifetime": RING_LIFETIME_MS,
+            "m.mentions": { "user_ids": [], "room": true },
         }),
     )
     .await
@@ -725,6 +1159,62 @@ pub struct DeviceInfo {
     pub last_seen_ts: Option<u64>,
     /// È la sessione di questo client.
     pub current: bool,
+    /// Verificata (con la firma incrociata o a mano); `None` se le chiavi non sono note.
+    pub verified: Option<bool>,
+}
+
+/// Stato della cifratura dell'account, per le Impostazioni.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecurityStatus {
+    /// L'account ha un'identità di firma incrociata sul server.
+    pub cross_signing: bool,
+    /// Questa sessione ha le chiavi private di firma (può verificare le altre).
+    pub can_sign: bool,
+    /// Questa sessione è verificata.
+    pub this_verified: bool,
+}
+
+pub async fn security_status(client: &Client) -> anyhow::Result<SecurityStatus> {
+    let enc = client.encryption();
+    let user = client
+        .user_id()
+        .ok_or_else(|| anyhow::anyhow!("sessione assente"))?;
+    let cross_signing = enc.get_user_identity(user).await.mx()?.is_some();
+    let can_sign = enc
+        .cross_signing_status()
+        .await
+        .is_some_and(|s| s.is_complete());
+    let this_verified = enc
+        .get_own_device()
+        .await
+        .mx()?
+        .is_some_and(|d| d.is_verified());
+    Ok(SecurityStatus {
+        cross_signing,
+        can_sign,
+        this_verified,
+    })
+}
+
+/// Crea l'identità di firma incrociata dell'account (solo se non esiste ancora: rifarla
+/// renderebbe non verificate tutte le sessioni). Il server chiede la password.
+pub async fn enable_cross_signing(client: &Client, password: &str) -> anyhow::Result<()> {
+    let enc = client.encryption();
+    let session = match enc.bootstrap_cross_signing_if_needed(None).await {
+        Ok(()) => return Ok(()),
+        Err(e) => match e.as_uiaa_response() {
+            Some(info) => info.session.clone(),
+            None => return Err(anyhow::anyhow!("{e}")),
+        },
+    };
+    match enc
+        .bootstrap_cross_signing(Some(password_auth(client, password, session)))
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) if e.as_uiaa_response().is_some() => anyhow::bail!("password errata"),
+        Err(e) => Err(anyhow::anyhow!("{e}")),
+    }
 }
 
 /// Nome visualizzato dell'utente corrente.
@@ -776,20 +1266,25 @@ pub async fn change_password(client: &Client, current: &str, new: &str) -> anyho
 /// Sessioni attive dell'account, la corrente per prima e poi dalla più recente.
 pub async fn devices(client: &Client) -> anyhow::Result<Vec<DeviceInfo>> {
     let mine = client.device_id().map(|d| d.to_string());
-    let mut out: Vec<DeviceInfo> = client
-        .devices()
-        .await
-        .mx()?
-        .devices
-        .into_iter()
-        .map(|d| DeviceInfo {
+    let list = client.devices().await.mx()?.devices;
+    let mut out: Vec<DeviceInfo> = Vec::with_capacity(list.len());
+    for d in list {
+        let verified = match client.user_id() {
+            Some(u) => match client.encryption().get_device(u, &d.device_id).await {
+                Ok(Some(dev)) => Some(dev.is_verified()),
+                _ => None,
+            },
+            None => None,
+        };
+        out.push(DeviceInfo {
             current: Some(d.device_id.to_string()) == mine,
             device_id: d.device_id.to_string(),
             name: d.display_name,
             last_seen_ip: d.last_seen_ip,
             last_seen_ts: d.last_seen_ts.map(|t| u64::from(t.0)),
-        })
-        .collect();
+            verified,
+        });
+    }
     out.sort_by(|a, b| {
         b.current
             .cmp(&a.current)
@@ -815,5 +1310,35 @@ pub async fn delete_device(client: &Client, device_id: &str, password: &str) -> 
         Ok(_) => Ok(()),
         Err(e) if e.as_uiaa_response().is_some() => anyhow::bail!("password errata"),
         Err(e) => Err(anyhow::anyhow!("{e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avviso_di_chiamata() {
+        let v = json!({
+            "type": RTC_NOTIFICATION_TYPE, "event_id": "$e", "sender": "@a:x",
+            "origin_server_ts": 1000,
+            "content": { "notification_type": "ring", "sender_ts": 999, "lifetime": 30000 }
+        });
+        let n = parse_call_notify("!r:x", &v).unwrap();
+        assert!(n.ring);
+        assert!(!n.expired(30_000));
+        assert!(n.expired(31_001));
+
+        let old = json!({
+            "type": "org.matrix.msc4075.call.notify", "event_id": "$f", "sender": "@a:x",
+            "origin_server_ts": 1, "content": { "notify_type": "notify", "application": "m.call" }
+        });
+        let n = parse_call_notify("!r:x", &old).unwrap();
+        assert!(!n.ring);
+        assert_eq!(n.lifetime, RING_LIFETIME_MS);
+
+        let msg =
+            json!({ "type": "m.room.message", "event_id": "$g", "sender": "@a:x", "content": {} });
+        assert!(parse_call_notify("!r:x", &msg).is_none());
     }
 }
