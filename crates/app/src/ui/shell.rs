@@ -6,7 +6,7 @@ use crate::{
     ui::{
         EmptyState,
         admin::AdminPanel,
-        call::{CallDock, CallPill},
+        call::{CallDock, CallPill, IncomingCallBanner},
         icons::{Avatar, Icon},
         room::RoomView,
         settings::SettingsPage,
@@ -22,6 +22,16 @@ pub fn Shell() -> Element {
     let mut sidebar_open = use_signal(|| store.selected.peek().is_none());
     let mut filter = use_signal(String::new);
     let mut dark = store.dark;
+    // Aprendo una stanza i suoi DM e menzioni non letti si azzerano.
+    use_effect(move || {
+        let selected = store.selected.read().clone();
+        if *store.view.read() == View::Rooms
+            && let Some(rid) = selected
+            && store.unread.peek().contains_key(&rid)
+        {
+            store.unread.write().remove(&rid);
+        }
+    });
     // Ricorda l'ultima stanza aperta, per riaprirla al prossimo accesso.
     use_effect(move || {
         let selected = store.selected.read().clone();
@@ -57,6 +67,7 @@ pub fn Shell() -> Element {
     let invites = rooms.iter().filter(|r| r.invited).count();
     let selected = store.selected.read().clone();
     let view = *store.view.read();
+    let unread = store.unread.read().clone();
     let theme_icon: &'static str = if dark() { "sun" } else { "moon" };
     let my_name = store
         .display_name
@@ -111,6 +122,9 @@ pub fn Shell() -> Element {
                                 },
                                 Avatar { seed: r.room_id.clone(), label: r.name.clone(), size: "sm", square: true }
                                 span { class: "nav-text", "{r.name}" }
+                                if let Some(n) = unread.get(&r.room_id) {
+                                    span { class: "badge", title: "Menzioni non lette", "{n}" }
+                                }
                                 if r.invited { span { class: "dot", title: "Invito in attesa" } }
                             }
                         }
@@ -142,6 +156,9 @@ pub fn Shell() -> Element {
                                 },
                                 Avatar { seed: r.dm.clone().unwrap_or_default(), label: r.name.clone(), size: "sm" }
                                 span { class: "nav-text", "{r.name}" }
+                                if let Some(n) = unread.get(&r.room_id) {
+                                    span { class: "badge", title: "Messaggi non letti", "{n}" }
+                                }
                                 if r.invited { span { class: "dot", title: "Nuova conversazione" } }
                             }
                         }
@@ -226,6 +243,8 @@ pub fn Shell() -> Element {
                     },
                 }
             }
+            IncomingCallBanner {}
+            crate::ui::verify::VerificationDialog {}
             if creating() {
                 CreateRoomDialog { on_close: move |_| creating.set(false) }
             }

@@ -14,6 +14,7 @@ use shared::UserSummary;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::{
+    admin_reply,
     config::Config,
     error::{ApiError, ApiResult},
 };
@@ -302,13 +303,29 @@ impl Homeserver {
                 }
                 after_ours.push(ev);
             }
-            let reply = after_ours.iter().rev().find(|ev| {
+            // La risposta del server è in reply al nostro comando. Senza relazione si
+            // accetta solo se viene dall'utente interno del server (`@conduit`), che
+            // altrimenti potrebbe essere il messaggio di un altro admin nella stanza.
+            let server_user = format!("@conduit:{}", self.server_name);
+            let is_reply = |ev: &&&Value| {
+                ev["content"]["m.relates_to"]["m.in_reply_to"]["event_id"].as_str()
+                    == Some(our_event.as_str())
+            };
+            let is_message = |ev: &&&Value| {
                 ev["type"] == "m.room.message"
                     && ev["sender"].as_str() != Some(self.bot_user_id.as_str())
-                    && (ev["content"]["m.relates_to"]["m.in_reply_to"]["event_id"].as_str()
-                        == Some(our_event.as_str())
-                        || ev["content"]["m.relates_to"].is_null())
-            });
+            };
+            let reply = after_ours
+                .iter()
+                .rev()
+                .filter(is_message)
+                .find(is_reply)
+                .or_else(|| {
+                    after_ours.iter().rev().filter(is_message).find(|ev| {
+                        ev["content"]["m.relates_to"].is_null()
+                            && ev["sender"].as_str() == Some(server_user.as_str())
+                    })
+                });
             if let Some(ev) = reply {
                 return Ok(ev["content"]["body"]
                     .as_str()
@@ -327,21 +344,17 @@ impl Homeserver {
             let room = self.admin_room().await?;
             self.joined_members(&room).await?.unwrap_or_default()
         };
-        let prefix = format!(":{}", self.server_name);
+        let ids = admin_reply::parse_user_list(&out, &self.server_name)
+            .map_err(|e| ApiError::Upstream(format!("users list: {e}")))?;
         let mut users = Vec::new();
-        for token in out.split_whitespace() {
-            let t = token.trim_matches(|c: char| c == '`' || c == ',');
-            if t.starts_with('@') && t.ends_with(&prefix) && t != self.bot_user_id {
-                users.push(UserSummary {
-                    user_id: t.to_string(),
-                    displayname: self.displayname(t).await,
-                    admin: admins.contains(t),
-                    deactivated: false,
-                });
-            }
+        for id in ids.into_iter().filter(|id| *id != self.bot_user_id) {
+            users.push(UserSummary {
+                displayname: self.displayname(&id).await,
+                admin: admins.contains(&id),
+                deactivated: false,
+                user_id: id,
+            });
         }
-        users.sort_by(|a, b| a.user_id.cmp(&b.user_id));
-        users.dedup_by(|a, b| a.user_id == b.user_id);
         Ok(users)
     }
 
@@ -379,12 +392,12 @@ impl Homeserver {
         let out = self
             .admin_command(&format!("users create {localpart} {password}"))
             .await?;
-        if !out.contains("Created user") {
-            return Err(ApiError::Upstream(out));
-        }
+        admin_reply::check_created(&out, &user_id).map_err(ApiError::Upstream)?;
         if admin {
-            self.admin_command(&format!("users make-user-admin {user_id}"))
+            let out = self
+                .admin_command(&format!("users make-user-admin {user_id}"))
                 .await?;
+            admin_reply::check_made_admin(&out, &user_id).map_err(ApiError::Upstream)?;
         }
         if let Some(name) = displayname.filter(|n| !n.is_empty()) {
             // Il comando admin non imposta il nome: lo fa un login temporaneo.
@@ -414,9 +427,7 @@ impl Homeserver {
         let out = self
             .admin_command(&format!("users deactivate {user_id}"))
             .await?;
-        if !out.contains("deactivated") {
-            return Err(ApiError::Upstream(out));
-        }
+        admin_reply::check_deactivated(&out, user_id).map_err(ApiError::BadRequest)?;
         Ok(())
     }
 

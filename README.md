@@ -68,7 +68,8 @@ users create admin <password>
 users make-user-admin @admin:<dominio>
 ```
 
-Poi pubblica il client web (vedi sotto) in `deploy/web/` e avvia il resto:
+Poi avvia il resto. Il client web è un'immagine a parte (`deploy/Dockerfile.web`: wasm
+compilato con `dx` e servito da Caddy), che il proxy pubblico raggiunge su `web:80`:
 
 ```bash
 docker compose up -d --build
@@ -113,9 +114,17 @@ In NPM conviene alzare il limite del body per gli upload (tab *Advanced*:
 `client_max_body_size 0;`). Le porte 7881/tcp e 50000-50100/udp restano pubblicate
 direttamente dall'host.
 
-Su una VM piccola conviene compilare l'immagine del backend altrove e caricarla:
-`docker build -f deploy/Dockerfile.server -t fax-machine/fax-server:latest .` e poi
-`docker save fax-machine/fax-server:latest | ssh <host> docker load`.
+Su una VM piccola conviene compilare le immagini altrove e caricarle (la build web con
+LTO richiede parecchia RAM):
+`docker build -f deploy/Dockerfile.server -t fax-machine/fax-server:latest .`,
+`docker build -f deploy/Dockerfile.web -t fax-machine/web:latest .` e poi
+`docker save fax-machine/fax-server:latest fax-machine/web:latest | ssh <host> docker load`.
+
+### CI
+
+`.github/workflows/ci.yml` esegue fmt, clippy (server, client nativo, wasm e desktop Linux)
+e test a ogni push e pull request. Sul `main` pubblica le immagini su
+`ghcr.io/<owner>/<repo>-server` e `ghcr.io/<owner>/<repo>-web`.
 
 ## Sviluppo locale
 

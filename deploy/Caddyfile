@@ -12,16 +12,10 @@ matrix.{$DOMAIN}, matrix.{$DOMAIN}:8448 {
 	handle /api/* {
 		reverse_proxy fax-server:8080
 	}
+	# Client web (SPA): immagine deploy/Dockerfile.web, che imposta da sé gli header di
+	# cache degli asset.
 	handle {
-		root * /srv/web
-		# Gli asset di dx hanno l'hash nel nome (`-dxh<hash>`): non cambiano mai, il
-		# browser li tiene in cache per sempre. index.html invece va sempre ricontrollato
-		# (risposta 304 senza corpo se non è cambiato).
-		@hashed path_regexp -dxh[0-9a-f]+\.
-		header @hashed Cache-Control "public, max-age=31536000, immutable"
-		header !@hashed Cache-Control "no-cache"
-		try_files {path} /index.html
-		file_server
+		reverse_proxy web:80
 	}
 }
 

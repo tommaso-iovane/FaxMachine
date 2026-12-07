@@ -11,7 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 web = ["dioxus/web"]
-desktop = ["dioxus/desktop", "dep:webkit2gtk", "dep:livekit", "dep:v4l", "dep:zune-jpeg", "dep:jpeg-encoder", "dep:tokio"]
+desktop = ["dioxus/desktop", "dep:webkit2gtk", "dep:livekit", "dep:v4l", "dep:zune-jpeg", "dep:jpeg-encoder", "tokio/rt-multi-thread", "tokio/time", "tokio/macros"]
 mobile = ["dioxus/mobile"]
 
 [dependencies]
@@ -27,6 +27,10 @@ urlencoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 imagesize = "0.15.0"
 base64 = "0.22"
+md-5 = "0.11"
+# Ovunque solo `sync` (tipi dei canali broadcast di matrix-sdk, va anche su wasm); il
+# desktop accende runtime e timer con la feature `desktop`.
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 matrix-sdk = { version = "0.20", features = ["bundled-sqlite", "markdown"] }
@@ -43,7 +47,6 @@ livekit = { version = "0.12.2", features = ["rustls-tls-native-roots"], optional
 v4l = { version = "0.14", optional = true }
 zune-jpeg = { version = "0.5", optional = true }
 jpeg-encoder = { version = "0.7", features = ["simd"], optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 matrix-sdk = { version = "0.20", default-features = false, features = ["indexeddb", "js", "e2e-encryption", "markdown"] }

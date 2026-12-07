@@ -26,9 +26,6 @@ use tokio::sync::oneshot;
 
 use super::video::{self, Slot};
 
-/// Fotogrammi al secondo inviati; l'anteprima locale ne usa molti meno.
-const FPS: u64 = 15;
-
 pub struct Screen {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -53,6 +50,7 @@ pub type Started = Result<(u32, u32), String>;
 /// sistema), non quando la si ferma con il drop di [`Screen`].
 pub fn start(
     preview: Arc<Slot>,
+    fps: u64,
     on_end: impl FnOnce() + Send + 'static,
 ) -> (Screen, oneshot::Receiver<Started>, SourceSetter) {
     let stop = Arc::new(AtomicBool::new(false));
@@ -62,7 +60,7 @@ pub fn start(
     let thread = std::thread::Builder::new()
         .name("fax-screen".into())
         .spawn(move || {
-            run(s.clone(), ready_tx, src_rx, preview);
+            run(s.clone(), fps, ready_tx, src_rx, preview);
             if !s.load(Ordering::Relaxed) {
                 on_end();
             }
@@ -81,6 +79,7 @@ impl SourceSetter {
 
 fn run(
     stop: Arc<AtomicBool>,
+    fps: u64,
     ready: oneshot::Sender<Started>,
     src_rx: mpsc::Receiver<NativeVideoSource>,
     preview: Arc<Slot>,
@@ -123,7 +122,9 @@ fn run(
     let started = Instant::now();
     let mut rtc: Option<NativeVideoSource> = None;
     let mut last_preview = Instant::now() - Duration::from_secs(10);
-    let period = Duration::from_millis(1000 / FPS);
+    // Fotogrammi al secondo inviati (preferenza «Condivisione schermo»); l'anteprima
+    // locale ne usa molti meno.
+    let period = Duration::from_millis(1000 / fps.clamp(1, 60));
     while !stop.load(Ordering::Relaxed) {
         let t0 = Instant::now();
         cap.capture_frame();

@@ -4,7 +4,46 @@ Diario delle decisioni, dello stato e delle lezioni apprese. Va **aggiornato a f
 sessione di lavoro** (vedi `AGENTS.md`). Le voci più recenti vanno in cima a ogni sezione;
 le date sono assolute (AAAA-MM-GG).
 
-## Stato attuale (aggiornato 2026-12-04)
+## Stato attuale (aggiornato 2026-12-07)
+
+- **Sessione 2026-12-07 (pomeriggio): reti lente**. Verificato in Chrome headless e con curl
+  (backend proprio su `:8092`, RustFS e Continuwuity locali):
+  - upload multipart: 20 MiB in 3 parti con avanzamento in %, file identico (MD5); con la
+    parte 3 bloccata l'upload si interrompe con un messaggio, e ricaricando lo stesso file
+    parte solo la parte 3 (da 80%). Via curl: ripresa con `upload_id` e parti esistenti,
+    path traversal e numeri di parte rifiutati;
+  - coda di invio (`SendQueue`): con `/send` bloccato il messaggio resta in chat «Non
+    inviato… Riprova / Annulla», sopravvive al ricaricamento della pagina e parte da solo
+    appena la rete torna (una sola copia sul server);
+  - cache della cronologia: ricaricando con l'homeserver irraggiungibile la stanza mostra
+    subito gli ultimi 100 messaggi.
+  - verifica delle sessioni: due Chrome headless con due sessioni di `admin`; attivazione
+    della firma incrociata (password) da Impostazioni → Sessioni, «Verifica» su B, B accetta,
+    le 7 emoji coincidono, entrambi confermano → «Sessione verificata» e B «Verificata»
+    nell'elenco di A. Nel Continuwuity locale `admin` ha ora la firma incrociata attiva e
+    diverse sessioni di prova.
+  **Non provati**: verifica tra utenti diversi (non supportata: solo le proprie sessioni),
+  «Non corrispondono», la verifica sul desktop nativo; la regola di lifecycle per gli upload abbandonati (RustFS non dà errore,
+  ma non ho verificato che la applichi), i pulsanti Riprova/Annulla, la coda e la cache sul
+  desktop nativo (sqlite; compilato e clippy puliti).
+
+- **Sessione 2026-12-07: punti del «Da fare»**. Verificato con Chrome headless
+  (puppeteer-core, camera/microfono finti) sulla build web release, con backend proprio su
+  `:8092` e Continuwuity locale:
+  - banner della chiamata in arrivo (avviso `rtc.notification` `ring` inviato da `dmtest`):
+    compare, «Partecipa» entra e apre la scheda Chiamata del DM; la suoneria parte e si ferma;
+  - chat: evidenziazione del codice, `@room` (suggerimento «Tutta la stanza» e messaggio
+    evidenziato), scorrimento infinito (150 messaggi fino a «Inizio della conversazione»);
+  - File: miniatura dell'immagine, anteprima di testo evidenziata, immagine, Esc chiude;
+  - Impostazioni → Effetti della webcam: anteprima con sfondo sfocato (modello MediaPipe
+    caricato dagli asset locali), preferenze salvate;
+  - livekit-client caricato dagli asset locali (`window.FAX_LIVEKIT_SRC`);
+  - via curl: API admin con il nuovo parser (errori tradotti in 400), anteprime `.thumbs/`
+    cancellate col file;
+  - clippy pulito su server, app nativa, wasm e desktop; 14 + 20 test passano.
+  **Non provati**: sfondo con immagine (solo compilato), griglia di più schermi condivisi,
+  la modalità «Testo nitido» dello schermo su desktop nativo, notifiche di sistema, suono
+  udibile (headless), `docker build` di `Dockerfile.web` (non eseguito) e la CI su GitHub.
 
 - **Chiamate native sul desktop Linux** (2026-12-04, `crates/app/src/rtc/`, vedi
   «Decisioni»). Provato nell'app desktop (build debug, GNOME Wayland con
@@ -128,6 +167,50 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+- **2026-12-07 — Verifica delle sessioni con SAS (emoji)**, solo tra le proprie sessioni
+  (`verify.rs` + dialogo globale `ui/verify.rs`). Le richieste in arrivo sono eventi
+  to-device `m.key.verification.request` (handler in `run_sync`). La firma incrociata si
+  crea solo con `bootstrap_cross_signing_if_needed` (mai un reset, che renderebbe non
+  verificate tutte le sessioni). Niente QR: si annulla se l'altra parte lo sceglie.
+- **2026-12-07 — Upload multipart riprendibili senza stato nel client**: sopra 16 MiB, parti
+  da 8 MiB (`api.rs`). `POST /files/multipart` riprende l'upload più recente sullo stesso
+  percorso (ListMultipartUploads + ListParts); il client salta le parti il cui ETag è uguale
+  all'MD5 locale. URL delle parti chiesti a gruppi di 4 (scadono in 15 min). Sul bucket una
+  regola di lifecycle chiude gli upload abbandonati dopo 7 giorni.
+- **2026-12-07 — Messaggi di chat dalla `SendQueue` di matrix-sdk** (`enqueue` in
+  `matrix.rs`): eco locale subito (`TimelineItem.delivery`), coda salvata nello store,
+  ripartenza dopo un errore di rete (5 s) e quando la sync torna online. Eco ed evento vero
+  si legano con `unsigned.transaction_id`; la chiave della riga in chat è il txn, così la
+  riga non si ricrea alla conferma. Post e commenti della bacheca usano ancora
+  `send_raw_retry`.
+- **2026-12-07 — Cache della cronologia nello store dell'SDK** (`set_custom_value`, quindi
+  sqlite o IndexedDB): l'ultima pagina di chat e bacheca per stanza. Mai per le stanze
+  cifrate o di cifratura ancora sconosciuta. Se la pagina nuova non si sovrappone a quella in
+  cache, la cache si scarta (c'era un buco).
+- **2026-12-07 — Avvisi di chiamata MSC4075**: chi entra in una chiamata vuota invia
+  `org.matrix.msc4075.rtc.notification` (`ring` nei DM, `notification` nelle stanze,
+  `lifetime` 30 s); si leggono anche i tipi legacy `call.notify`. Il banner globale
+  (`IncomingCallBanner`, `notify.rs`) sparisce a scadenza, risposta o quando chi chiama
+  esce da LiveKit (controllo ogni 3 s di `call-participants`).
+- **2026-12-07 — Suoni sintetizzati con WebAudio** (`assets/sounds.js`): niente file audio
+  né licenze. Preferenze per dispositivo in `localStorage` (`fax-sound-prefs`).
+- **2026-12-07 — Asset di terze parti inclusi nell'app** (`assets/vendor/`, con hash e
+  licenze nel README): livekit-client 2.26.2 e MediaPipe tasks-vision + `selfie_segmenter`
+  (~9 MB, caricati solo al primo uso degli effetti). Niente più CDN.
+- **2026-12-07 — Effetti webcam = `TrackProcessor` di livekit-client** (`assets/effects.js`):
+  segmentazione a 256×144, composizione su canvas, `captureStream`. Solo nel browser/webview:
+  sul desktop Linux nativo la camera è del motore Rust, l'opzione è nascosta.
+- **2026-12-07 — Schermo condiviso**: modalità «Fluida» (30 fps, 4 Mbps, mantiene i fps) e
+  «Testo nitido» (15 fps, 2,5 Mbps, mantiene la risoluzione), più un livello simulcast
+  720p15. Più schermi insieme: fino a 4 affiancati nello stage; clic per fissarne uno.
+- **2026-12-07 — Parser delle risposte `!admin`** in `crates/server/src/admin_reply.rs`,
+  con test su risposte reali; la risposta si abbina via `m.in_reply_to`, altrimenti solo
+  se arriva da `@conduit:<server>`.
+- **2026-12-07 — Client web come immagine docker** (`deploy/Dockerfile.web`: `dx bundle`
+  + Caddy); in produzione Caddy fa `reverse_proxy web:80`. CI in `.github/workflows/ci.yml`
+  (fmt, clippy/test, wasm, desktop Linux, immagini su ghcr.io dal main).
+- **2026-12-07 — Paginazione della chat** con il token `end` di `/messages` (`Store::older`),
+  caricando quando lo scroll arriva a 400 px dall'inizio.
 
 - **2026-12-04 — Chiamate native sul desktop Linux** (richiesta dell'utente, invece di
   aprire la chiamata nel browser):
@@ -373,6 +456,24 @@ le date sono assolute (AAAA-MM-GG).
   `quay.io/minio/minio` non sono più scaricabili.
 
 ## Lezioni apprese / insidie
+- **2026-12-07 — Upload dalla UI nei test headless**: Chrome non legge i file della
+  scratchpad (`NotReadableError`); si crea il `File` nella pagina (`DataTransfer`) e si
+  invia `change`. E se la lettura fallisce, `read_bytes` di Dioxus non ritorna mai: il
+  pulsante resta su «Caricamento» (da gestire con un timeout, se capita a utenti veri).
+- **2026-12-07 — Un solo `tokio` nel crate app**: una seconda dipendenza rinominata
+  (`package = "tokio"`) rompe il build desktop («depends on crate tokio multiple times with
+  different names»). Ora `tokio` è sempre presente con solo `sync` e la feature `desktop`
+  accende `tokio/rt-multi-thread`, `time`, `macros`.
+- **2026-12-07 — Test E2E senza estensione Chrome**: `puppeteer-core` globale +
+  `/usr/bin/google-chrome` headless con `--use-fake-device-for-media-stream
+  --use-fake-ui-for-media-stream` e profilo persistente (`userDataDir`) per restare loggati.
+  Attenzione: il pulsante «Esci» della barra laterale è il logout, non l'uscita dalla chiamata.
+- **2026-12-07 — `cargo test` non ricompila il binario `fax-server`**: prima dei test E2E con
+  curl serve `cargo build -p server`, altrimenti gira un binario vecchio.
+- **2026-12-07 — Dopo `join_call` `Store::call` non è ancora impostato** (la connessione è in
+  un task): per aprire la vista usare `focus_room_call(store, rid)`, non `focus_call`.
+- **2026-12-07 — Stile `code` in linea nei messaggi propri** finiva anche dentro i blocchi
+  evidenziati (righe a strisce): annullato per `.code-block pre code`.
 
 - **Panic «keyed siblings must each have a unique key» su desktop Linux** (2026-12-04):
   le `<option>` dei dispositivi in Impostazioni hanno `key: d.id`, e `enumerateDevices`
@@ -526,27 +627,30 @@ le date sono assolute (AAAA-MM-GG).
 - **Shell**: non usare `pkill -f "<pattern>"` se il pattern compare nel comando stesso,
   perché termina la shell. Usare `kill $(pgrep -x fax-server)`.
 
-## Da fare / idee
-
-- [ ] Prova reale di camera e condivisione schermo dalla UI con due browser.
-- [ ] Chiamate: provare microfono e camera reali, il bordo di chi parla e il layout mobile.
-      Idee:
-      - scelta dei dispositivi (microfono, camera, uscita audio);
-      - scorciatoie da tastiera (es. Ctrl+D per il microfono);
-      - suoni di entrata e uscita;
-      - indicatore «chiamata attiva» nella lista stanze, con polling o webhook LiveKit;
-      - reazioni emoji.
+## Da fare
 - [ ] Media nativi con il crate `livekit` (Rust) anche per Android e iOS, dove la
-      webview non supporta bene WebRTC o `getDisplayMedia`.
+      webview non supporta bene WebRTC o `getDisplayMedia` (non verificabile qui).
 - [ ] Eventi MatrixRTC (`org.matrix.msc3401.call.member`) per interoperare con Element Call.
-- [ ] Parsing delle risposte `!admin` più robusto (oggi è euristico, in
-      `crates/server/src/homeserver.rs`).
-- [ ] Notifiche push, paginazione infinita della chat, verifica dei dispositivi E2EE.
-- [ ] Reti lente, passi successivi: cache delle cronologie su disco/IndexedDB (oggi ogni
-      avvio le riscarica), coda di invio con eco locale (`SendQueue` di matrix-sdk), upload
-      multipart riprendibili per i file grandi, livekit-client ospitato in locale con
-      versione fissa (oggi `@2` da jsDelivr), cancellare `.thumbs/` insieme al file.
-- [ ] Chat: possibili aggiunte: syntax highlighting, `@room`, notifica delle menzioni,
-      anteprime file nella tab File.
-- [ ] `Dockerfile` per il client web e pipeline CI.
-- [ ] Ottimizzazione condivisione schermo. Al momento pochi fps anche con buona connessione
+      Note raccolte il 2026-12-07: Element Call usa lk-jwt-service; la stanza LiveKit è
+      `base64_nopad(sha256(json!["<room_id>","m.call#room"]))` e l'identità è un hash, non
+      l'MXID, quindi serve un nostro endpoint compatibile o un cambio del nome stanza. Gli
+      utenti normali non possono inviare eventi di stato: servono power level adatti alla
+      creazione delle stanze.
+- [x] Parsing delle risposte `!admin` più robusto (2026-12-07, `admin_reply.rs`).
+- [x] Reti lente: cache delle cronologie (store dell'SDK), coda di invio con eco locale
+      (`SendQueue`), upload multipart riprendibili (2026-12-07). Resta: bacheca via coda.
+  - [x] livekit-client in locale con versione fissa (2026-12-07, 2.26.2).
+  - [x] Cancellare `.thumbs/` insieme al file (2026-12-07).
+- [x] Chat: syntax highlighting, `@room`, notifica delle menzioni, anteprime file (2026-12-07).
+- [x] `Dockerfile` per il client web e pipeline CI (2026-12-07). Da provare: `docker build -f
+      deploy/Dockerfile.web .` e il primo giro della CI su GitHub.
+- [x] Ottimizzazione condivisione schermo (2026-12-07): da misurare su una rete vera.
+- [x] Effetti webcam: sfocatura e immagine di sfondo (2026-12-07; solo web/webview).
+- [x] Più schermi condivisi visibili insieme (2026-12-07): da provare con 2+ persone vere.
+- [x] Notifiche di chiamata in app con suoneria e risposta dal banner (2026-12-07).
+- [ ] Notifiche push. Idea: il backend fa da push gateway (`/_matrix/push/v1/notify`) e
+      inoltra in Web Push (VAPID) a un service worker; per Android/iOS servono FCM/APNs.
+- [x] Verifica dei dispositivi E2EE tra le proprie sessioni (2026-12-07). Resta: verifica di
+      altri utenti (dal pannello Membri) e ripristino delle chiavi (backup/recovery).
+  - [x] Paginazione infinita della chat (2026-12-07).
+- [ ] Icone app, use assets/logo.png as base to create apps icons and use them

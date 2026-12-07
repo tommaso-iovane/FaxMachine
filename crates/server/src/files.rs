@@ -8,7 +8,11 @@ use aws_sdk_s3::{
     Client,
     config::{Credentials, Region},
     presigning::PresigningConfig,
-    types::{CorsConfiguration, CorsRule, Delete, ObjectIdentifier},
+    types::{
+        AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, CompletedMultipartUpload,
+        CompletedPart, CorsConfiguration, CorsRule, Delete, ExpirationStatus, LifecycleRule,
+        LifecycleRuleFilter, ObjectIdentifier,
+    },
 };
 use axum::{
     Json,
@@ -16,7 +20,11 @@ use axum::{
     http::StatusCode,
 };
 use serde::Deserialize;
-use shared::{CreateFolderRequest, FileEntry, FileListing, PresignedUrl, UploadUrlRequest};
+use shared::{
+    CreateFolderRequest, FileEntry, FileListing, MultipartAbortRequest, MultipartCompleteRequest,
+    MultipartPartUrl, MultipartPartsRequest, MultipartStartRequest, MultipartUpload, PresignedUrl,
+    UploadUrlRequest, UploadedPart,
+};
 
 use crate::{
     SharedState,
@@ -26,6 +34,10 @@ use crate::{
 };
 
 const PRESIGN_TTL: Duration = Duration::from_secs(15 * 60);
+/// Giorni dopo cui S3 elimina un upload multipart mai completato.
+const MULTIPART_KEEP_DAYS: i32 = 7;
+/// Massimo di URL di parti firmati per richiesta.
+const MAX_PART_URLS: usize = 100;
 /// Finestra degli URL inline (anteprime media in chat e bacheca). Dentro la stessa
 /// finestra lo stesso file ha sempre lo stesso URL, quindi il browser lo prende dalla
 /// cache invece di riscaricarlo a ogni cambio stanza. Ogni URL vale da 1 a 2 finestre.
@@ -111,6 +123,32 @@ impl Storage {
             tracing::warn!(
                 "impossibile impostare CORS sul bucket (configuralo sul provider S3): {e}"
             );
+        }
+        // Gli upload multipart abbandonati occupano spazio finché non si chiudono: si
+        // eliminano dopo qualche giorno (chi riprende entro allora non perde nulla).
+        let rule = LifecycleRule::builder()
+            .id("fax-multipart-abbandonati")
+            .status(ExpirationStatus::Enabled)
+            .filter(LifecycleRuleFilter::builder().prefix("rooms/").build())
+            .abort_incomplete_multipart_upload(
+                AbortIncompleteMultipartUpload::builder()
+                    .days_after_initiation(MULTIPART_KEEP_DAYS)
+                    .build(),
+            )
+            .build()?;
+        if let Err(e) = self
+            .internal
+            .put_bucket_lifecycle_configuration()
+            .bucket(&self.bucket)
+            .lifecycle_configuration(
+                BucketLifecycleConfiguration::builder()
+                    .rules(rule)
+                    .build()?,
+            )
+            .send()
+            .await
+        {
+            tracing::warn!("impossibile impostare la pulizia degli upload multipart: {e}");
         }
         Ok(())
     }
@@ -259,6 +297,179 @@ pub async fn upload_url(
     }))
 }
 
+/// Chiave S3 di un file della stanza, dal percorso chiesto dal client.
+fn file_key(room_id: &str, path: &str) -> ApiResult<String> {
+    let path = clean_path(path, false)?;
+    if path.is_empty() {
+        return Err(ApiError::BadRequest("percorso vuoto".into()));
+    }
+    Ok(format!("{}{path}", room_root(room_id)))
+}
+
+fn trim_etag(e: &str) -> String {
+    e.trim_matches('"').to_string()
+}
+
+/// Avvia un upload multipart, oppure riprende quello più recente rimasto a metà sullo
+/// stesso percorso restituendo le parti già caricate: il client salta quelle uguali.
+pub async fn multipart_start(
+    State(st): State<SharedState>,
+    user: AuthUser,
+    Path(room_id): Path<String>,
+    Json(req): Json<MultipartStartRequest>,
+) -> ApiResult<Json<MultipartUpload>> {
+    user.require_member(&st, &room_id).await?;
+    let key = file_key(&room_id, &req.path)?;
+    let s3 = &st.storage.internal;
+    let bucket = &st.storage.bucket;
+
+    let pending = s3
+        .list_multipart_uploads()
+        .bucket(bucket)
+        .prefix(&key)
+        .send()
+        .await
+        .map_err(s3_err)?;
+    let latest = pending
+        .uploads()
+        .iter()
+        .filter(|u| u.key() == Some(key.as_str()))
+        .max_by_key(|u| u.initiated().map(|t| t.secs()).unwrap_or_default())
+        .and_then(|u| u.upload_id().map(str::to_string));
+    if let Some(upload_id) = latest {
+        let mut parts = Vec::new();
+        let mut marker: Option<String> = None;
+        loop {
+            let res = s3
+                .list_parts()
+                .bucket(bucket)
+                .key(&key)
+                .upload_id(&upload_id)
+                .set_part_number_marker(marker.clone())
+                .send()
+                .await;
+            let Ok(res) = res else { break }; // upload sparito nel frattempo: si riparte
+            parts.extend(res.parts().iter().filter_map(|p| {
+                Some(UploadedPart {
+                    number: p.part_number()?,
+                    etag: trim_etag(p.e_tag()?),
+                    size: p.size().unwrap_or_default().max(0) as u64,
+                })
+            }));
+            if res.is_truncated() != Some(true) {
+                return Ok(Json(MultipartUpload { upload_id, parts }));
+            }
+            marker = res.next_part_number_marker().map(str::to_string);
+        }
+    }
+
+    let mut op = s3.create_multipart_upload().bucket(bucket).key(&key);
+    if let Some(ct) = req.content_type {
+        op = op.content_type(ct);
+    }
+    let created = op.send().await.map_err(s3_err)?;
+    let upload_id = created
+        .upload_id()
+        .ok_or_else(|| ApiError::Upstream("S3 non ha restituito l'upload id".into()))?
+        .to_string();
+    Ok(Json(MultipartUpload {
+        upload_id,
+        parts: Vec::new(),
+    }))
+}
+
+/// URL presigned per caricare le parti indicate.
+pub async fn multipart_part_urls(
+    State(st): State<SharedState>,
+    user: AuthUser,
+    Path(room_id): Path<String>,
+    Json(req): Json<MultipartPartsRequest>,
+) -> ApiResult<Json<Vec<MultipartPartUrl>>> {
+    user.require_member(&st, &room_id).await?;
+    let key = file_key(&room_id, &req.path)?;
+    if req.numbers.len() > MAX_PART_URLS || req.numbers.iter().any(|n| !(1..=10_000).contains(n)) {
+        return Err(ApiError::BadRequest("numeri di parte non validi".into()));
+    }
+    let mut out = Vec::with_capacity(req.numbers.len());
+    for number in req.numbers {
+        let presigned = st
+            .storage
+            .public
+            .upload_part()
+            .bucket(&st.storage.bucket)
+            .key(&key)
+            .upload_id(&req.upload_id)
+            .part_number(number)
+            .presigned(PresigningConfig::expires_in(PRESIGN_TTL).map_err(s3_err)?)
+            .await
+            .map_err(s3_err)?;
+        out.push(MultipartPartUrl {
+            number,
+            url: presigned.uri().to_string(),
+        });
+    }
+    Ok(Json(out))
+}
+
+pub async fn multipart_complete(
+    State(st): State<SharedState>,
+    user: AuthUser,
+    Path(room_id): Path<String>,
+    Json(mut req): Json<MultipartCompleteRequest>,
+) -> ApiResult<StatusCode> {
+    user.require_member(&st, &room_id).await?;
+    let key = file_key(&room_id, &req.path)?;
+    if req.parts.is_empty() {
+        return Err(ApiError::BadRequest("nessuna parte caricata".into()));
+    }
+    req.parts.sort_by_key(|p| p.number);
+    let parts = req
+        .parts
+        .iter()
+        .map(|p| {
+            CompletedPart::builder()
+                .part_number(p.number)
+                .e_tag(format!("\"{}\"", trim_etag(&p.etag)))
+                .build()
+        })
+        .collect::<Vec<_>>();
+    st.storage
+        .internal
+        .complete_multipart_upload()
+        .bucket(&st.storage.bucket)
+        .key(&key)
+        .upload_id(&req.upload_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(parts))
+                .build(),
+        )
+        .send()
+        .await
+        .map_err(s3_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn multipart_abort(
+    State(st): State<SharedState>,
+    user: AuthUser,
+    Path(room_id): Path<String>,
+    Json(req): Json<MultipartAbortRequest>,
+) -> ApiResult<StatusCode> {
+    user.require_member(&st, &room_id).await?;
+    let key = file_key(&room_id, &req.path)?;
+    st.storage
+        .internal
+        .abort_multipart_upload()
+        .bucket(&st.storage.bucket)
+        .key(&key)
+        .upload_id(&req.upload_id)
+        .send()
+        .await
+        .map_err(s3_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn download_url(
     State(st): State<SharedState>,
     user: AuthUser,
@@ -333,6 +544,24 @@ pub async fn create_folder(
 }
 
 /// Elimina un file, oppure ricorsivamente una cartella se `path` termina con `/`.
+/// Cartella delle anteprime delle immagini, accanto al file (vedi `thumb.rs` del client).
+const THUMBS_DIR: &str = ".thumbs";
+
+/// Percorsi possibili dell'anteprima di `path` (WebP, o JPEG dove WebP non c'è).
+fn thumb_paths(path: &str) -> Vec<String> {
+    let (dir, name) = match path.rsplit_once('/') {
+        Some((d, n)) => (format!("{d}/"), n),
+        None => (String::new(), path),
+    };
+    if dir.ends_with(&format!("{THUMBS_DIR}/")) {
+        return Vec::new(); // è già un'anteprima
+    }
+    ["webp", "jpg"]
+        .iter()
+        .map(|ext| format!("{dir}{THUMBS_DIR}/{name}.{ext}"))
+        .collect()
+}
+
 pub async fn delete(
     State(st): State<SharedState>,
     user: AuthUser,
@@ -355,6 +584,14 @@ pub async fn delete(
             .send()
             .await
             .map_err(s3_err)?;
+        // Anteprime create dal client (`thumb.rs`): non hanno senso senza l'originale.
+        // Cancellare una chiave inesistente non è un errore in S3.
+        for thumb in thumb_paths(&path) {
+            let key = format!("{}{thumb}", room_root(&room_id));
+            if let Err(e) = s3.delete_object().bucket(bucket).key(key).send().await {
+                tracing::warn!("anteprima di {path}: {}", s3_err(e));
+            }
+        }
         return Ok(StatusCode::NO_CONTENT);
     }
 
@@ -391,7 +628,7 @@ pub async fn delete(
 
 #[cfg(test)]
 mod tests {
-    use super::{INLINE_WINDOW, clean_path, inline_window};
+    use super::{INLINE_WINDOW, clean_path, inline_window, thumb_paths};
 
     #[test]
     fn inline_url_stable_within_window() {
@@ -403,6 +640,22 @@ mod tests {
         assert_eq!(left1, 2 * INLINE_WINDOW - 10);
         assert_eq!(left2, INLINE_WINDOW + 1);
         assert_ne!(inline_window(base + INLINE_WINDOW).0, s1);
+    }
+
+    #[test]
+    fn anteprime_del_file() {
+        assert_eq!(
+            thumb_paths("__chat/foto.png"),
+            [
+                "__chat/.thumbs/foto.png.webp",
+                "__chat/.thumbs/foto.png.jpg"
+            ]
+        );
+        assert_eq!(
+            thumb_paths("foto.png"),
+            [".thumbs/foto.png.webp", ".thumbs/foto.png.jpg"]
+        );
+        assert!(thumb_paths("__chat/.thumbs/foto.png.webp").is_empty());
     }
 
     #[test]

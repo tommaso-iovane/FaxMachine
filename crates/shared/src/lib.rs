@@ -71,6 +71,55 @@ pub struct PresignedUrl {
     pub expires_in: u64,
 }
 
+/// Avvio (o ripresa) di un upload multipart, per i file grandi.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultipartStartRequest {
+    pub path: String,
+    pub content_type: Option<String>,
+}
+
+/// Una parte già caricata su S3 (numerata da 1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UploadedPart {
+    pub number: i32,
+    /// ETag restituito da S3, senza virgolette (per una parte è l'MD5 esadecimale).
+    pub etag: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultipartUpload {
+    pub upload_id: String,
+    /// Parti già presenti: non vuoto se si riprende un upload interrotto.
+    pub parts: Vec<UploadedPart>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultipartPartsRequest {
+    pub path: String,
+    pub upload_id: String,
+    pub numbers: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultipartPartUrl {
+    pub number: i32,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultipartCompleteRequest {
+    pub path: String,
+    pub upload_id: String,
+    pub parts: Vec<UploadedPart>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultipartAbortRequest {
+    pub path: String,
+    pub upload_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateFolderRequest {
     pub path: String,

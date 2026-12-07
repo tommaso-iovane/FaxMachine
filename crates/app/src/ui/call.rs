@@ -116,7 +116,7 @@ fn js_message(raw: &str) -> String {
     msg.trim().trim_matches('"').to_string()
 }
 
-async fn sleep_ms(ms: u32) {
+pub(crate) async fn sleep_ms(ms: u32) {
     let _ = js(&format!(
         "await new Promise(r => setTimeout(r, {ms})); return 0;"
     ))
@@ -171,9 +171,51 @@ fn room_name(store: &Store, room_id: &str) -> String {
 /// task `spawn_forever`, perché la lobby che l'ha avviata viene smontata
 /// appena la chiamata passa in «connessione».
 pub async fn join_call(store: Store, room_id: String, mic: bool, cam: bool) -> anyhow::Result<()> {
-    let token = store.api().call_token(&room_id).await?;
-    spawn_forever(connect(store, room_id, token, mic, cam));
+    let api = store.api();
+    let token = api.call_token(&room_id).await?;
+    // Chi apre una chiamata vuota avvisa gli altri membri (squillo nei messaggi diretti).
+    // Se LiveKit non risponde la lista è vuota: meglio un avviso in più che nessuno.
+    let me = store
+        .client
+        .peek()
+        .as_ref()
+        .and_then(|c| c.user_id().map(|u| u.to_string()))
+        .unwrap_or_default();
+    let alone = api
+        .call_participants(&room_id)
+        .await
+        .map(|users| users.iter().all(|u| *u == me))
+        .unwrap_or(true);
+    crate::notify::dismiss(store);
+    spawn_forever(connect(store, room_id.clone(), token, mic, cam));
+    if alone {
+        let dm = store
+            .rooms
+            .peek()
+            .iter()
+            .any(|r| r.room_id == room_id && r.dm.is_some());
+        spawn_forever(async move {
+            let Some(client) = store.client.peek().clone() else {
+                return;
+            };
+            if let Ok(room) = crate::matrix::room(&client, &room_id)
+                && let Err(e) = crate::matrix::send_call_notify(&room, dm).await
+            {
+                tracing::warn!("avviso di chiamata non inviato: {e:#}");
+            }
+        });
+    }
     Ok(())
+}
+
+/// Entra nella chiamata con microfono e camera delle impostazioni (come la lobby).
+pub async fn join_with_prefs(store: Store, room_id: String) -> anyhow::Result<()> {
+    let p = js("return window.faxCall ? window.faxCall.prefs() : null")
+        .await
+        .unwrap_or_default();
+    let mic = p["joinMic"].as_bool().unwrap_or(true);
+    let cam = p["joinCam"].as_bool().unwrap_or(false);
+    join_call(store, room_id, mic, cam).await
 }
 
 async fn connect(mut store: Store, room_id: String, t: shared::CallToken, mic: bool, cam: bool) {
@@ -428,13 +470,19 @@ pub(crate) mod backend {
 }
 
 /// Porta l'utente alla vista della chiamata in corso.
-pub fn focus_call(mut store: Store) {
+pub fn focus_call(store: Store) {
     let rid = store.call.peek().room_id.clone();
     if let Some(rid) = rid {
-        store.selected.set(Some(rid));
-        store.view.set(View::Rooms);
-        store.call_focus.set(true);
+        focus_room_call(store, rid);
     }
+}
+
+/// Apre la scheda «Chiamata» della stanza `rid` (anche se la connessione, avviata in un
+/// altro task, non ha ancora impostato `Store::call`).
+pub fn focus_room_call(mut store: Store, rid: String) {
+    store.selected.set(Some(rid));
+    store.view.set(View::Rooms);
+    store.call_focus.set(true);
 }
 
 // ---------- componenti di supporto ----------
@@ -907,6 +955,56 @@ pub fn CallDock() -> Element {
                 button { r#type: "button", class: "icon-btn ghost sm danger", title: "Esci dalla chiamata",
                     onclick: move |_| { spawn(leave_call(store)); },
                     CallIcon { name: "phone-off" }
+                }
+            }
+        }
+    }
+}
+
+/// Banner globale di una chiamata in arrivo: si risponde da qualunque vista, senza aprire
+/// la stanza o la chat di chi chiama.
+#[component]
+pub fn IncomingCallBanner() -> Element {
+    let store = use_context::<Store>();
+    let mut busy = use_signal(|| false);
+    let Some(inc) = store.incoming.read().clone() else {
+        return rsx! {};
+    };
+    let rid = inc.notify.room_id.clone();
+    let caller = inc.caller.clone();
+    let switching = store.call.read().room_id.is_some();
+    let answer = move |_| {
+        let rid = rid.clone();
+        spawn_forever(async move {
+            busy.set(true);
+            match join_with_prefs(store, rid.clone()).await {
+                Ok(()) => focus_room_call(store, rid),
+                Err(e) => store.set_error(format!("Impossibile entrare nella chiamata: {e:#}")),
+            }
+            crate::notify::dismiss(store);
+            busy.set(false);
+        });
+    };
+    rsx! {
+        div { class: "incoming-call", role: "alertdialog", aria_label: "Chiamata in arrivo",
+            div { class: "incoming-avatar ringing",
+                Avatar { seed: inc.notify.sender.clone(), label: caller.clone(), size: "md" }
+            }
+            div { class: "incoming-text",
+                strong { "{caller}" }
+                span { class: "muted",
+                    if inc.dm { "ti sta chiamando" } else { "ha avviato una chiamata in «{inc.room_name}»" }
+                }
+                if switching { span { class: "muted small", "Rispondendo lascerai la chiamata in corso." } }
+            }
+            div { class: "incoming-actions",
+                button { r#type: "button", class: "icon-btn round danger", title: "Rifiuta",
+                    aria_label: "Rifiuta", onclick: move |_| crate::notify::dismiss(store),
+                    CallIcon { name: "phone-off" }
+                }
+                button { r#type: "button", class: "icon-btn round accept", title: "Partecipa",
+                    aria_label: "Partecipa", disabled: busy(), onclick: answer,
+                    if busy() { Icon { name: "loader", class: "spin" } } else { Icon { name: "phone" } }
                 }
             }
         }

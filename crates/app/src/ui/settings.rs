@@ -29,6 +29,7 @@ pub fn SettingsPage() -> Element {
                 ProfileCard {}
                 AppearanceCard {}
                 CallSettingsCard {}
+                NotificationsCard {}
                 PasswordCard {}
                 SessionsCard {}
                 LogoutCard {}
@@ -213,6 +214,12 @@ struct CallPrefs {
     volume: u32,
     join_mic: bool,
     join_cam: bool,
+    /// `motion` (fluida) o `detail` (testo nitido).
+    screen_mode: String,
+    /// Effetto della webcam: `none`, `blur` o `image`.
+    bg_effect: String,
+    /// Immagine di sfondo (data URL JPEG già ridotto).
+    bg_image: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -433,6 +440,35 @@ fn CallSettingsCard() -> Element {
                     onchange: move |v: bool| update(Box::new(move |p| p.auto_gain_control = v)) }
             }
 
+            WebcamEffects {
+                effect: p.bg_effect.clone(),
+                image: p.bg_image.clone(),
+                device: p.video_input.clone(),
+                onchange: move |(effect, image): (String, String)| {
+                    update(Box::new(move |p| {
+                        p.bg_effect = effect;
+                        p.bg_image = image;
+                    }))
+                },
+            }
+
+            h4 { class: "settings-sub", "Condivisione schermo" }
+            div { class: "theme-picker", role: "radiogroup",
+                for (mode, icon, label, text) in [
+                    ("motion", "video", "Fluida", "30 fps: video, demo, scorrimento."),
+                    ("detail", "file", "Testo nitido", "15 fps, risoluzione piena: codice e documenti."),
+                ] {
+                    button { key: "{mode}", r#type: "button", role: "radio",
+                        class: if p.screen_mode == mode || (p.screen_mode.is_empty() && mode == "motion") { "theme-option active" } else { "theme-option" },
+                        "aria-checked": p.screen_mode == mode,
+                        onclick: move |_| update(Box::new(move |p| p.screen_mode = mode.to_string())),
+                        span { class: "theme-label", Icon { name: icon } "{label}" }
+                        span { class: "muted small", "{text}" }
+                    }
+                }
+            }
+            span { class: "hint", "Vale dalla prossima condivisione." }
+
             h4 { class: "settings-sub", "Quando entri in una chiamata" }
             div { class: "switch-list",
                 SwitchRow { title: "Microfono acceso", text: "Altrimenti entri silenziato.",
@@ -442,6 +478,283 @@ fn CallSettingsCard() -> Element {
                     checked: p.join_cam,
                     onchange: move |v: bool| update(Box::new(move |p| p.join_cam = v)) }
             }
+        }
+    }
+}
+
+/// Preferenze dei suoni, salvate da `sounds.js` (localStorage) su questo dispositivo.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+struct SoundPrefs {
+    calls: bool,
+    /// `all`, `direct` (messaggi diretti e menzioni) o `none`.
+    messages: String,
+    system: bool,
+}
+
+#[component]
+fn NotificationsCard() -> Element {
+    let store = use_context::<Store>();
+    let mut prefs = use_signal(|| None::<SoundPrefs>);
+    let mut system_ok = use_signal(|| false);
+    use_hook(move || {
+        spawn(async move {
+            if let Ok(v) =
+                crate::ui::call::js("return window.faxSound ? window.faxSound.prefs() : null").await
+                && let Ok(p) = serde_json::from_value::<SoundPrefs>(v)
+            {
+                prefs.set(Some(p));
+            }
+            if let Ok(v) = crate::ui::call::js(
+                "return !!(window.faxSound && window.faxSound.supportsSystem())",
+            )
+            .await
+            {
+                system_ok.set(v.as_bool().unwrap_or(false));
+            }
+        });
+    });
+    use_drop(|| {
+        document::eval("window.faxSound && window.faxSound.stopRing()");
+    });
+
+    let update = move |f: Box<dyn FnOnce(&mut SoundPrefs)>| {
+        let Some(mut p) = prefs() else { return };
+        f(&mut p);
+        spawn(async move {
+            let json = serde_json::to_string(&p).unwrap_or_default();
+            // `setPrefs` può spegnere le notifiche di sistema se il permesso è negato.
+            match crate::ui::call::js(&format!("return await window.faxSound.setPrefs({json})"))
+                .await
+            {
+                Ok(v) => {
+                    if let Ok(saved) = serde_json::from_value::<SoundPrefs>(v) {
+                        if p.system && !saved.system {
+                            store.set_error("Le notifiche di sistema non sono state permesse.");
+                        }
+                        prefs.set(Some(saved));
+                    }
+                }
+                Err(e) => store.set_error(format!("Preferenze non salvate: {e}")),
+            }
+        });
+    };
+
+    let Some(p) = prefs() else {
+        return rsx! {};
+    };
+    let options = [
+        ("all", "Tutti i messaggi"),
+        ("direct", "Messaggi diretti e menzioni"),
+        ("none", "Nessuno"),
+    ];
+
+    rsx! {
+        div { class: "card",
+            div { class: "card-head",
+                h3 { Icon { name: "bell" } " Notifiche e suoni" }
+                p { class: "muted", "Avvisi mentre l'app è aperta, salvati su questo dispositivo." }
+            }
+            div { class: "switch-list",
+                SwitchRow { title: "Suoneria delle chiamate",
+                    text: "Squilla quando qualcuno ti chiama in un messaggio diretto o avvia una chiamata in una stanza.",
+                    checked: p.calls,
+                    onchange: move |v: bool| update(Box::new(move |p| p.calls = v)) }
+                if system_ok() {
+                    SwitchRow { title: "Notifiche di sistema",
+                        text: "Mostra un avviso del sistema operativo quando l'app non è in primo piano.",
+                        checked: p.system,
+                        onchange: move |v: bool| update(Box::new(move |p| p.system = v)) }
+                }
+            }
+            div { class: "field",
+                label { r#for: "ns-msg", "Suono dei messaggi" }
+                select { id: "ns-msg", class: "input",
+                    onchange: move |e| {
+                        let v = e.value();
+                        update(Box::new(move |p| p.messages = v));
+                    },
+                    for (value, label) in options {
+                        option { key: "{value}", value: value, selected: p.messages == value, "{label}" }
+                    }
+                }
+                span { class: "hint", "Non suona per la stanza che hai aperta, se la finestra è in primo piano." }
+            }
+            div { class: "row",
+                button { class: "btn sm",
+                    onclick: move |_| async move {
+                        let _ = crate::ui::call::js(
+                            "window.faxSound.ring(); setTimeout(() => window.faxSound.stopRing(), 5000); return true;",
+                        ).await;
+                    },
+                    Icon { name: "phone" } "Prova suoneria"
+                }
+                button { class: "btn sm",
+                    onclick: move |_| async move {
+                        let _ = crate::ui::call::js("return window.faxSound.chime()").await;
+                    },
+                    Icon { name: "bell" } "Prova avviso"
+                }
+            }
+        }
+    }
+}
+
+/// Effetti della webcam (sfondo sfocato o immagine) con anteprima dal vivo.
+#[component]
+fn WebcamEffects(
+    effect: String,
+    image: String,
+    device: String,
+    onchange: EventHandler<(String, String)>,
+) -> Element {
+    let store = use_context::<Store>();
+    let mut previewing = use_signal(|| false);
+    let mut busy = use_signal(|| false);
+    let mut supported = use_signal(|| true);
+    use_hook(move || {
+        spawn(async move {
+            if let Ok(v) =
+                crate::ui::call::js("return !!(window.faxEffects && window.faxEffects.supported())")
+                    .await
+            {
+                supported.set(v.as_bool().unwrap_or(false));
+            }
+        });
+    });
+    use_drop(|| {
+        document::eval("window.__faxFxStop && (window.__faxFxStop(), window.__faxFxStop = null)");
+    });
+
+    // (Ri)avvia l'anteprima con l'effetto indicato.
+    let start = move |effect: String, image: String, device: String| {
+        spawn(async move {
+            busy.set(true);
+            let code = format!(
+                "if (window.__faxFxStop) {{ window.__faxFxStop(); window.__faxFxStop = null; }}\
+                 const v = document.getElementById('fx-preview');\
+                 if (!v) return false;\
+                 window.__faxFxStop = await window.faxEffects.preview(v, {}, {}, {});\
+                 return true;",
+                serde_json::to_string(&effect).unwrap_or_default(),
+                serde_json::to_string(&image).unwrap_or_default(),
+                serde_json::to_string(&device).unwrap_or_default(),
+            );
+            match crate::ui::call::js(&code).await {
+                Ok(_) => previewing.set(true),
+                Err(e) => {
+                    previewing.set(false);
+                    store.set_error(format!("Anteprima della webcam non riuscita: {e}"));
+                }
+            }
+            busy.set(false);
+        });
+    };
+    let mut stop = move || {
+        document::eval("window.__faxFxStop && (window.__faxFxStop(), window.__faxFxStop = null)");
+        previewing.set(false);
+    };
+
+    // Native Linux: la camera la cattura il motore Rust, gli effetti sono solo nel browser.
+    if cfg!(all(feature = "desktop", target_os = "linux")) {
+        return rsx! {
+            h4 { class: "settings-sub", "Effetti della webcam" }
+            span { class: "hint", "Sfondo sfocato e immagine di sfondo non sono ancora disponibili nell'app desktop per Linux." }
+        };
+    }
+    if !supported() {
+        return rsx! {
+            h4 { class: "settings-sub", "Effetti della webcam" }
+            span { class: "hint", "Questo ambiente non permette di elaborare il video della webcam." }
+        };
+    }
+
+    let current = if effect.is_empty() {
+        "none".to_string()
+    } else {
+        effect.clone()
+    };
+    let options = [
+        ("none", "video", "Nessuno"),
+        ("blur", "sparkles", "Sfondo sfocato"),
+        ("image", "image", "Immagine"),
+    ];
+    let (img_for_pick, dev_for_pick) = (image.clone(), device.clone());
+    let dev_for_upload = device.clone();
+
+    rsx! {
+        h4 { class: "settings-sub", "Effetti della webcam" }
+        div { class: "theme-picker", role: "radiogroup",
+            for (value, icon, label) in options {
+                button { key: "{value}", r#type: "button", role: "radio",
+                    class: if current == value { "theme-option active" } else { "theme-option" },
+                    "aria-checked": current == value,
+                    onclick: {
+                        let (img, dev) = (img_for_pick.clone(), dev_for_pick.clone());
+                        move |_| {
+                            onchange.call((value.to_string(), img.clone()));
+                            if previewing() { start(value.to_string(), img.clone(), dev.clone()); }
+                        }
+                    },
+                    span { class: "theme-label", Icon { name: icon } "{label}" }
+                }
+            }
+        }
+        if current == "image" {
+            div { class: "fx-image-row",
+                if !image.is_empty() {
+                    img { class: "fx-image-thumb", src: "{image}", alt: "Sfondo scelto" }
+                }
+                label { class: "btn sm",
+                    Icon { name: "upload" }
+                    if image.is_empty() { "Scegli un'immagine" } else { "Cambia immagine" }
+                    input { r#type: "file", accept: "image/*", class: "sr-only",
+                        onchange: move |e: FormEvent| {
+                            let files = e.files();
+                            let dev = dev_for_upload.clone();
+                            spawn(async move {
+                                let Some(f) = files.into_iter().next() else { return };
+                                let mime = f.content_type().unwrap_or_else(|| "image/jpeg".into());
+                                let Ok(bytes) = f.read_bytes().await else { return };
+                                use base64::Engine;
+                                let src = format!("data:{mime};base64,{}",
+                                    base64::engine::general_purpose::STANDARD.encode(&bytes));
+                                let code = format!("return await window.faxEffects.shrinkImage({})",
+                                    serde_json::to_string(&src).unwrap_or_default());
+                                match crate::ui::call::js(&code).await {
+                                    Ok(v) => {
+                                        let small = v.as_str().unwrap_or_default().to_string();
+                                        onchange.call(("image".into(), small.clone()));
+                                        if previewing() { start("image".into(), small, dev); }
+                                    }
+                                    Err(e) => store.set_error(format!("Immagine non valida: {e}")),
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        div { class: "fx-preview-wrap",
+            video { id: "fx-preview", class: if previewing() { "fx-preview on" } else { "fx-preview" },
+                autoplay: true, muted: true, playsinline: true }
+            if !previewing() {
+                span { class: "fx-preview-empty muted small", "Anteprima spenta" }
+            }
+        }
+        div { class: "row",
+            if previewing() {
+                button { class: "btn sm", onclick: move |_| stop(), Icon { name: "video-off" } "Ferma anteprima" }
+            } else {
+                button { class: "btn sm", disabled: busy(),
+                    onclick: {
+                        let (eff, img, dev) = (current.clone(), image.clone(), device.clone());
+                        move |_| start(eff.clone(), img.clone(), dev.clone())
+                    },
+                    if busy() { Icon { name: "loader", class: "spin" } } else { Icon { name: "video" } }
+                    "Anteprima"
+                }
+            }
+            span { class: "hint", "Il primo avvio scarica il modello (circa 9 MB)." }
         }
     }
 }
@@ -593,10 +906,50 @@ fn SessionsCard() -> Element {
             None => Ok(Vec::new()),
         }
     });
+    let mut busy = use_signal(|| false);
+    let mut security = use_resource(move || async move {
+        let client = store.client.peek().clone()?;
+        matrix::security_status(&client).await.ok()
+    });
+    // A verifica conclusa si aggiornano stato e badge delle sessioni.
+    let finished = store
+        .verification
+        .read()
+        .as_ref()
+        .is_some_and(|f| f.phase == crate::verify::Phase::Done);
+    use_effect(use_reactive!(|finished| {
+        if finished {
+            devices.restart();
+            security.restart();
+        }
+    }));
+    let verify = move |id: String| {
+        spawn(async move {
+            store.report(crate::verify::start(store, id).await);
+        });
+    };
+    // Attivazione della firma incrociata (chiede la password).
+    let mut enabling = use_signal(|| false);
+    let mut cs_password = use_signal(String::new);
+    let mut enable = move |_: ()| {
+        busy.set(true);
+        spawn(async move {
+            let client = store.client();
+            if store
+                .report(matrix::enable_cross_signing(&client, &cs_password()).await)
+                .is_some()
+            {
+                enabling.set(false);
+                cs_password.set(String::new());
+                security.restart();
+                devices.restart();
+            }
+            busy.set(false);
+        });
+    };
     // Sessione di cui si sta confermando la chiusura, e password per confermarla.
     let mut closing = use_signal(|| None::<String>);
     let mut password = use_signal(String::new);
-    let mut busy = use_signal(|| false);
 
     let mut close = move |id: String| {
         busy.set(true);
@@ -623,6 +976,40 @@ fn SessionsCard() -> Element {
                 h3 { Icon { name: "monitor" } " Sessioni attive" }
                 if let Some(Ok(l)) = &list { span { class: "pill", "{l.len()}" } }
             }
+            match security.read().clone().flatten() {
+                Some(sec) if !sec.cross_signing => rsx! {
+                    div { class: "callout",
+                        span { class: "callout-icon", Icon { name: "shield" } }
+                        div { class: "callout-body",
+                            strong { "Attiva la verifica delle sessioni" }
+                            span { "Crea le chiavi di firma dell'account: le sessioni verificate tra loro si scambiano i messaggi cifrati in sicurezza." }
+                        }
+                        if enabling() {
+                            form { class: "confirm reveal",
+                                onsubmit: move |e: FormEvent| { e.prevent_default(); enable(()); },
+                                input { class: "input sm", r#type: "password", placeholder: "La tua password",
+                                    autocomplete: "current-password", value: "{cs_password}", required: true,
+                                    oninput: move |e| cs_password.set(e.value()) }
+                                button { r#type: "submit", class: "btn primary sm", disabled: busy() || cs_password().is_empty(),
+                                    if busy() { Icon { name: "loader", class: "spin" } } else { "Attiva" }
+                                }
+                            }
+                        } else {
+                            button { class: "btn primary sm", onclick: move |_| enabling.set(true), "Attiva" }
+                        }
+                    }
+                },
+                Some(sec) if !sec.this_verified => rsx! {
+                    div { class: "callout danger",
+                        span { class: "callout-icon", Icon { name: "shield" } }
+                        div { class: "callout-body",
+                            strong { "Questa sessione non è verificata" }
+                            span { "Verificala da un'altra tua sessione già verificata: «Verifica» accanto a questa, oppure da qui verso l'altra." }
+                        }
+                    }
+                },
+                _ => rsx! {},
+            }
             match list {
                 None => rsx! {
                     for i in 0..2 { div { key: "{i}", class: "skeleton-row", span { class: "skeleton circle" } span { class: "skeleton line" } } }
@@ -635,9 +1022,23 @@ fn SessionsCard() -> Element {
                             div { class: "list-meta",
                                 strong {
                                     {d.name.clone().unwrap_or_else(|| "Sessione senza nome".into())}
-                                    if d.current { span { class: "pill success", "Questa sessione" } }
+                                    if d.current { span { class: "pill primary", "Questa sessione" } }
+                                    match d.verified {
+                                        Some(true) => rsx! { span { class: "pill success", title: "Le chiavi di questa sessione sono verificate", Icon { name: "check" } "Verificata" } },
+                                        Some(false) => rsx! { span { class: "pill danger", "Non verificata" } },
+                                        None => rsx! {},
+                                    }
                                 }
                                 span { {session_detail(&d)} }
+                            }
+                            if !d.current && d.verified == Some(false) && closing().as_deref() != Some(d.device_id.as_str()) {
+                                button { class: "btn sm", title: "Verifica con il confronto delle emoji",
+                                    onclick: {
+                                        let id = d.device_id.clone();
+                                        move |_| verify(id.clone())
+                                    },
+                                    Icon { name: "shield" } "Verifica"
+                                }
                             }
                             if !d.current {
                                 if closing().as_deref() == Some(d.device_id.as_str()) {

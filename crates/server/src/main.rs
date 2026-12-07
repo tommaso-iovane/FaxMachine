@@ -1,4 +1,5 @@
 mod admin;
+mod admin_reply;
 mod auth;
 mod calls;
 mod config;
@@ -61,6 +62,22 @@ async fn main() -> anyhow::Result<()> {
             get(files::list).delete(files::delete),
         )
         .route("/rooms/{room_id}/files/upload-url", post(files::upload_url))
+        .route(
+            "/rooms/{room_id}/files/multipart",
+            post(files::multipart_start),
+        )
+        .route(
+            "/rooms/{room_id}/files/multipart/part-urls",
+            post(files::multipart_part_urls),
+        )
+        .route(
+            "/rooms/{room_id}/files/multipart/complete",
+            post(files::multipart_complete),
+        )
+        .route(
+            "/rooms/{room_id}/files/multipart/abort",
+            post(files::multipart_abort),
+        )
         .route(
             "/rooms/{room_id}/files/download-url",
             get(files::download_url),

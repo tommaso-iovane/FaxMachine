@@ -85,14 +85,20 @@ services:
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
 
+  web:
+    image: fax-machine/web:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+    restart: unless-stopped
+
   gateway:
     image: caddy:2
     container_name: fax-gateway
     restart: unless-stopped
-    depends_on: [continuwuity, fax-server, s3]
+    depends_on: [continuwuity, fax-server, s3, web]
     volumes:
       - ./Caddyfile.npm:/etc/caddy/Caddyfile:ro
-      - ./web:/srv/web:ro          # build web dell'app (vedi README)
     networks: [default, proxy]
 
 networks:

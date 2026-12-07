@@ -10,7 +10,9 @@ use matrix_sdk::Client;
 
 use crate::{
     api::Api,
-    matrix::{self, AppEvent, BOARD_COMMENT_EVENT_TYPE, RoomInfo, TimelineItem},
+    matrix::{
+        self, AppEvent, BOARD_COMMENT_EVENT_TYPE, Delivery, LocalUpdate, RoomInfo, TimelineItem,
+    },
     ui::call::CallSession,
 };
 
@@ -29,6 +31,14 @@ pub enum History {
 }
 
 impl History {
+    /// Nome della cronologia nella cache locale.
+    fn tag(self) -> &'static str {
+        match self {
+            History::Chat => "chat",
+            History::Board => "board",
+        }
+    }
+
     fn types(self) -> &'static [&'static str] {
         match self {
             History::Chat => &["m.room.message"],
@@ -57,6 +67,11 @@ pub struct Store {
     /// Cronologie in cache con un buco (la sync ha saltato eventi): si ricaricano
     /// alla prossima apertura. Solo `peek`.
     stale: Signal<HashSet<(String, History)>>,
+    /// Token per caricare la parte più vecchia della cronologia (scorrendo verso l'alto);
+    /// `None` se si è già all'inizio della stanza.
+    older: Signal<HashMap<(String, History), Option<String>>>,
+    /// Pagine vecchie in caricamento (per l'indicatore in cima alla chat).
+    pub paginating: Signal<HashSet<(String, History)>>,
     /// URL presigned dei media già ottenuti, con la scadenza (ms). Riusare lo stesso URL
     /// permette al browser di servire il file dalla cache invece di riscaricarlo.
     media_urls: Signal<HashMap<(String, String), (String, u64)>>,
@@ -69,6 +84,12 @@ pub struct Store {
     pub call: Signal<CallSession>,
     /// Richiesta di aprire la scheda «Chiamata» della stanza selezionata.
     pub call_focus: Signal<bool>,
+    /// Messaggi diretti e menzioni non letti per stanza (badge nella barra laterale).
+    pub unread: Signal<HashMap<String, u32>>,
+    /// Chiamata in arrivo (banner globale con suoneria), vedi `notify`.
+    pub incoming: Signal<Option<crate::notify::IncomingCall>>,
+    /// Verifica di una sessione in corso (dialogo globale).
+    pub verification: Signal<Option<crate::verify::Flow>>,
     /// Nome visualizzato dell'utente corrente (profilo Matrix).
     pub display_name: Signal<Option<String>>,
     /// Tema scuro attivo (specchio di `window.faxTheme`).
@@ -86,6 +107,8 @@ impl Store {
             loaded: Signal::new(HashSet::new()),
             inflight: Signal::new(HashSet::new()),
             stale: Signal::new(HashSet::new()),
+            older: Signal::new(HashMap::new()),
+            paginating: Signal::new(HashSet::new()),
             media_urls: Signal::new(HashMap::new()),
             online: Signal::new(true),
             selected: Signal::new(None),
@@ -93,6 +116,9 @@ impl Store {
             error: Signal::new(None),
             call: Signal::new(CallSession::default()),
             call_focus: Signal::new(false),
+            incoming: Signal::new(None),
+            verification: Signal::new(None),
+            unread: Signal::new(HashMap::new()),
             display_name: Signal::new(None),
             dark: Signal::new(false),
             tasks: Signal::new(Vec::new()),
@@ -176,13 +202,49 @@ impl Store {
             self.inflight.write().remove(&key);
             return;
         };
-        let res = match matrix::room(&client, &room_id) {
-            Ok(room) => matrix::load_history(&room, kind.types(), kind.limit()).await,
-            Err(e) => Err(e),
+        let room = matrix::room(&client, &room_id);
+        // Prima apertura: la cronologia salvata in locale si mostra subito, mentre quella
+        // aggiornata arriva dalla rete (o non arriva, se la rete manca).
+        let mut from_cache: Option<HashSet<String>> = None;
+        if let Ok(room) = &room
+            && !self.loaded.peek().contains(&key)
+            && let Some(cached) = matrix::cached_history(room, kind.tag()).await
+        {
+            from_cache = Some(cached.items.iter().map(|i| i.event_id.clone()).collect());
+            self.push_items(cached.items);
+            self.older.write().insert(key.clone(), cached.older);
+            self.loaded.write().insert(key.clone());
+        }
+        let res = match &room {
+            Ok(room) => matrix::load_history(room, kind.types(), kind.limit(), None).await,
+            Err(e) => Err(anyhow::anyhow!("{e}")),
         };
         match res {
-            Ok(items) => {
-                self.push_items(items);
+            Ok(page) => {
+                if let Ok(room) = &room {
+                    matrix::cache_history(room, kind.tag(), &page).await;
+                }
+                let fresh_older = page.older.clone();
+                match from_cache {
+                    // La pagina nuova non tocca quella in cache: in mezzo c'è un buco.
+                    // Si tolgono i messaggi in cache e si riparte dalla pagina nuova.
+                    Some(ids) if !page.items.iter().any(|i| ids.contains(&i.event_id)) => {
+                        if let Some(list) = self.timelines.write().get_mut(&room_id) {
+                            list.retain(|i| !ids.contains(&i.event_id));
+                        }
+                        self.older.write().insert(key.clone(), fresh_older);
+                    }
+                    Some(_) => {}
+                    // Il primo caricamento fissa il punto da cui proseguire all'indietro;
+                    // uno successivo (buco nella sync) non deve far ripartire lo
+                    // scorrimento.
+                    None => {
+                        if !self.older.peek().contains_key(&key) {
+                            self.older.write().insert(key.clone(), fresh_older);
+                        }
+                    }
+                }
+                self.push_items(page.items);
                 self.stale.write().remove(&key);
             }
             Err(e) => {
@@ -199,6 +261,46 @@ impl Store {
         if !self.loaded.peek().contains(&key) {
             self.loaded.write().insert(key);
         }
+    }
+
+    /// C'è ancora cronologia più vecchia da caricare?
+    pub fn has_older(&self, room_id: &str, kind: History) -> bool {
+        self.older
+            .read()
+            .get(&(room_id.to_string(), kind))
+            .is_some_and(Option::is_some)
+    }
+
+    /// Carica la pagina di cronologia precedente a quella già in cache (scorrimento
+    /// infinito verso l'alto). Una sola richiesta per volta per stanza.
+    pub async fn load_older(mut self, room_id: String, kind: History) {
+        let key = (room_id.clone(), kind);
+        let Some(Some(from)) = self.older.peek().get(&key).cloned() else {
+            return;
+        };
+        if !self.paginating.write().insert(key.clone()) {
+            return;
+        }
+        let Some(client) = self.client.peek().clone() else {
+            self.paginating.write().remove(&key);
+            return;
+        };
+        let res = match matrix::room(&client, &room_id) {
+            Ok(room) => matrix::load_history(&room, kind.types(), kind.limit(), Some(from)).await,
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(page) => {
+                self.push_items(page.items);
+                self.older.write().insert(key.clone(), page.older);
+            }
+            Err(e) => {
+                if *self.online.peek() {
+                    self.set_error(format!("{e:#}"));
+                }
+            }
+        }
+        self.paginating.write().remove(&key);
     }
 
     /// Apre (o crea) il messaggio diretto con `user_id` e lo seleziona.
@@ -258,6 +360,7 @@ impl Store {
                 Err(e) => self.set_error(format!("Backend non raggiungibile: {e:#}")),
             }
         });
+        let send_queue = spawn_forever(matrix::run_send_queue(client.clone(), tx.clone()));
         let sync = spawn_forever(matrix::run_sync(client.clone(), tx));
         // Precarica in sottofondo, una alla volta, la cronologia di ogni stanza in cui si
         // entra: aprendola dopo, i messaggi sono già pronti.
@@ -318,9 +421,23 @@ impl Store {
                             self.rooms.set(list);
                         }
                     }
-                    AppEvent::Timeline(item) => self.push_items(vec![*item]),
+                    AppEvent::Timeline(item) => {
+                        crate::notify::on_message(self, &item);
+                        self.push_items(vec![*item]);
+                    }
+                    AppEvent::Local(up) => self.apply_local(*up),
+                    AppEvent::VerificationRequest { user_id, flow_id } => {
+                        spawn_forever(crate::verify::incoming(self, user_id, flow_id));
+                    }
+                    AppEvent::CallNotify(n) => crate::notify::on_call(self, n),
                     AppEvent::Online(v) => {
                         self.online.set(v);
+                        // Tornata la rete: riparte la coda di invio (si ferma sugli errori
+                        // di rete).
+                        if v {
+                            let c = client.clone();
+                            spawn_forever(async move { c.send_queue().set_enabled(true).await });
+                        }
                         // Tornata la rete: ricarica ciò che la stanza aperta non è riuscita
                         // a scaricare.
                         let open = self.selected.peek().clone();
@@ -353,7 +470,51 @@ impl Store {
                 }
             }
         });
-        self.tasks.set(vec![sync, recv, prefetch]);
+        self.tasks.set(vec![sync, recv, prefetch, send_queue]);
+    }
+
+    /// Aggiorna le eco locali con lo stato della coda di invio.
+    fn apply_local(mut self, up: LocalUpdate) {
+        let (room_id, txn) = match &up {
+            LocalUpdate::New(item) => {
+                self.push_items(vec![(**item).clone()]);
+                return;
+            }
+            LocalUpdate::Sent { room_id, txn, .. }
+            | LocalUpdate::Failed { room_id, txn, .. }
+            | LocalUpdate::Retrying { room_id, txn }
+            | LocalUpdate::Cancelled { room_id, txn } => (room_id.clone(), txn.clone()),
+        };
+        let mut tl = self.timelines.write();
+        let Some(list) = tl.get_mut(&room_id) else {
+            return;
+        };
+        let is_echo =
+            |i: &TimelineItem| i.delivery != Delivery::Sent && i.txn.as_ref() == Some(&txn);
+        match up {
+            LocalUpdate::Sent { event_id, .. } => {
+                if list.iter().any(|i| i.event_id == event_id) {
+                    list.retain(|i| !is_echo(i)); // la sync è arrivata prima
+                } else if let Some(i) = list.iter_mut().find(|i| is_echo(i)) {
+                    i.event_id = event_id;
+                    i.delivery = Delivery::Sent;
+                }
+            }
+            LocalUpdate::Failed {
+                error, recoverable, ..
+            } => {
+                if let Some(i) = list.iter_mut().find(|i| is_echo(i)) {
+                    i.delivery = Delivery::Failed { error, recoverable };
+                }
+            }
+            LocalUpdate::Retrying { .. } => {
+                if let Some(i) = list.iter_mut().find(|i| is_echo(i)) {
+                    i.delivery = Delivery::Sending;
+                }
+            }
+            LocalUpdate::Cancelled { .. } => list.retain(|i| !is_echo(i)),
+            LocalUpdate::New(_) => {}
+        }
     }
 
     pub async fn logout(mut self) {
@@ -372,14 +533,20 @@ impl Store {
         self.loaded.set(HashSet::new());
         self.inflight.set(HashSet::new());
         self.stale.set(HashSet::new());
+        self.older.set(HashMap::new());
+        self.paginating.set(HashSet::new());
         self.media_urls.set(HashMap::new());
         self.online.set(true);
         self.selected.set(None);
         self.display_name.set(None);
+        crate::notify::dismiss(self);
+        self.unread.set(HashMap::new());
+        self.verification.set(None);
         self.view.set(View::Rooms);
     }
 
-    /// Inserisce elementi nella timeline della stanza evitando duplicati.
+    /// Inserisce elementi nella timeline della stanza evitando duplicati. Un evento vero
+    /// sostituisce l'eco locale con lo stesso transaction id.
     pub fn push_items(mut self, items: Vec<TimelineItem>) {
         if items.is_empty() {
             return;
@@ -387,6 +554,15 @@ impl Store {
         let mut tl = self.timelines.write();
         for item in items {
             let list = tl.entry(item.room_id.clone()).or_default();
+            if item.delivery == Delivery::Sent
+                && let Some(txn) = &item.txn
+            {
+                list.retain(|i| i.delivery == Delivery::Sent || i.txn.as_ref() != Some(txn));
+            } else if let Some(txn) = &item.txn
+                && list.iter().any(|i| i.txn.as_ref() == Some(txn))
+            {
+                continue; // eco di un messaggio già arrivato con la sync
+            }
             if !list.iter().any(|i| i.event_id == item.event_id) {
                 list.push(item);
             }

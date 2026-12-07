@@ -1,13 +1,16 @@
 mod api;
+mod highlight;
 mod markdown;
 mod matrix;
 mod net;
+mod notify;
 mod persist;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod rtc;
 mod store;
 mod thumb;
 mod ui;
+mod verify;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod webview;
 
@@ -25,6 +28,18 @@ const MAIN_CSS: Asset = asset!(
 // statici, quindi su web resta nel componente (serve solo per le chiamate, niente flash).
 const CALL_CSS: Asset = asset!("/assets/call.css");
 const CALL_JS: Asset = asset!("/assets/call.js");
+const SOUNDS_JS: Asset = asset!("/assets/sounds.js");
+const EFFECTS_JS: Asset = asset!("/assets/effects.js");
+// Segmentazione per gli effetti della webcam (MediaPipe): cartella copiata così com'è e
+// caricata da effects.js solo quando si attiva un effetto (~9 MB di wasm).
+const MEDIAPIPE: Asset = asset!("/assets/vendor/mediapipe", AssetOptions::folder());
+// livekit-client incluso nell'app con versione fissa (vedi assets/vendor/README.md), non da
+// un CDN: niente dipendenza da terzi e nessun cambio di versione a sorpresa. È già
+// minificato, e `call.js` lo carica solo quando serve (prima chiamata o Impostazioni).
+const LIVEKIT_JS: Asset = asset!(
+    "/assets/vendor/livekit-client-2.26.2.umd.js",
+    AssetOptions::js().with_minify(false).with_preload(false)
+);
 const THEME_JS: Asset = asset!(
     "/assets/theme.js",
     AssetOptions::js().with_static_head(cfg!(feature = "web"))
@@ -98,6 +113,11 @@ fn App() -> Element {
         }
     });
 
+    let lk_init = format!(
+        "window.FAX_LIVEKIT_SRC = {:?}; window.FAX_MEDIAPIPE_BASE = {:?};",
+        LIVEKIT_JS.to_string(),
+        MEDIAPIPE.to_string()
+    );
     rsx! {
         if HEAD_IN_RSX {
             document::Stylesheet { href: MAIN_CSS }
@@ -106,7 +126,11 @@ fn App() -> Element {
         if !cfg!(feature = "desktop") {
             document::Stylesheet { href: CALL_CSS }
         }
+        // L'URL di livekit-client va impostato prima di call.js, che lo legge al caricamento.
+        document::Script { "{lk_init}" }
         document::Script { src: CALL_JS }
+        document::Script { src: SOUNDS_JS }
+        document::Script { src: EFFECTS_JS }
         document::Meta { name: "viewport", content: "width=device-width, initial-scale=1, viewport-fit=cover" }
         div { class: if cfg!(feature = "desktop") { "app-root framed" } else { "app-root" },
             {titlebar()}

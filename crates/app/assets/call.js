@@ -9,16 +9,18 @@
 // Lo stato (partecipanti, microfono, mani alzate…) viene inviato all'app con
 // `subscribe(cb)` a ogni cambiamento.
 (function () {
-  const LK_SRC = window.FAX_LIVEKIT_SRC ||
-    "https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js";
+  // URL della copia inclusa nell'app (impostato da main.rs, versione fissa). Si legge al
+  // momento del caricamento: lo script inline potrebbe arrivare dopo questo file.
+  const lkSrc = () => window.FAX_LIVEKIT_SRC;
 
   let lkLoading = null;
   function loadLiveKit() {
     if (window.LivekitClient) return Promise.resolve(window.LivekitClient);
     if (!lkLoading) {
       lkLoading = new Promise((resolve, reject) => {
+        if (!lkSrc()) { lkLoading = null; reject(new Error("livekit-client non disponibile")); return; }
         const s = document.createElement("script");
-        s.src = LK_SRC;
+        s.src = lkSrc();
         s.onload = () => resolve(window.LivekitClient);
         s.onerror = () => { lkLoading = null; reject(new Error("impossibile caricare livekit-client")); };
         document.head.appendChild(s);
@@ -67,6 +69,8 @@
   let status = "idle";
   let pin = null;              // chiave del riquadro in evidenza, "grid" per forzare la griglia
   let knownScreens = new Set();
+  // Condivisioni schermo mostrate insieme nell'area principale.
+  const MAX_SIDE_BY_SIDE = 4;
   let stage = null, gridBox = null, mainBox = null, strip = null, parking = null, audioHost = null;
   const tiles = new Map();     // chiave → { el, video, track }
   let renderQueued = false;
@@ -170,8 +174,14 @@
         else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
         return;
       }
-      // Clic sul riquadro in evidenza → griglia; su un altro → in evidenza.
-      pin = el.classList.contains("main") ? "grid" : key;
+      // Clic su un riquadro → in evidenza da solo. Clic su quello già in evidenza:
+      // - tra più schermi affiancati → resta solo lui;
+      // - schermo fissato mentre altri condividono → di nuovo tutti gli schermi;
+      // - altrimenti → griglia.
+      if (!el.classList.contains("main")) pin = key;
+      else if (mainBox.children.length > 1) pin = key;
+      else if (pin && pin !== "grid" && el.classList.contains("screen") && knownScreens.size > 1) pin = null;
+      else pin = "grid";
       changed();
     });
     el.addEventListener("dblclick", () => {
@@ -274,21 +284,24 @@
     }
     if (pin && pin !== "grid" && !tiles.has(pin)) pin = null;
 
-    // In evidenza: il riquadro scelto, altrimenti la prima condivisione schermo.
-    let focus = null;
-    if (pin && pin !== "grid") focus = tiles.get(pin);
-    else if (!pin && screens.length) focus = screens[0];
-    if (all.length < 2) focus = null;
+    // In evidenza: il riquadro scelto, altrimenti tutte le condivisioni schermo
+    // affiancate (fino a 4, come Google Meet), con le camere nella striscia.
+    let focus = [];
+    if (pin && pin !== "grid" && tiles.has(pin)) focus = [tiles.get(pin)];
+    else if (!pin && screens.length) focus = screens.slice(0, MAX_SIDE_BY_SIDE);
+    if (all.length < 2) focus = [];
 
-    stage.classList.toggle("focus", !!focus);
+    stage.classList.toggle("focus", focus.length > 0);
+    mainBox.dataset.n = String(focus.length);
     for (const t of all) {
-      t.el.classList.toggle("main", t === focus);
-      t.el.classList.toggle("pinned", t === focus && pin === t.el.dataset.key);
-      const parent = focus ? (t === focus ? mainBox : strip) : gridBox;
+      const main = focus.includes(t);
+      t.el.classList.toggle("main", main);
+      t.el.classList.toggle("pinned", main && pin === t.el.dataset.key);
+      const parent = focus.length ? (main ? mainBox : strip) : gridBox;
       if (t.el.parentElement !== parent) parent.appendChild(t.el);
     }
-    // Ordine stabile nella griglia / nella striscia.
-    for (const t of all) if (t !== focus) t.el.parentElement.appendChild(t.el);
+    // Ordine stabile nella griglia, nella striscia e tra gli schermi affiancati.
+    for (const t of all) t.el.parentElement.appendChild(t.el);
     layoutGrid();
     playAll();
   }
@@ -343,7 +356,7 @@
       publishDefaults: {
         simulcast: true,
         screenShareSimulcastLayers:
-          LK.ScreenSharePresets && LK.ScreenSharePresets.h720fps5 ? [LK.ScreenSharePresets.h720fps5] : undefined,
+          LK.ScreenSharePresets && LK.ScreenSharePresets.h720fps15 ? [LK.ScreenSharePresets.h720fps15] : undefined,
       },
       audioCaptureDefaults: audioConstraints(pr),
       videoCaptureDefaults: pr.videoInput ? { deviceId: pr.videoInput } : {},
@@ -380,7 +393,10 @@
       if (opts.mic !== false) await r.localParticipant.setMicrophoneEnabled(true);
     } catch (e) { warning = "Microfono non disponibile: " + (e.message || e); }
     try {
-      if (opts.cam) await r.localParticipant.setCameraEnabled(true);
+      if (opts.cam) {
+        await r.localParticipant.setCameraEnabled(true);
+        warning = (await applyEffectSafe()) || warning;
+      }
     } catch (e) { warning = "Camera non disponibile: " + (e.message || e); }
     changed();
     return { warning };
@@ -421,14 +437,68 @@
   async function toggleCam() {
     const p = lp();
     await p.setCameraEnabled(!p.isCameraEnabled);
+    if (p.isCameraEnabled) await applyEffectSafe();
     changed();
     return p.isCameraEnabled;
+  }
+
+  // Applica (o toglie) l'effetto della webcam scelto nelle impostazioni alla camera
+  // pubblicata. Si chiama a ogni accensione della camera e quando cambia la preferenza.
+  async function applyEffect() {
+    if (!room || !window.faxEffects || !window.faxEffects.supported()) return;
+    const pub = room.localParticipant.getTrackPublication(LivekitClient.Track.Source.Camera);
+    const t = pub && pub.track;
+    if (!t || !t.setProcessor) return;
+    const pr = prefs();
+    const want = pr.bgEffect === "blur" || (pr.bgEffect === "image" && pr.bgImage) ? pr.bgEffect : "none";
+    const current = t.getProcessor ? t.getProcessor() : t.processor;
+    if (current) await t.stopProcessor();
+    if (want !== "none") await t.setProcessor(window.faxEffects.processor(want, pr.bgImage));
+  }
+
+  // Un effetto che non parte non deve impedire di usare la camera.
+  async function applyEffectSafe() {
+    try { await applyEffect(); } catch (e) {
+      console.warn("faxCall: effetto webcam", e);
+      return "Effetto della webcam non disponibile: " + (e.message || e);
+    }
+    return null;
+  }
+
+  // Opzioni di cattura e di pubblicazione della condivisione schermo.
+  // Le impostazioni predefinite di LiveKit (1080p a 15 fps, risoluzione prima di tutto, e
+  // uno strato simulcast a 5 fps) danno pochi fotogrammi anche con una buona connessione.
+  // In modalità «fluida» si chiedono 30 fps e, se la banda o la CPU non bastano, si
+  // sacrifica la risoluzione invece dei fotogrammi; «testo nitido» fa il contrario.
+  function screenOptions() {
+    const LK = window.LivekitClient;
+    const motion = prefs().screenMode !== "detail";
+    const fps = motion ? 30 : 15;
+    const capture = {
+      audio: true,
+      selfBrowserSurface: "exclude",
+      resolution: { width: 1920, height: 1080, frameRate: fps },
+      contentHint: motion ? "motion" : "detail",
+    };
+    const publish = {
+      screenShareEncoding: { maxBitrate: motion ? 4000000 : 2500000, maxFramerate: fps },
+      degradationPreference: motion ? "maintain-framerate" : "maintain-resolution",
+    };
+    if (LK && LK.ScreenSharePresets && LK.ScreenSharePresets.h720fps15) {
+      publish.screenShareSimulcastLayers = [LK.ScreenSharePresets.h720fps15];
+    }
+    return { capture, publish };
   }
 
   async function toggleScreen() {
     const p = lp();
     try {
-      await p.setScreenShareEnabled(!p.isScreenShareEnabled, { audio: true, selfBrowserSurface: "exclude" });
+      if (p.isScreenShareEnabled) {
+        await p.setScreenShareEnabled(false);
+      } else {
+        const o = screenOptions();
+        await p.setScreenShareEnabled(true, o.capture, o.publish);
+      }
     } catch (e) {
       // L'utente ha chiuso il selettore della condivisione: non è un errore.
       if (e && (e.name === "NotAllowedError" || e.name === "AbortError")) return p.isScreenShareEnabled;
@@ -496,6 +566,10 @@
     audioInput: "", videoInput: "", audioOutput: "",
     echoCancellation: true, noiseSuppression: true, autoGainControl: true,
     volume: 100, joinMic: true, joinCam: false,
+    // Condivisione schermo: "motion" (fluida, 30 fps) o "detail" (testo nitido, 15 fps).
+    screenMode: "motion",
+    // Effetti della webcam (assets/effects.js): "none", "blur" o "image".
+    bgEffect: "none", bgImage: "",
   };
 
   function prefs() {
@@ -526,6 +600,9 @@
         if (next.videoInput !== before.videoInput && next.videoInput) await r.switchActiveDevice("videoinput", next.videoInput);
         if (next.audioOutput !== before.audioOutput) await r.switchActiveDevice("audiooutput", next.audioOutput || "default");
       } catch (e) { console.warn("faxCall: cambio dispositivo", e); }
+      if (next.bgEffect !== before.bgEffect || next.bgImage !== before.bgImage) {
+        try { await applyEffect(); } catch (e) { console.warn("faxCall: effetto", e); }
+      }
       const proc = ["echoCancellation", "noiseSuppression", "autoGainControl"];
       if (proc.some((k) => next[k] !== before[k])) {
         const pub = r.localParticipant.getTrackPublication(LivekitClient.Track.Source.Microphone);

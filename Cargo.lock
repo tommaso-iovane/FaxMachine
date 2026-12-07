@@ -111,6 +111,7 @@ dependencies = [
  "js-sys",
  "livekit",
  "matrix-sdk",
+ "md-5",
  "open",
  "pulldown-cmark",
  "reqwest 0.13.5",
