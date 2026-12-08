@@ -2,10 +2,32 @@ use dioxus::prelude::*;
 
 use crate::{matrix, store::Store, ui::icons::Icon};
 
+/// Homeserver di produzione, proposto se l'utente non lo cambia. Si può sostituire in fase
+/// di compilazione con la variabile `FAX_DEFAULT_HOMESERVER`.
+const PROD_HOMESERVER: &str = match option_env!("FAX_DEFAULT_HOMESERVER") {
+    Some(url) => url,
+    None => "https://fax-machine.zimahome.casa",
+};
+
+/// Homeserver proposto nel web: l'origine della pagina, perché lo stesso host serve app,
+/// `/_matrix` e `/api` (in produzione coincide con `PROD_HOMESERVER`).
+#[cfg(target_arch = "wasm32")]
+fn default_homeserver() -> String {
+    web_sys::window()
+        .and_then(|w| w.location().origin().ok())
+        .unwrap_or_else(|| PROD_HOMESERVER.to_string())
+}
+
+/// Desktop e mobile: l'ambiente di produzione.
+#[cfg(not(target_arch = "wasm32"))]
+fn default_homeserver() -> String {
+    PROD_HOMESERVER.to_string()
+}
+
 #[component]
 pub fn Login() -> Element {
     let store = use_context::<Store>();
-    let mut homeserver = use_signal(|| "https://matrix.example.org".to_string());
+    let mut homeserver = use_signal(default_homeserver);
     let mut api_url = use_signal(String::new);
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);

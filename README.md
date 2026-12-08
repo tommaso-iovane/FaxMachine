@@ -120,6 +120,24 @@ LTO richiede parecchia RAM):
 `docker build -f deploy/Dockerfile.web -t fax-machine/web:latest .` e poi
 `docker save fax-machine/fax-server:latest fax-machine/web:latest | ssh <host> docker load`.
 
+### Produzione con immagini costruite in locale
+
+`deploy/docker-compose.prod.yml` + `deploy/Caddyfile.prod`: un Caddy pubblico con TLS,
+host presi da `prod.env` (vedi `deploy/prod.env.example`), S3 path-style sull'host
+dell'app. Le immagini `fax-server` e `web` si costruiscono in locale e non sul server.
+Per aggiornare il deploy:
+
+```bash
+scripts/deploy.sh                # build e deploy di backend e client web
+scripts/deploy.sh web            # solo il client web (oppure: server, config)
+scripts/deploy.sh --pull         # aggiorna anche Continuwuity, LiveKit, RustFS e Caddy
+scripts/deploy.sh --rollback     # torna alle immagini precedenti
+```
+
+Il server di default è `medium-eu:~/projects/fax-machine` (`DEPLOY_HOST`, `DEPLOY_DIR`).
+`prod.env` resta solo sul server: lo script non lo legge né lo copia, tranne `APP_HOST`
+per la verifica finale.
+
 ### CI
 
 `.github/workflows/ci.yml` esegue fmt, clippy (server, client nativo, wasm e desktop Linux)

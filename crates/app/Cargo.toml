@@ -50,6 +50,6 @@ jpeg-encoder = { version = "0.7", features = ["simd"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 matrix-sdk = { version = "0.20", default-features = false, features = ["indexeddb", "js", "e2e-encryption", "markdown"] }
-web-sys = { version = "0.3", features = ["Window", "Storage", "Navigator"] }
+web-sys = { version = "0.3", features = ["Window", "Storage", "Navigator", "Location"] }
 js-sys = "0.3"
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }

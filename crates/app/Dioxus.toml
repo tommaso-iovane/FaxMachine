@@ -8,6 +8,16 @@ title = "Fax Machine"
 [bundle]
 identifier = "it.faxmachine.app"
 publisher = "Fax Machine"
+# Generate da `logo.png` con `icons/generate.sh`. Il primo .ico è l'icona dell'eseguibile
+# Windows; l'.icns per macOS lo crea il bundler dai PNG. Android e iOS: dx 0.7 non usa
+# ancora queste icone e mette le sue predefinite.
+icon = [
+  "icons/32x32.png",
+  "icons/128x128.png",
+  "icons/128x128@2x.png",
+  "icons/icon.png",
+  "icons/icon.ico",
+]
 
 # Audio e video di chat e bacheca nella webview WebKitGTK passano da GStreamer.
 # Le chiamate no: sul desktop Linux usano il SDK Rust di LiveKit (`src/rtc`), perché la

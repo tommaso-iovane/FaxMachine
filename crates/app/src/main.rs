@@ -40,6 +40,11 @@ const LIVEKIT_JS: Asset = asset!(
     "/assets/vendor/livekit-client-2.26.2.umd.js",
     AssetOptions::js().with_minify(false).with_preload(false)
 );
+// Icone del web (favicon, Home di iOS/Android). Quelle dei pacchetti desktop stanno in
+// `icons/` e le usa `dx bundle` (vedi Dioxus.toml); tutte vengono da `icons/generate.sh`.
+const FAVICON: Asset = asset!("/assets/favicon.ico");
+const ICON_192: Asset = asset!("/assets/icon-192.png");
+const APPLE_TOUCH_ICON: Asset = asset!("/assets/apple-touch-icon.png");
 const THEME_JS: Asset = asset!(
     "/assets/theme.js",
     AssetOptions::js().with_static_head(cfg!(feature = "web"))
@@ -82,7 +87,19 @@ fn desktop_config() -> dioxus::desktop::Config {
         r#"<link rel="stylesheet" href="{MAIN_CSS}"><link rel="stylesheet" href="{CALL_CSS}"><script>{}</script>"#,
         include_str!("../assets/theme.js")
     );
-    Config::new().with_window(window).with_custom_head(head)
+    Config::new()
+        .with_window(window)
+        .with_icon(window_icon())
+        .with_custom_head(head)
+}
+
+/// Icona della finestra (barra delle applicazioni, Alt+Tab): RGBA grezzo 256×256 generato
+/// da `icons/generate.sh`, così non serve un decoder PNG a runtime.
+#[cfg(feature = "desktop")]
+fn window_icon() -> dioxus::desktop::tao::window::Icon {
+    const RGBA: &[u8] = include_bytes!("../icons/window-256.rgba");
+    dioxus::desktop::tao::window::Icon::from_rgba(RGBA.to_vec(), 256, 256)
+        .expect("icons/window-256.rgba deve essere 256×256 RGBA")
 }
 
 /// Vero solo dove stili e tema non sono già nell'<head> della pagina (mobile).
@@ -125,6 +142,9 @@ fn App() -> Element {
         }
         if !cfg!(feature = "desktop") {
             document::Stylesheet { href: CALL_CSS }
+            document::Link { rel: "icon", href: FAVICON, sizes: "48x48" }
+            document::Link { rel: "icon", r#type: "image/png", href: ICON_192, sizes: "192x192" }
+            document::Link { rel: "apple-touch-icon", href: APPLE_TOUCH_ICON }
         }
         // L'URL di livekit-client va impostato prima di call.js, che lo legge al caricamento.
         document::Script { "{lk_init}" }

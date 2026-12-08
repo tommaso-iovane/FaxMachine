@@ -6,6 +6,18 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Stato attuale (aggiornato 2026-12-07)
 
+- **Sessione 2026-12-07 (sera): deploy di produzione** su `medium-eu` (31.70.90.252, utente
+  `ubuntu`, docker via `sudo`), in `~/projects/fax-machine` con `docker-compose.prod.yml`,
+  `Caddyfile.prod`, `livekit.yaml` e `prod.env` (segreti generati sul server, solo lì).
+  Host: app `fax-machine.zimahome.casa`, server_name `matrix.zimahome.casa` (stesse rotte
+  dell'app), homeserver `continuwuity.zimahome.casa`, LiveKit `rtc.zimahome.casa`.
+  Certificati Let's Encrypt ottenuti da Caddy. Verificato dall'esterno: SPA (anche le rotte
+  profonde), `/_matrix`, `.well-known`, login di `@admin`, `/api/session` (admin), upload
+  presigned su S3 path-style, token LiveKit. **Non verificato**: una chiamata vera, e
+  **7881/tcp risulta chiusa dall'esterno** (aperta sull'host: firewall del provider), quindi
+  vanno aperte nel pannello del provider 7881/tcp e 50000-50100/udp. Immagini costruite dal
+  working tree locale (con le icone non ancora committate).
+
 - **Sessione 2026-12-07 (pomeriggio): reti lente**. Verificato in Chrome headless e con curl
   (backend proprio su `:8092`, RustFS e Continuwuity locali):
   - upload multipart: 20 MiB in 3 parti con avanzamento in %, file identico (MD5); con la
@@ -167,6 +179,30 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+- **2026-12-08 — `scripts/deploy.sh`** per aggiornare la produzione: build locale, `docker
+  save | ssh docker load`, sincronizza compose/Caddyfile/livekit.yaml con `cat >` (stesso
+  inode per i bind mount) e ricarica Caddy o riavvia LiveKit solo se cambiati; tiene le
+  immagini precedenti come `:previous` per `--rollback`. Verifica finale: `/` 200,
+  `/_matrix/client/versions` 200, `/api/users` 401 (il `/health` del backend non passa da
+  Caddy). Provato solo `config` (nessuna modifica); build/invio, `--pull` e `--rollback`
+  non ancora eseguiti con lo script.
+- **2026-12-07 — Variante di produzione `docker-compose.prod.yml`**: un solo Caddy pubblico
+  con TLS, host presi da `prod.env`, S3 path-style sull'host dell'app (nessun sottodominio
+  s3), immagini `fax-server`/`web` costruite in locale e caricate con `docker save | ssh
+  docker load` (`pull_policy: never`): il server ha 2 CPU e 4 GB, troppo poco per compilare.
+  Il server_name è `matrix.<dominio>` perché il dominio nudo punta altrove.
+- **2026-12-07 — Icone dell'app** da `logo.png` (radice), rigenerabili con
+  `crates/app/icons/generate.sh` (ImageMagick 7). Il logo sta su una piastrella chiara
+  arrotondata (viola su trasparente sparirebbe su barre scure): griglia macOS 824/1024 da
+  128 px in su, piastrella quasi a filo per favicon, `.ico` e 32 px.
+  - pacchetti desktop: `[bundle] icon` in `Dioxus.toml` (`icons/`); l'.icns lo fa dx dai PNG;
+  - finestra desktop: `Config::with_icon` da `icons/window-256.rgba` (RGBA grezzo con
+    `include_bytes!`, niente decoder PNG);
+  - web: `favicon.ico`, `icon-192.png`, `apple-touch-icon.png` in `assets/`, con
+    `document::Link` in `App` (non sul desktop).
+  - Android/iOS: dx 0.7.10 ignora `bundle.icon`/`android.icon`/`ios.icon` e usa le sue.
+  Verificato: compila nativo/desktop/wasm, clippy pulito, `dx build --platform web` copia le
+  tre icone. **Non provati**: favicon nel browser, icona della finestra, `dx bundle`.
 - **2026-12-07 — Verifica delle sessioni con SAS (emoji)**, solo tra le proprie sessioni
   (`verify.rs` + dialogo globale `ui/verify.rs`). Le richieste in arrivo sono eventi
   to-device `m.key.verification.request` (handler in `run_sync`). La firma incrociata si
@@ -456,6 +492,16 @@ le date sono assolute (AAAA-MM-GG).
   `quay.io/minio/minio` non sono più scaricabili.
 
 ## Lezioni apprese / insidie
+- **2026-12-07 — Continuwuity v26.11 risponde 200 `{}` a `GET /profile/<mxid>` anche per
+  utenti inesistenti**: il vecchio controllo `user_exists` rifiutava ogni creazione con
+  «esiste già». Ora si chiama direttamente `users create` e «Username is not available»
+  diventa un 400 (`admin_reply::username_taken`). Verificato in produzione: duplicato
+  `admin` → 400, nuovo utente → 201. In produzione resta l'utente di prova
+  `@deploy-smoke`, disattivato.
+- **2026-12-07 — matrix-sdk 0.20 richiede rustc 1.96**: le immagini `rust:1.95` fallivano
+  `dx bundle` («no output location»); i Dockerfile ora usano `rust:1.100-bookworm`.
+- **2026-12-07 — RustFS gira come utente 10001**: con un bind mount creato da docker (root)
+  va in crash loop con «File access denied». Serve `chown 10001:10001 data/s3`.
 - **2026-12-07 — Upload dalla UI nei test headless**: Chrome non legge i file della
   scratchpad (`NotReadableError`); si crea il `File` nella pagina (`DataTransfer`) e si
   invia `change`. E se la lettura fallisce, `read_bytes` di Dioxus non ritorna mai: il
@@ -628,6 +674,11 @@ le date sono assolute (AAAA-MM-GG).
   perché termina la shell. Usare `kill $(pgrep -x fax-server)`.
 
 ## Da fare
+- [ ] Produzione: aprire 7881/tcp e 50000-50100/udp nel firewall del provider e provare
+      una chiamata vera.
+- [x] Login: homeserver predefinito = origine della pagina sul web, `https://fax-machine.zimahome.casa`
+      altrove (`PROD_HOMESERVER` in `ui/login.rs`, sostituibile con `FAX_DEFAULT_HOMESERVER`
+      in compilazione) (2026-12-07/08).
 - [ ] Media nativi con il crate `livekit` (Rust) anche per Android e iOS, dove la
       webview non supporta bene WebRTC o `getDisplayMedia` (non verificabile qui).
 - [ ] Eventi MatrixRTC (`org.matrix.msc3401.call.member`) per interoperare con Element Call.
@@ -653,4 +704,5 @@ le date sono assolute (AAAA-MM-GG).
 - [x] Verifica dei dispositivi E2EE tra le proprie sessioni (2026-12-07). Resta: verifica di
       altri utenti (dal pannello Membri) e ripristino delle chiavi (backup/recovery).
   - [x] Paginazione infinita della chat (2026-12-07).
-- [ ] Icone app, use assets/logo.png as base to create apps icons and use them
+- [x] Icone dell'app da `logo.png` (2026-12-07). Restano: icone Android/iOS (dx 0.7 non le
+      applica) e la prova di un `dx bundle` desktop vero.

@@ -130,6 +130,12 @@ pub fn check_created(body: &str, user_id: &str) -> Result<(), String> {
     }
 }
 
+/// Vero se `users create` è fallito perché il nome utente è già preso. È l'unico controllo
+/// affidabile: Continuwuity (v26.11) risponde 200 `{}` al profilo di un utente inesistente.
+pub fn username_taken(body: &str) -> bool {
+    matches!(classify(body), Reply::Failed(e) if e.contains("Username is not available"))
+}
+
 /// Esito di `users make-user-admin <mxid>`.
 pub fn check_made_admin(body: &str, user_id: &str) -> Result<(), String> {
     match classify(body) {
@@ -221,6 +227,17 @@ mod tests {
             check_created(body, "@p:localhost").unwrap_err(),
             "il nome utente è già in uso"
         );
+    }
+
+    #[test]
+    fn nome_utente_preso() {
+        let taken = "Command failed with error:\n```\nUsername is not available.\n```";
+        assert!(username_taken(taken));
+        let other = "Command failed with error:\n```\nSomething else.\n```";
+        assert!(!username_taken(other));
+        assert!(!username_taken(
+            "Created user @p:localhost with password `x`"
+        ));
     }
 
     #[test]

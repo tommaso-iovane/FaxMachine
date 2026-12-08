@@ -4,7 +4,7 @@
 #
 # Il reverse proxy pubblico (deploy/Caddyfile o il gateway di docker-compose.npm.yml)
 # inoltra a questo container tutto ciò che non è /_matrix, /api o S3.
-FROM rust:1.95-bookworm AS build
+FROM rust:1.100-bookworm AS build
 # La versione di dx deve coincidere con quella del crate dioxus in Cargo.lock.
 ARG DX_VERSION=0.7.10
 # Strato separato: si ricompila solo se cambia DX_VERSION.
