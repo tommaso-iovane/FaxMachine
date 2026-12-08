@@ -68,10 +68,9 @@ pub async fn create_user(
             "la password deve avere almeno 10 caratteri".into(),
         ));
     }
+    // Niente controllo preventivo sul profilo: Continuwuity risponde 200 anche per gli
+    // utenti inesistenti. Se il nome è preso lo dice `users create` (vedi create_user).
     let user_id = st.hs.user_id(&localpart);
-    if st.hs.user_exists(&user_id).await? {
-        return Err(ApiError::BadRequest(format!("{user_id} esiste già")));
-    }
     st.hs
         .create_user(
             &localpart,

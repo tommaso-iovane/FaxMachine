@@ -1,0 +1,49 @@
+# Reverse proxy pubblico (TLS automatico) di docker-compose.prod.yml.
+# Host da prod.env: APP_HOST, MATRIX_HOST, HS_HOST, RTC_HOST.
+
+# Tutto su un solo host: client web, backend /api, homeserver e S3 path-style. Così il
+# client web parla con un'unica origine e le URL presigned non hanno bisogno di un
+# sottodominio s3.
+(app) {
+	# Compressione (zstd/gzip) delle risposte testuali: le /sync di Matrix, le API JSON e
+	# il wasm del client web si riducono di 3-10 volte. Le immagini restano come sono.
+	encode zstd gzip
+	handle /_matrix/* {
+		reverse_proxy continuwuity:8008
+	}
+	handle /.well-known/matrix/* {
+		reverse_proxy continuwuity:8008
+	}
+	handle /api/* {
+		reverse_proxy fax-server:8080
+	}
+	# S3 per le URL presigned: l'header Host deve restare quello pubblico, altrimenti la
+	# firma non torna.
+	handle /fax-machine/* {
+		reverse_proxy s3:9000
+	}
+	handle /fax-machine {
+		reverse_proxy s3:9000
+	}
+	# Client web (SPA): immagine deploy/Dockerfile.web.
+	handle {
+		reverse_proxy web:80
+	}
+}
+
+# APP_HOST: l'app web. MATRIX_HOST: il server_name (utenti @nome:MATRIX_HOST), da cui i
+# client Matrix leggono /.well-known.
+{$APP_HOST}, {$MATRIX_HOST} {
+	import app
+}
+
+# Homeserver "nudo", per altri client Matrix.
+{$HS_HOST} {
+	encode zstd gzip
+	reverse_proxy continuwuity:8008
+}
+
+# SFU LiveKit (segnalazione websocket). Il media passa da 7881/tcp e 50000-50100/udp.
+{$RTC_HOST} {
+	reverse_proxy livekit:7880
+}

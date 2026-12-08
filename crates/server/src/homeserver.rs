@@ -370,17 +370,6 @@ impl Homeserver {
         v["displayname"].as_str().map(str::to_string)
     }
 
-    pub async fn user_exists(&self, user_id: &str) -> ApiResult<bool> {
-        let res = self
-            .bot_request(
-                reqwest::Method::GET,
-                &format!("/_matrix/client/v3/profile/{}", enc(user_id)),
-                None,
-            )
-            .await?;
-        Ok(res.status().is_success())
-    }
-
     pub async fn create_user(
         &self,
         localpart: &str,
@@ -392,7 +381,13 @@ impl Homeserver {
         let out = self
             .admin_command(&format!("users create {localpart} {password}"))
             .await?;
-        admin_reply::check_created(&out, &user_id).map_err(ApiError::Upstream)?;
+        admin_reply::check_created(&out, &user_id).map_err(|e| {
+            if admin_reply::username_taken(&out) {
+                ApiError::BadRequest(format!("{user_id} esiste già"))
+            } else {
+                ApiError::Upstream(e)
+            }
+        })?;
         if admin {
             let out = self
                 .admin_command(&format!("users make-user-admin {user_id}"))

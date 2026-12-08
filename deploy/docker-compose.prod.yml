@@ -1,0 +1,103 @@
+# Stack di produzione con immagini già costruite (niente compilazione sul server):
+#
+#   # in locale
+#   docker build -f deploy/Dockerfile.server -t fax-machine/fax-server:latest .
+#   docker build -f deploy/Dockerfile.web    -t fax-machine/web:latest .
+#   docker save fax-machine/fax-server:latest fax-machine/web:latest | gzip | ssh <host> 'gunzip | docker load'
+#   # sul server, nella cartella con questo file, Caddyfile.prod, livekit.yaml e prod.env
+#   mkdir -p data/s3 && sudo chown 10001:10001 data/s3   # RustFS gira come utente 10001
+#   docker compose -f docker-compose.prod.yml --env-file prod.env up -d
+#
+# Caddy pubblico con TLS: APP_HOST e MATRIX_HOST servono app web, /api, /_matrix e S3;
+# HS_HOST il solo homeserver; RTC_HOST LiveKit. Vedi prod.env.example.
+name: fax-machine
+
+services:
+  continuwuity:
+    image: forgejo.ellis.link/continuwuation/continuwuity:latest
+    command: /sbin/conduwuit
+    restart: unless-stopped
+    stdin_open: true   # console admin: `docker compose attach continuwuity`
+    tty: true
+    volumes:
+      - ./data/continuwuity:/var/lib/continuwuity
+    environment:
+      CONTINUWUITY_SERVER_NAME: ${MATRIX_HOST}
+      CONTINUWUITY_DATABASE_PATH: /var/lib/continuwuity
+      CONTINUWUITY_ADDRESS: 0.0.0.0
+      CONTINUWUITY_PORT: 8008
+      # Nessuna registrazione libera: gli account li crea l'admin.
+      CONTINUWUITY_ALLOW_REGISTRATION: "false"
+      CONTINUWUITY_MAX_REQUEST_SIZE: 104857600
+      CONTINUWUITY_WELL_KNOWN__CLIENT: https://${MATRIX_HOST}
+      CONTINUWUITY_WELL_KNOWN__SERVER: ${MATRIX_HOST}:443
+      # Bootstrap: account di servizio e primo admin (errori ignorati ai riavvii).
+      CONTINUWUITY_ADMIN_EXECUTE: '["users create fax-bot ${BOT_PASSWORD}", "users make-user-admin @fax-bot:${MATRIX_HOST}", "users create ${ADMIN_USER} ${ADMIN_PASSWORD}", "users make-user-admin @${ADMIN_USER}:${MATRIX_HOST}"]'
+      CONTINUWUITY_ADMIN_EXECUTE_ERRORS_IGNORE: "true"
+
+  livekit:
+    image: livekit/livekit-server:latest
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+    ports:
+      - "7881:7881/tcp"
+      - "50000-50100:50000-50100/udp"
+
+  s3:
+    image: rustfs/rustfs:latest
+    restart: unless-stopped
+    volumes:
+      - ./data/s3:/data
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
+
+  fax-server:
+    image: fax-machine/fax-server:latest
+    pull_policy: never
+    restart: unless-stopped
+    depends_on: [continuwuity, s3]
+    environment:
+      RUST_LOG: info,server=debug
+      HOMESERVER_URL: http://continuwuity:8008
+      MATRIX_SERVER_NAME: ${MATRIX_HOST}
+      BOT_USER: fax-bot
+      BOT_PASSWORD: ${BOT_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      S3_ENDPOINT: http://s3:9000
+      # S3 esposto da Caddy sull'host dell'app (path-style: /<bucket>/...).
+      S3_PUBLIC_ENDPOINT: https://${APP_HOST}
+      S3_BUCKET: fax-machine
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_CORS_ORIGINS: "*"
+      LIVEKIT_URL: wss://${RTC_HOST}
+      LIVEKIT_API_URL: http://livekit:7880
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+
+  web:
+    image: fax-machine/web:latest
+    pull_policy: never
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [continuwuity, fax-server, s3, web, livekit]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      APP_HOST: ${APP_HOST}
+      MATRIX_HOST: ${MATRIX_HOST}
+      HS_HOST: ${HS_HOST}
+      RTC_HOST: ${RTC_HOST}
+    volumes:
+      - ./Caddyfile.prod:/etc/caddy/Caddyfile:ro
+      - ./data/caddy:/data
