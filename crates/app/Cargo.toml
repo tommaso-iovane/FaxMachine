@@ -28,6 +28,8 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 imagesize = "0.15.0"
 base64 = "0.22"
 md-5 = "0.11"
+mime = "0.3"
+emojis = "0.8"
 # Ovunque solo `sync` (tipi dei canali broadcast di matrix-sdk, va anche su wasm); il
 # desktop accende runtime e timer con la feature `desktop`.
 tokio = { version = "1", default-features = false, features = ["sync"] }
@@ -36,6 +38,9 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 matrix-sdk = { version = "0.20", features = ["bundled-sqlite", "markdown"] }
 directories = "6"
 open = "5"
+# Provider crittografico di rustls installato in `main`: col desktop LiveKit accende anche
+# `ring`, e con due provider rustls non sa quale usare e va in panic alla prima connessione TLS.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 
 # Webview del desktop Linux: serve per accendere WebRTC e concedere i permessi media.
 # La versione deve coincidere con quella usata da wry.

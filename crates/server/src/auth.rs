@@ -47,6 +47,7 @@ pub async fn create_session(
         is_admin,
         expires_in: SESSION_TTL_SECS,
         service_user_id: st.hs.bot_user_id.clone(),
+        gifs: st.cfg.klipy_api_key.is_some(),
     }))
 }
 
@@ -78,8 +79,10 @@ impl FromRequestParts<SharedState> for AuthUser {
 }
 
 impl AuthUser {
-    pub fn require_admin(&self) -> ApiResult<()> {
-        if self.is_admin {
+    /// Il JWT dice se l'utente era admin all'accesso; il ruolo può essere stato revocato
+    /// nel frattempo, quindi si ricontrolla la admin room a ogni richiesta.
+    pub async fn require_admin(&self, st: &SharedState) -> ApiResult<()> {
+        if self.is_admin && st.hs.is_admin(&self.user_id).await? {
             Ok(())
         } else {
             Err(ApiError::Forbidden)

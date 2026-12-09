@@ -97,7 +97,12 @@ check_windows() {
       # Cross-compilazione con mingw: produce l'installer NSIS (serve makensis).
       have x86_64-w64-mingw32-gcc || { warn "windows: serve mingw-w64 (x86_64-w64-mingw32-gcc) per la cross-compilazione"; return 1; }
       have makensis || { warn "windows: serve makensis (pacchetto nsis) per l'installer"; return 1; }
-      ensure_targets x86_64-pc-windows-gnu
+      ensure_targets x86_64-pc-windows-gnu || return 1
+      # dx scarica NSIS per Windows (solo makensis.exe) e poi cerca un `makensis` nativo nella
+      # stessa cartella: ci mettiamo quello di sistema, così dx salta anche il download.
+      local nsis_dir="${XDG_DATA_HOME:-$HOME/.local/share}/.dx/tools/nsis-3.11"
+      [[ $HOST == mac ]] && nsis_dir="$HOME/Library/Application Support/.dx/tools/nsis-3.11"
+      mkdir -p "$nsis_dir" && ln -sf "$(command -v makensis)" "$nsis_dir/makensis"
       ;;
     *) warn "windows: host non supportato"; return 1 ;;
   esac
@@ -167,7 +172,9 @@ build_windows() {
   if [[ $HOST == windows ]]; then
     bundle_each "$DIST/windows" "nsis msi" --platform windows
   else
-    bundle_each "$DIST/windows" "nsis" --platform windows --target x86_64-pc-windows-gnu
+    # dx passa sempre i flag MSVC /SUBSYSTEM e /ENTRY: il wrapper li traduce per mingw.
+    CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$ROOT/scripts/mingw-linker.sh" \
+      bundle_each "$DIST/windows" "nsis" --platform windows --target x86_64-pc-windows-gnu
   fi
 }
 

@@ -4,7 +4,42 @@ Diario delle decisioni, dello stato e delle lezioni apprese. Va **aggiornato a f
 sessione di lavoro** (vedi `AGENTS.md`). Le voci più recenti vanno in cima a ogni sezione;
 le date sono assolute (AAAA-MM-GG).
 
-## Stato attuale (aggiornato 2026-12-07)
+## Stato attuale (aggiornato 2026-12-08)
+
+- **2026-12-08: GIF da Giphy a KLIPY**. Backend proxy su `api.klipy.com`
+  (`/api/v1/{app_key}/gifs/trending|search`), chiave `KLIPY_API_KEY` (`KLIPY_API_URL` per i
+  test), paginazione a pagine (`?page=`, da 1). Verificati solo i test unitari sul JSON di
+  esempio della documentazione e clippy (server, nativo, desktop, wasm). **Mai provato contro
+  KLIPY vero**: in `prod.env` la chiave non c'è ancora, senza il pulsante GIF non compare.
+  Deployato (`scripts/deploy.sh server web config`, ok) e rifatti `.deb`, installer
+  Windows e web; AppImage fallito come sempre.
+
+- **Sessione 2026-12-08: 11 funzioni nuove** (versione 0.1.3). Verificato con Chrome headless
+  (puppeteer-core) sulla build web release, backend proprio su `:8092`, Continuwuity locale e
+  un finto Giphy in Python (`GIPHY_API_URL`):
+  - admin: promuovi/revoca admin e reimposta password (con «Genera» e «Disconnetti tutte le
+    sessioni») dalla UI e via curl; un admin revocato riceve 403 subito anche col JWT vecchio;
+    rifiutati auto-revoca, account di servizio, utenti inesistenti; la password non finisce
+    nei log;
+  - foto profilo: caricata da Impostazioni (ritaglio 256×256 nel canvas), visibile nella
+    barra; foto di un altro utente visibile in chat;
+  - trascinamento file nella chat (overlay, caricamento in `__chat`);
+  - reazioni: rapide, dal selettore, ritiro con un clic, quelle degli altri;
+  - emoji: selettore a categorie/ricerca/recenti, `:codice` con suggerimenti, `:heart:` →
+    ❤️ all'invio, messaggi di sole emoji in grande;
+  - GIF: tendenze, ricerca, invio, apertura a tutto schermo (contro un finto Giphy, prima del passaggio a KLIPY);
+  - anteprime dei link (GitHub, YouTube) e blocco SSRF (localhost, IP privati, 169.254,
+    nomi DNS che risolvono a loopback);
+  - lightbox per immagini e GIF (Esc, clic fuori, apri originale, scarica);
+  - scorciatoie in chiamata Ctrl/⌘+Maiusc+M/E/H, anche col cursore nella chat;
+  - fissa in alto / archivia: tag salvati sul server, sezioni «Fissate» e «Archiviate».
+  **Non provati**: desktop nativo e mobile (solo compilati, clippy pulito anche con `desktop`), le
+  azioni della barra laterale su touch.
+  **Deploy 2026-12-08** con `scripts/deploy.sh server web config` (prima esecuzione vera dello
+  script: ok): nuove rotte in produzione rispondono 401 senza sessione, backend avviato.
+  Pacchetti 0.1.3: `.deb`, web, installer NSIS Windows; AppImage fallito come sempre.
+  Nel Continuwuity locale restano l'utente `@admtest` (password `AnotherPass1234`), la stanza
+  «E2E nuove funzioni» e una foto profilo su `admin`.
 
 - **Sessione 2026-12-07 (sera): deploy di produzione** su `medium-eu` (31.70.90.252, utente
   `ubuntu`, docker via `sudo`), in `~/projects/fax-machine` con `docker-compose.prod.yml`,
@@ -179,6 +214,39 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+- **2026-12-08 — Ruolo admin e password** (richiesta dell'utente): `POST
+  /api/admin/users/{id}/admin` (`users make-user-admin`, oppure `force-demote` +
+  `force-leave-room` sulla admin room) e `POST /api/admin/users/{id}/password`
+  (`users reset-password [--logout]`). `AuthUser::require_admin` ora ricontrolla la admin room
+  a ogni richiesta: il flag del JWT da solo lascerebbe poteri a un admin revocato per un'ora.
+- **2026-12-08 — Foto profilo**: avatar Matrix standard (`upload_avatar`). I media Matrix
+  vogliono l'autenticazione, quindi `Avatar` mostra un `data:` URL scaricato con l'SDK
+  (miniatura 96×96, cache dei media); `Store::avatars` per MXID, invalidata dagli eventi
+  `m.room.member` (`AppEvent::Profile`). Le stanze restano con le iniziali.
+- **2026-12-08 — Reazioni**: `m.reaction`/`m.annotation` in coda di invio; si ritirano con una
+  redaction. `m.room.redaction` è ora un `ItemKind` che `push_items` applica togliendo il
+  bersaglio. La cronologia della chat chiede anche `m.reaction`.
+- **2026-12-08 — Emoji**: crate `emojis` (dati Unicode/gemoji, puro Rust, va su wasm); solo
+  emoji fino a Unicode 14. Recenti in `persist` (`recent-emoji`).
+- **2026-12-08 — GIF su KLIPY invece di Giphy** (richiesta dell'utente). `customer_id` = hash
+  dell'ID Matrix salato con `JWT_SECRET` (KLIPY non vede l'ID vero; cambia se cambia il
+  segreto o la versione di Rust, poco male). Si scartano gli elementi `type: "ad"`. Taglia
+  `md` (WebP se c'è) per il messaggio, `sm` per la griglia. Il segnaposto della ricerca è
+  «Search KLIPY» perché lo esige l'attribuzione KLIPY (eccezione alla regola UI in italiano).
+  Gli errori reqwest si riportano `without_url()`: l'URL contiene la chiave.
+- **2026-12-08 — GIF**: proxy Giphy nel backend (poi KLIPY, vedi sopra) (`GET /api/gifs`, chiave solo
+  sul server; `SessionResponse.gifs` dice al client se mostrare il pulsante). Il messaggio è
+  `m.text` con il link nel body (leggibile da altri client) e `it.faxmachine.gif`; l'immagine
+  si carica dal CDN del fornitore.
+- **2026-12-08 — Anteprime dei link**: `GET /api/link-preview` legge Open Graph lato server
+  (cache in memoria 1 h). Anti-SSRF: solo http(s), IP letterali pubblici, risolutore DNS che
+  scarta gli indirizzi non pubblici, controllo a ogni redirect; lettura fino a `</head>` o
+  2 MiB. L'immagine dell'anteprima la carica il client direttamente (`no-referrer`).
+- **2026-12-08 — Fissa/archivia**: tag di stanza dell'utente, `m.favourite` (interoperabile)
+  e `it.faxmachine.archived`; sincronizzati tra dispositivi.
+- **2026-12-08 — Lightbox globale** (`Store::viewer`, `ImageViewer` nella shell): dentro le
+  righe della chat un `position: fixed` resta chiuso nella riga, perché l'animazione
+  `msg-in` usa `transform`.
 - **2026-12-08 — `scripts/deploy.sh`** per aggiornare la produzione: build locale, `docker
   save | ssh docker load`, sincronizza compose/Caddyfile/livekit.yaml con `cat >` (stesso
   inode per i bind mount) e ricarica Caddy o riavvia LiveKit solo se cambiati; tiene le
@@ -365,7 +433,8 @@ le date sono assolute (AAAA-MM-GG).
     macOS; Windows da Linux con mingw + `makensis`, solo NSIS).
   Provato su Linux: web ok (anche la copia in `deploy/web/`), `.deb` ok, AppImage fallito
   (vedi insidie); mac e ios saltati come previsto.
-  Non provati: windows, android, ios, mac.
+  Non provati: android, ios, mac. Windows: l'installer NSIS cross-compilato da Linux si crea
+  (2026-12-08), ma non è stato installato né avviato su Windows.
 - **2026-12-03 — Allegati dei post**: il post porta `files: [ChatFile]` (stessa forma dei
   file in chat) nel contenuto di `it.faxmachine.board.post`; i file stanno in `__posts/`
   con rinomina `nome-2.ext` come in chat. Si caricano solo alla pubblicazione (in
@@ -492,6 +561,30 @@ le date sono assolute (AAAA-MM-GG).
   `quay.io/minio/minio` non sono più scaricabili.
 
 ## Lezioni apprese / insidie
+- **2026-12-08 — Di nuovo `spawn` cancellato dallo smontaggio**: fissare/archiviare sposta la
+  voce in un'altra sezione della barra, il `RoomItem` si smonta e la richiesta non partiva mai
+  (nessun errore, solo l'aggiornamento ottimistico). Stesso rischio per l'ultima reazione e
+  per il selettore GIF che si chiude: ora `spawn_forever`.
+- **2026-12-08 — Un errore di foto profilo va messo in cache** (`None`): altrimenti a ogni
+  render si ripete il GET (404 per chi non ha foto).
+- **2026-12-08 — YouTube mette i tag Open Graph dopo ~860 KB** di HTML.
+- **2026-12-08 — Puppeteer**: `click({clickCount: 3})` non seleziona il testo negli input del
+  login; usare Ctrl+A + Backspace. Headless risponde `hover: none` alle media query.
+
+- **2026-12-08 — `dx bundle` per Windows da Linux (mingw)**: dx 0.7 aggiunge sempre i flag
+  MSVC `-Clink-arg=/SUBSYSTEM:WINDOWS` e `/ENTRY:mainCRTStartup`, anche col target `-gnu`, e
+  il linker mingw fallisce con «cannot find /SUBSYSTEM:WINDOWS» (`cargo build` invece passa).
+  Soluzione: `scripts/mingw-linker.sh` come `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER`
+  (toglie i flag e usa `-mwindows`, l'exe risulta «Windows GUI»). Inoltre dx scarica NSIS
+  per Windows e cerca un `makensis` nativo in `~/.local/share/.dx/tools/nsis-3.11/`:
+  `build.sh` ci mette un link al `makensis` di sistema. Tutte e due le cose sono in `scripts/build.sh`.
+- **2026-12-08 — Chiamate desktop Linux in produzione: «motore delle chiamate non
+  disponibile»**. Con la feature `desktop` rustls 0.23 ha due provider (`aws-lc-rs` da
+  matrix-sdk/reqwest 0.13, `ring` da `livekit-net`/reqwest 0.12): alla prima connessione
+  `wss://` LiveKit va in panic («no process-level CryptoProvider»), il thread `fax-call`
+  muore e ogni `ask` riceve il canale chiuso. In locale non si vedeva perché LiveKit era su
+  `ws://`. Fix: `main` installa `aws_lc_rs::default_provider()` (dipendenza `rustls` diretta
+  non-wasm).
 - **2026-12-07 — Continuwuity v26.11 risponde 200 `{}` a `GET /profile/<mxid>` anche per
   utenti inesistenti**: il vecchio controllo `user_exists` rifiutava ogni creazione con
   «esiste già». Ora si chiama direttamente `users create` e «Username is not available»
@@ -674,6 +767,13 @@ le date sono assolute (AAAA-MM-GG).
   perché termina la shell. Usare `kill $(pgrep -x fax-server)`.
 
 ## Da fare
+- [ ] Chiave KLIPY in produzione (`KLIPY_API_KEY` in `prod.env`, da partner.klipy.com; in
+  «Testing» max 100 richieste/ora, poi chiedere l'accesso Production) e prova di una GIF vera.
+- [ ] Facoltativo: chiamare `POST /api/v1/{key}/gifs/share/{slug}` all'invio (personalizzazione KLIPY).
+- [ ] Foto delle stanze; reazioni e anteprime anche in bacheca; incolla immagini nel composer.
+- [ ] La cronologia della chat filtra per tipo (`m.room.message`, `m.reaction`): nelle stanze
+      cifrate gli eventi sono `m.room.encrypted` e la cronologia caricata resta vuota (da
+      verificare, è precedente a questa sessione).
 - [ ] Produzione: aprire 7881/tcp e 50000-50100/udp nel firewall del provider e provare
       una chiamata vera.
 - [x] Login: homeserver predefinito = origine della pagina sul web, `https://fax-machine.zimahome.casa`

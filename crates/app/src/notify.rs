@@ -69,6 +69,7 @@ pub fn on_message(store: Store, item: &TimelineItem) {
         mentions,
         room_mention,
         file,
+        gif,
     } = &item.kind
     else {
         return;
@@ -100,9 +101,10 @@ pub fn on_message(store: Store, item: &TimelineItem) {
         let mut unread = store.unread;
         *unread.write().entry(item.room_id.clone()).or_default() += 1;
     }
-    let text = match file {
-        Some(f) => format!("📎 {}", f.name),
-        None => body.chars().take(140).collect(),
+    let text = match (file, gif) {
+        (Some(f), _) => format!("📎 {}", f.name),
+        (None, Some(_)) => "GIF".to_string(),
+        (None, None) => body.chars().take(140).collect(),
     };
     let (rid, sender) = (item.room_id.clone(), item.sender.clone());
     spawn_forever(async move {

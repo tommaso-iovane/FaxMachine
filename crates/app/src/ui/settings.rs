@@ -29,6 +29,7 @@ pub fn SettingsPage() -> Element {
                 ProfileCard {}
                 AppearanceCard {}
                 CallSettingsCard {}
+                ShortcutsCard {}
                 NotificationsCard {}
                 PasswordCard {}
                 SessionsCard {}
@@ -67,6 +68,50 @@ fn ProfileCard() -> Element {
         }
     });
 
+    // Foto profilo: ritagliata a quadrato e ridotta nella webview, poi caricata su Matrix.
+    let mut photo_busy = use_signal(|| false);
+    let has_photo = store.avatar(&me).is_some();
+    let me_photo = me.clone();
+    let on_photo = move |evt: FormEvent| {
+        let Some(file) = evt.files().into_iter().next() else {
+            return;
+        };
+        let me = me_photo.clone();
+        photo_busy.set(true);
+        spawn(async move {
+            match file.read_bytes().await {
+                Ok(bytes) => match crate::thumb::square(&bytes, 256).await {
+                    Some((mime, data)) => {
+                        let url = matrix::data_url(&data);
+                        let res = matrix::set_avatar(&store.client(), Some((mime, data))).await;
+                        if store.report(res).is_some() {
+                            store.avatars.write().insert(me, Some(url));
+                        }
+                    }
+                    None => {
+                        store.set_error("Immagine non valida: scegli un file JPEG, PNG o WebP.")
+                    }
+                },
+                Err(e) => store.set_error(format!("Lettura dell'immagine: {e}")),
+            }
+            photo_busy.set(false);
+        });
+    };
+    let me_rm = me.clone();
+    let remove_photo = move |_| {
+        let me = me_rm.clone();
+        photo_busy.set(true);
+        spawn(async move {
+            if store
+                .report(matrix::set_avatar(&store.client(), None).await)
+                .is_some()
+            {
+                store.avatars.write().insert(me, None);
+            }
+            photo_busy.set(false);
+        });
+    };
+
     let changed = name().trim() != current.trim();
     let preview = if name().trim().is_empty() {
         short_name(&me)
@@ -100,10 +145,22 @@ fn ProfileCard() -> Element {
                 p { class: "muted", "Come ti vedono gli altri nelle stanze e nei messaggi diretti." }
             }
             div { class: "profile-row",
-                Avatar { seed: me.clone(), label: preview.clone(), size: "lg" }
+                label { class: "avatar-edit", title: "Cambia foto profilo", r#for: "avatar-file",
+                    Avatar { seed: me.clone(), label: preview.clone(), size: "lg" }
+                    span { class: "avatar-edit-overlay",
+                        if photo_busy() { Icon { name: "loader", class: "spin" } } else { Icon { name: "camera" } }
+                    }
+                }
                 div { class: "list-meta",
                     strong { "{preview}" }
                     span { "{me}" }
+                    div { class: "row",
+                        label { class: "link-btn", r#for: "avatar-file", "Cambia foto" }
+                        if has_photo {
+                            button { r#type: "button", class: "link-btn", disabled: photo_busy(), onclick: remove_photo, "Rimuovi" }
+                        }
+                    }
+                    input { id: "avatar-file", r#type: "file", accept: "image/*", class: "sr-only", disabled: photo_busy(), onchange: on_photo }
                 }
                 if is_admin { span { class: "pill primary", "Admin" } }
             }
@@ -253,6 +310,37 @@ async fn load_devices(ask: bool) -> Result<MediaDevices, String> {
         list.retain(|x| seen.insert(x.id.clone()));
     }
     Ok(d)
+}
+
+/// Scorciatoie da tastiera disponibili durante una chiamata.
+#[component]
+fn ShortcutsCard() -> Element {
+    use crate::ui::call::{SHORTCUT_CAM, SHORTCUT_LEAVE, SHORTCUT_MIC};
+    let rows = [
+        ("Silenzia / attiva il microfono", SHORTCUT_MIC),
+        ("Accendi / spegni la camera", SHORTCUT_CAM),
+        ("Esci dalla chiamata", SHORTCUT_LEAVE),
+    ];
+    rsx! {
+        div { class: "card",
+            div { class: "card-head",
+                h3 { Icon { name: "keyboard" } " Scorciatoie da tastiera" }
+                p { class: "muted", "Valgono in tutta l'app mentre sei in chiamata. Su macOS puoi usare ⌘ al posto di Ctrl." }
+            }
+            div { class: "shortcut-list",
+                for (what , keys) in rows {
+                    div { key: "{keys}", class: "shortcut-row",
+                        span { "{what}" }
+                        span { class: "keys",
+                            for k in keys.split('+') {
+                                kbd { key: "{k}", "{k}" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[component]

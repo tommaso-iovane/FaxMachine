@@ -129,6 +129,15 @@ impl Api {
             .is_some_and(|s| s.is_admin)
     }
 
+    /// Il server ha le GIF (chiave KLIPY configurata).
+    pub fn gifs_enabled(&self) -> bool {
+        self.session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.gifs)
+    }
+
     async fn token(&self, force: bool) -> anyhow::Result<String> {
         if !force && let Some(s) = self.session.lock().unwrap().as_ref() {
             return Ok(s.token.clone());
@@ -221,6 +230,50 @@ impl Api {
         )
         .await?;
         Ok(())
+    }
+
+    /// Nuova password per un utente; con `logout` chiude anche le sue sessioni.
+    pub async fn reset_password(
+        &self,
+        user_id: &str,
+        password: &str,
+        logout: bool,
+    ) -> anyhow::Result<()> {
+        let body = ResetPasswordRequest {
+            password: password.to_string(),
+            logout,
+        };
+        self.send(
+            Method::POST,
+            &format!("/admin/users/{}/password", enc(user_id)),
+            Some(&body),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Concede o revoca il ruolo di amministratore.
+    pub async fn set_admin(&self, user_id: &str, admin: bool) -> anyhow::Result<()> {
+        self.send(
+            Method::POST,
+            &format!("/admin/users/{}/admin", enc(user_id)),
+            Some(&SetAdminRequest { admin }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    // ---- anteprime e GIF ----
+
+    /// Anteprima Open Graph di una pagina web (`None` se la pagina non ne ha).
+    pub async fn link_preview(&self, url: &str) -> anyhow::Result<Option<LinkPreview>> {
+        self.get(&format!("/link-preview?url={}", enc(url))).await
+    }
+
+    /// GIF di tendenza (`query` vuota) o risultati di una ricerca su KLIPY; `page` parte da 1.
+    pub async fn gifs(&self, query: &str, page: u32) -> anyhow::Result<GifPage> {
+        self.get(&format!("/gifs?q={}&page={page}", enc(query)))
+            .await
     }
 
     // ---- file ----

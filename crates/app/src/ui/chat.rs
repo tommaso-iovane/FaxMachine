@@ -1,14 +1,19 @@
-//! Chat della stanza: markdown, file condivisi (cartella `__chat`) e menzioni `@utente`.
-use dioxus::prelude::*;
+//! Chat della stanza: markdown, file condivisi (cartella `__chat`), menzioni `@utente`,
+//! emoji e reazioni, GIF, anteprime dei link e trascinamento dei file.
+use std::collections::HashMap;
+
+use dioxus::{html::HasFileData, prelude::*};
 
 use crate::{
     markdown::{self, Highlight},
-    matrix::{self, CHAT_FOLDER, ChatFile, ItemKind, MediaKind, MemberInfo},
+    matrix::{self, CHAT_FOLDER, ChatFile, ChatGif, ItemKind, MediaKind, MemberInfo, TimelineItem},
     store::{History, Store},
     ui::{
         EmptyState, day_of,
+        emoji::{self, EmojiPicker, QUICK_REACTIONS},
         files::{human_size, open_url},
         format_day, format_ts,
+        gifs::GifPicker,
         icons::{Avatar, Icon},
         short_name,
     },
@@ -19,6 +24,8 @@ const MAX_SUGGESTIONS: usize = 6;
 const ROOM_LABEL: &str = "Tutta la stanza";
 /// Messaggi consecutivi dello stesso autore entro questo intervallo si raggruppano.
 const GROUP_MS: u64 = 5 * 60 * 1000;
+/// Id della textarea del composer (inserimento delle emoji alla posizione del cursore).
+const INPUT_ID: &str = "chat-input";
 
 /// Se l'ultima parola della bozza è `@qualcosa`, restituisce `qualcosa`.
 fn mention_query(draft: &str) -> Option<&str> {
@@ -51,14 +58,205 @@ pub(crate) fn unique_name(name: &str, taken: &[String]) -> String {
         .unwrap()
 }
 
+/// Primo link `http(s)` del messaggio, fuori dal codice: è quello che riceve l'anteprima.
+fn first_link(body: &str) -> Option<String> {
+    // Dividendo sui backtick, i pezzi dispari stanno dentro `codice` o nei blocchi.
+    for seg in body.split('`').step_by(2) {
+        let Some(i) = seg.find("https://").or_else(|| seg.find("http://")) else {
+            continue;
+        };
+        let rest = &seg[i..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            .unwrap_or(rest.len());
+        let mut url = &rest[..end];
+        // Punteggiatura finale della frase (e la parentesi di un link markdown).
+        loop {
+            let trimmed = url.trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_', ']']);
+            let trimmed = if trimmed.ends_with(')') && !trimmed.contains('(') {
+                &trimmed[..trimmed.len() - 1]
+            } else {
+                trimmed
+            };
+            if trimmed == url {
+                break;
+            }
+            url = trimmed;
+        }
+        if url.len() > "https://".len() && !url.starts_with("https://matrix.to/") {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+/// Reazioni con la stessa emoji a un messaggio.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReactionGroup {
+    pub key: String,
+    pub users: Vec<String>,
+    /// La propria reazione: (event id, transaction id), per ritirarla.
+    pub mine: Option<(String, Option<String>)>,
+}
+
+/// Raggruppa le reazioni della stanza per messaggio, nell'ordine in cui sono arrivate.
+fn group_reactions(items: &[TimelineItem], me: &str) -> HashMap<String, Vec<ReactionGroup>> {
+    let mut out: HashMap<String, Vec<ReactionGroup>> = HashMap::new();
+    for i in items {
+        let ItemKind::Reaction { target, key } = &i.kind else {
+            continue;
+        };
+        let groups = out.entry(target.clone()).or_default();
+        let idx = match groups.iter().position(|g| g.key == *key) {
+            Some(p) => p,
+            None => {
+                groups.push(ReactionGroup {
+                    key: key.clone(),
+                    users: Vec::new(),
+                    mine: None,
+                });
+                groups.len() - 1
+            }
+        };
+        let g = &mut groups[idx];
+        if g.users.contains(&i.sender) {
+            continue;
+        }
+        g.users.push(i.sender.clone());
+        if i.sender == me {
+            g.mine = Some((i.event_id.clone(), i.txn.clone()));
+        }
+    }
+    out
+}
+
+/// Aggiunge o ritira la propria reazione `key` al messaggio `target`.
+fn toggle_reaction(
+    store: Store,
+    room_id: String,
+    target: String,
+    key: String,
+    mine: Option<(String, Option<String>)>,
+) {
+    // `spawn_forever`: togliere l'ultima reazione smonta la barra che ha avviato il task.
+    dioxus::core::spawn_forever(async move {
+        let Some(room) = store.report(matrix::room(&store.client(), &room_id)) else {
+            return;
+        };
+        let res = match mine {
+            Some((event_id, txn)) => {
+                // Si toglie subito dalla vista: la cancellazione arriva poi con la sync.
+                let mut timelines = store.timelines;
+                if let Some(list) = timelines.write().get_mut(&room_id) {
+                    list.retain(|i| i.event_id != event_id);
+                }
+                matrix::redact(&room, &event_id, txn.as_deref()).await
+            }
+            None => {
+                emoji::remember(&key);
+                matrix::send_reaction(&room, &target, &key).await
+            }
+        };
+        store.report(res);
+    });
+}
+
+/// Carica i file nella cartella `__chat` della stanza e li annuncia in chat.
+async fn upload_files(
+    store: Store,
+    room_id: String,
+    files: Vec<dioxus::html::FileData>,
+    mut uploading: Signal<usize>,
+    mut percent: Signal<Option<u8>>,
+) {
+    if files.is_empty() {
+        return;
+    }
+    let api = store.api();
+    let folder = format!("{CHAT_FOLDER}/");
+    let mut taken: Vec<String> = api
+        .list_files(&room_id, &folder)
+        .await
+        .map(|l| l.entries.into_iter().map(|e| e.name).collect())
+        .unwrap_or_default();
+    let Some(room) = store.report(matrix::room(&store.client(), &room_id)) else {
+        return;
+    };
+    for file in files {
+        uploading += 1;
+        let name = unique_name(&file.name(), &taken);
+        let ct = file.content_type();
+        match file.read_bytes().await {
+            Ok(bytes) => {
+                let path = format!("{folder}{name}");
+                let mut cf = ChatFile::new(path.clone(), name.clone(), ct.clone(), &bytes);
+                let big = bytes.len() > crate::api::MULTIPART_THRESHOLD;
+                let on_progress = move |sent: u64, total: u64| {
+                    if big && total > 0 {
+                        let mut p = percent;
+                        p.set(Some((sent * 100 / total) as u8));
+                    }
+                };
+                let res = api
+                    .upload_file_progress(&room_id, &path, ct.clone(), bytes.to_vec(), &on_progress)
+                    .await;
+                percent.set(None);
+                match res {
+                    Ok(_) => {
+                        taken.push(name.clone());
+                        crate::thumb::attach(&api, &room_id, &mut cf, &bytes).await;
+                        store.report(matrix::send_file(&room, &cf).await);
+                    }
+                    Err(e) => store.set_error(crate::ui::files::upload_error(
+                        &name,
+                        big,
+                        anyhow::anyhow!("{e}"),
+                    )),
+                }
+            }
+            Err(e) => store.set_error(format!("Lettura {name}: {e}")),
+        }
+        uploading -= 1;
+    }
+}
+
+/// Inserisce del testo alla posizione del cursore nel composer (come se fosse digitato:
+/// l'evento `input` aggiorna la bozza).
+fn insert_at_cursor(text: &str) {
+    let js = format!(
+        r#"const t = document.getElementById("{INPUT_ID}");
+if (t) {{
+  const s = t.selectionStart ?? t.value.length, e = t.selectionEnd ?? s;
+  t.setRangeText({}, s, e, "end");
+  t.dispatchEvent(new Event("input", {{ bubbles: true }}));
+  t.focus();
+}}"#,
+        serde_json::to_string(text).unwrap_or_default()
+    );
+    document::eval(&js);
+}
+
+/// Finestra aperta sopra il composer.
+#[derive(Clone, Debug, PartialEq)]
+enum Popover {
+    None,
+    Emoji,
+    Gif,
+    /// Scelta della reazione al messaggio con questo event id.
+    React(String),
+}
+
 #[component]
 pub fn Chat(room_id: String) -> Element {
     let store = use_context::<Store>();
     let mut draft = use_signal(String::new);
     let mut sel = use_signal(|| 0usize);
     let mut closed = use_signal(|| false);
-    let mut uploading = use_signal(|| 0usize);
-    let mut percent = use_signal(|| None::<u8>);
+    let uploading = use_signal(|| 0usize);
+    let percent = use_signal(|| None::<u8>);
+    let mut dragging = use_signal(|| false);
+    let mut popover = use_signal(|| Popover::None);
+    let mut viewer = store.viewer;
 
     // Cronologia: se è già in cache (precaricata) si vede subito; si scarica solo se manca
     // o se la sync ha saltato eventi. `spawn_forever`: cambiare stanza a metà non deve
@@ -107,6 +305,7 @@ pub fn Chat(room_id: String) -> Element {
         .as_ref()
         .and_then(|a| a.service_user_id())
         .unwrap_or_default();
+    let gifs_enabled = store.api.read().as_ref().is_some_and(|a| a.gifs_enabled());
     let me = store
         .client
         .read()
@@ -114,17 +313,16 @@ pub fn Chat(room_id: String) -> Element {
         .and_then(|c| c.user_id().map(|u| u.to_string()))
         .unwrap_or_default();
 
-    let messages: Vec<_> = store
-        .timelines
-        .read()
-        .get(&room_id)
-        .map(|l| {
-            l.iter()
-                .filter(|i| matches!(i.kind, ItemKind::Message { .. }))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+    let (messages, reactions) = {
+        let tl = store.timelines.read();
+        let all = tl.get(&room_id).map(Vec::as_slice).unwrap_or_default();
+        let messages: Vec<TimelineItem> = all
+            .iter()
+            .filter(|i| matches!(i.kind, ItemKind::Message { .. }))
+            .cloned()
+            .collect();
+        (messages, group_reactions(all, &me))
+    };
 
     let suggestions: Vec<MemberInfo> = match mention_query(&draft()) {
         Some(q) if !closed() => {
@@ -158,11 +356,17 @@ pub fn Chat(room_id: String) -> Element {
         }
         _ => Vec::new(),
     };
-    let sel_idx = sel().min(suggestions.len().saturating_sub(1));
+    // `:codice` → emoji (solo se non c'è già l'elenco delle menzioni).
+    let emoji_sugg: Vec<(String, String)> = match emoji::shortcode_query(&draft()) {
+        Some(q) if !closed() && suggestions.is_empty() => emoji::shortcode_suggestions(q),
+        _ => Vec::new(),
+    };
+    let n_sugg = suggestions.len().max(emoji_sugg.len());
+    let sel_idx = sel().min(n_sugg.saturating_sub(1));
 
     let send_rid = room_id.clone();
     let send = use_callback(move |_: ()| {
-        let text = draft().trim().to_string();
+        let text = emoji::replace_shortcodes(draft().trim());
         if text.is_empty() {
             return;
         }
@@ -182,67 +386,49 @@ pub fn Chat(room_id: String) -> Element {
 
     let up_rid = room_id.clone();
     let on_attach = move |evt: FormEvent| {
-        let rid = up_rid.clone();
-        let files = evt.files();
-        spawn(async move {
-            let api = store.api();
-            let folder = format!("{CHAT_FOLDER}/");
-            let mut taken: Vec<String> = api
-                .list_files(&rid, &folder)
-                .await
-                .map(|l| l.entries.into_iter().map(|e| e.name).collect())
-                .unwrap_or_default();
-            let Some(room) = store.report(matrix::room(&store.client(), &rid)) else {
-                return;
-            };
-            for file in files {
-                uploading += 1;
-                let name = unique_name(&file.name(), &taken);
-                let ct = file.content_type();
-                match file.read_bytes().await {
-                    Ok(bytes) => {
-                        let path = format!("{folder}{name}");
-                        let mut cf = ChatFile::new(path.clone(), name.clone(), ct.clone(), &bytes);
-                        let big = bytes.len() > crate::api::MULTIPART_THRESHOLD;
-                        let on_progress = move |sent: u64, total: u64| {
-                            if big && total > 0 {
-                                let mut p = percent;
-                                p.set(Some((sent * 100 / total) as u8));
-                            }
-                        };
-                        let res = api
-                            .upload_file_progress(
-                                &rid,
-                                &path,
-                                ct.clone(),
-                                bytes.to_vec(),
-                                &on_progress,
-                            )
-                            .await;
-                        percent.set(None);
-                        if let Err(e) = &res {
-                            store.set_error(crate::ui::files::upload_error(
-                                &name,
-                                big,
-                                anyhow::anyhow!("{e}"),
-                            ));
-                        }
-                        if res.is_ok() {
-                            taken.push(name.clone());
-                            crate::thumb::attach(&api, &rid, &mut cf, &bytes).await;
-                            store.report(matrix::send_file(&room, &cf).await);
-                        }
-                    }
-                    Err(e) => store.set_error(format!("Lettura {name}: {e}")),
-                }
-                uploading -= 1;
+        spawn(upload_files(
+            store,
+            up_rid.clone(),
+            evt.files(),
+            uploading,
+            percent,
+        ));
+    };
+    let drop_rid = room_id.clone();
+    let on_drop = move |evt: DragEvent| {
+        evt.prevent_default();
+        dragging.set(false);
+        spawn(upload_files(
+            store,
+            drop_rid.clone(),
+            evt.files(),
+            uploading,
+            percent,
+        ));
+    };
+
+    let gif_rid = room_id.clone();
+    let on_gif = move |g: shared::Gif| {
+        popover.set(Popover::None);
+        let rid = gif_rid.clone();
+        // Il selettore si chiude: il task non deve dipendere dal suo componente.
+        dioxus::core::spawn_forever(async move {
+            if let Some(room) = store.report(matrix::room(&store.client(), &rid)) {
+                let gif = ChatGif {
+                    url: g.url,
+                    w: g.width,
+                    h: g.height,
+                    title: g.title,
+                };
+                store.report(matrix::send_gif(&room, &gif).await);
             }
         });
     };
 
     let key_sugg = suggestions.clone();
+    let key_emoji = emoji_sugg.clone();
     let on_key = move |e: KeyboardEvent| {
-        let n = key_sugg.len();
+        let n = key_sugg.len().max(key_emoji.len());
         match e.key() {
             Key::ArrowDown if n > 0 => {
                 e.prevent_default();
@@ -252,10 +438,17 @@ pub fn Chat(room_id: String) -> Element {
                 e.prevent_default();
                 sel.set((sel_idx + n - 1) % n);
             }
-            Key::Enter | Key::Tab if n > 0 => {
+            Key::Enter | Key::Tab if !key_sugg.is_empty() => {
                 e.prevent_default();
                 let lp = short_name(&key_sugg[sel_idx].user_id);
                 draft.set(apply_mention(&draft(), &lp));
+                sel.set(0);
+            }
+            Key::Enter | Key::Tab if !key_emoji.is_empty() => {
+                e.prevent_default();
+                let em = &key_emoji[sel_idx].0;
+                emoji::remember(em);
+                draft.set(emoji::apply_shortcode(&draft(), em));
                 sel.set(0);
             }
             Key::Escape if n > 0 => closed.set(true),
@@ -269,7 +462,7 @@ pub fn Chat(room_id: String) -> Element {
 
     // Righe in ordine cronologico: (messaggio, intestazione, separatore del giorno).
     let mut rows = Vec::with_capacity(messages.len());
-    let mut prev: Option<&matrix::TimelineItem> = None;
+    let mut prev: Option<&TimelineItem> = None;
     for m in &messages {
         let new_day = prev.is_none_or(|p| day_of(p.ts) != day_of(m.ts));
         let head = new_day
@@ -278,9 +471,41 @@ pub fn Chat(room_id: String) -> Element {
         prev = Some(m);
     }
 
+    // Reazione scelta dal selettore: se c'è già la propria, la si ritira (come su Discord).
+    let react_rid = room_id.clone();
+    let react_groups = reactions.clone();
+    let on_react = move |key: String| {
+        let Popover::React(target) = popover() else {
+            return;
+        };
+        popover.set(Popover::None);
+        let mine = react_groups
+            .get(&target)
+            .and_then(|gs| gs.iter().find(|g| g.key == key))
+            .and_then(|g| g.mine.clone());
+        toggle_reaction(store, react_rid.clone(), target, key, mine);
+    };
+
     let rows_empty = rows.is_empty();
+    let pop = popover();
     rsx! {
-        div { class: "chat",
+        div {
+            class: if dragging() { "chat dragging" } else { "chat" },
+            ondragover: move |evt: DragEvent| {
+                evt.prevent_default();
+                if !dragging() {
+                    dragging.set(true);
+                }
+            },
+            ondragleave: move |_| dragging.set(false),
+            ondrop: on_drop,
+            if dragging() {
+                div { class: "drop-overlay",
+                    Icon { name: "upload" }
+                    strong { "Rilascia per condividere" }
+                    span { "I file finiscono nella cartella File → __chat" }
+                }
+            }
             div { class: "messages", onscroll: on_scroll,
                 if !loaded {
                     ChatSkeleton {}
@@ -292,7 +517,7 @@ pub fn Chat(room_id: String) -> Element {
                     }
                 }
                 for (m , head , day) in rows.into_iter().rev() {
-                    if let ItemKind::Message { body, mentions, room_mention, file } = &m.kind {
+                    if let ItemKind::Message { body, mentions, room_mention, file, gif } = &m.kind {
                         div {
                             // Il transaction id resta uguale tra eco locale ed evento vero:
                             // la riga non si ricrea quando il messaggio viene confermato.
@@ -336,8 +561,28 @@ pub fn Chat(room_id: String) -> Element {
                                         div { class: "bubble attachment-bubble", title: "{format_ts(m.ts)}",
                                             Attachment { room_id: room_id.clone(), file: f.clone() }
                                         }
+                                    } else if let Some(g) = gif {
+                                        button {
+                                            r#type: "button",
+                                            class: "gif-msg",
+                                            title: if g.title.is_empty() { "GIF".to_string() } else { g.title.clone() },
+                                            style: if g.w > 0 && g.h > 0 { format!("--ar: {} / {}; --fit-w: min({}px, calc(var(--frame-max-h) * {} / {}));", g.w, g.h, g.w, g.w, g.h) } else { String::new() },
+                                            onclick: {
+                                                let g = g.clone();
+                                                move |_| viewer.set(Some(Viewer {
+                                                    src: g.url.clone(),
+                                                    name: if g.title.is_empty() { "GIF".into() } else { g.title.clone() },
+                                                    original: Some(g.url.clone()),
+                                                    file: None,
+                                                }))
+                                            },
+                                            img { src: "{g.url}", alt: "{g.title}", loading: "lazy", referrerpolicy: "no-referrer" }
+                                            span { class: "gif-badge", "GIF" }
+                                        }
                                     } else {
-                                        div { class: "bubble", title: "{format_ts(m.ts)}",
+                                        div {
+                                            class: if emoji::only_emoji(body) { "bubble jumbo" } else { "bubble" },
+                                            title: "{format_ts(m.ts)}",
                                             div {
                                                 class: "md",
                                                 dangerous_inner_html: markdown::render(
@@ -356,9 +601,48 @@ pub fn Chat(room_id: String) -> Element {
                                                 ),
                                             }
                                         }
+                                        if let Some(url) = first_link(body) {
+                                            LinkPreviewCard { url }
+                                        }
+                                    }
+                                    if let Some(groups) = reactions.get(&m.event_id) {
+                                        Reactions {
+                                            room_id: room_id.clone(),
+                                            target: m.event_id.clone(),
+                                            groups: groups.clone(),
+                                            on_more: {
+                                                let id = m.event_id.clone();
+                                                move |_| popover.set(Popover::React(id.clone()))
+                                            },
+                                        }
                                     }
                                     if m.delivery != matrix::Delivery::Sent {
                                         DeliveryStatus { item: m.clone() }
+                                    }
+                                }
+                                // Barra al passaggio del mouse: reazioni rapide e selettore.
+                                if m.delivery == matrix::Delivery::Sent && !m.event_id.starts_with('~') {
+                                    div { class: "msg-actions",
+                                        for q in QUICK_REACTIONS {
+                                            button { key: "{q}", r#type: "button", class: "msg-action emoji", title: "Reagisci con {q}",
+                                                onclick: {
+                                                    let (rid, target) = (room_id.clone(), m.event_id.clone());
+                                                    let mine = reactions
+                                                        .get(&m.event_id)
+                                                        .and_then(|gs| gs.iter().find(|g| g.key == q))
+                                                        .and_then(|g| g.mine.clone());
+                                                    move |_| toggle_reaction(store, rid.clone(), target.clone(), q.to_string(), mine.clone())
+                                                },
+                                                "{q}"
+                                            }
+                                        }
+                                        button { r#type: "button", class: "msg-action", title: "Aggiungi reazione",
+                                            onclick: {
+                                                let id = m.event_id.clone();
+                                                move |_| popover.set(Popover::React(id.clone()))
+                                            },
+                                            Icon { name: "smile-plus" }
+                                        }
                                     }
                                 }
                             }
@@ -386,6 +670,33 @@ pub fn Chat(room_id: String) -> Element {
                 }
             }
             div { class: "composer-wrap",
+                if pop != Popover::None {
+                    div { class: "popover-backdrop", onclick: move |_| popover.set(Popover::None) }
+                    div { class: "chat-popover",
+                        match pop.clone() {
+                            Popover::Emoji => rsx! {
+                                EmojiPicker {
+                                    on_pick: move |e: String| {
+                                        popover.set(Popover::None);
+                                        insert_at_cursor(&e);
+                                    },
+                                    on_close: move |_| popover.set(Popover::None),
+                                }
+                            },
+                            Popover::React(_) => rsx! {
+                                EmojiPicker {
+                                    title: "Reagisci",
+                                    on_pick: on_react.clone(),
+                                    on_close: move |_| popover.set(Popover::None),
+                                }
+                            },
+                            Popover::Gif => rsx! {
+                                GifPicker { on_pick: on_gif.clone(), on_close: move |_| popover.set(Popover::None) }
+                            },
+                            Popover::None => rsx! {},
+                        }
+                    }
+                }
                 if !suggestions.is_empty() {
                     ul { class: "mention-list", role: "listbox",
                         for (i , s) in suggestions.into_iter().enumerate() {
@@ -410,6 +721,26 @@ pub fn Chat(room_id: String) -> Element {
                             }
                         }
                     }
+                } else if !emoji_sugg.is_empty() {
+                    ul { class: "mention-list", role: "listbox",
+                        for (i , (em , code)) in emoji_sugg.into_iter().enumerate() {
+                            li {
+                                key: "{code}",
+                                class: if i == sel_idx { "active" } else { "" },
+                                onmousedown: {
+                                    let em = em.clone();
+                                    move |e: MouseEvent| {
+                                        e.prevent_default();
+                                        emoji::remember(&em);
+                                        draft.set(emoji::apply_shortcode(&draft(), &em));
+                                        sel.set(0);
+                                    }
+                                },
+                                span { class: "sugg-emoji", "{em}" }
+                                strong { ":{code}:" }
+                            }
+                        }
+                    }
                 }
                 form {
                     class: "composer",
@@ -419,7 +750,7 @@ pub fn Chat(room_id: String) -> Element {
                     },
                     label {
                         class: "icon-btn ghost",
-                        title: "Condividi file (finisce in File → __chat)",
+                        title: "Condividi file (o trascinali nella chat; finiscono in File → __chat)",
                         if uploading() > 0 {
                             Icon { name: "loader", class: "spin" }
                         } else {
@@ -433,6 +764,7 @@ pub fn Chat(room_id: String) -> Element {
                         }
                     }
                     textarea {
+                        id: INPUT_ID,
                         class: "composer-input",
                         rows: 1,
                         value: "{draft}",
@@ -442,6 +774,22 @@ pub fn Chat(room_id: String) -> Element {
                             closed.set(false);
                         },
                         onkeydown: on_key,
+                    }
+                    if gifs_enabled {
+                        button {
+                            r#type: "button",
+                            class: if pop == Popover::Gif { "icon-btn ghost gif-toggle active" } else { "icon-btn ghost gif-toggle" },
+                            title: "GIF",
+                            onclick: move |_| popover.set(if popover() == Popover::Gif { Popover::None } else { Popover::Gif }),
+                            "GIF"
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: if pop == Popover::Emoji { "icon-btn ghost active" } else { "icon-btn ghost" },
+                        title: "Emoji",
+                        onclick: move |_| popover.set(if popover() == Popover::Emoji { Popover::None } else { Popover::Emoji }),
+                        Icon { name: "smile" }
                     }
                     button {
                         r#type: "submit",
@@ -457,9 +805,167 @@ pub fn Chat(room_id: String) -> Element {
                         if let Some(p) = percent() { " {p}%" }
                         " · "
                     }
-                    "Invio per inviare · Maiusc+Invio per andare a capo · markdown e `codice` · @ per menzionare"
+                    "Invio per inviare · Maiusc+Invio per andare a capo · markdown e `codice` · @ per menzionare · :emoji:"
                 }
             }
+        }
+    }
+}
+
+/// Reazioni sotto un messaggio: emoji, conteggio e chi ha reagito (al passaggio del mouse).
+/// Un clic aggiunge o ritira la propria reazione.
+#[component]
+fn Reactions(
+    room_id: String,
+    target: String,
+    groups: Vec<ReactionGroup>,
+    on_more: EventHandler<()>,
+) -> Element {
+    let store = use_context::<Store>();
+    let names = |users: &[String]| -> String {
+        let list: Vec<String> = users.iter().map(|u| short_name(u)).collect();
+        match list.len() {
+            0 => String::new(),
+            1..=8 => list.join(", "),
+            n => format!("{} e altri {}", list[..8].join(", "), n - 8),
+        }
+    };
+    rsx! {
+        div { class: "reactions",
+            for g in groups {
+                button {
+                    key: "{g.key}",
+                    r#type: "button",
+                    class: if g.mine.is_some() { "reaction mine" } else { "reaction" },
+                    title: "{names(&g.users)} · {g.key}",
+                    onclick: {
+                        let (rid, target, key, mine) = (room_id.clone(), target.clone(), g.key.clone(), g.mine.clone());
+                        move |_| toggle_reaction(store, rid.clone(), target.clone(), key.clone(), mine.clone())
+                    },
+                    span { class: "reaction-emoji", "{g.key}" }
+                    span { class: "reaction-count", "{g.users.len()}" }
+                }
+            }
+            button { r#type: "button", class: "reaction add", title: "Aggiungi reazione",
+                onclick: move |_| on_more.call(()),
+                Icon { name: "smile-plus" }
+            }
+        }
+    }
+}
+
+/// Anteprima di una pagina web linkata nel messaggio (titolo, descrizione, immagine).
+#[component]
+fn LinkPreviewCard(url: String) -> Element {
+    let store = use_context::<Store>();
+    let mut broken = use_signal(|| false);
+    let Some(p) = store.link_preview(&url) else {
+        return rsx! {};
+    };
+    let href = p.url.clone();
+    rsx! {
+        a {
+            class: "link-preview",
+            href: "{p.url}",
+            target: "_blank",
+            rel: "noopener noreferrer",
+            onclick: move |e: MouseEvent| {
+                e.prevent_default();
+                open_url(&href);
+            },
+            div { class: "lp-text",
+                if let Some(site) = &p.site_name { span { class: "lp-site", "{site}" } }
+                if let Some(title) = &p.title { strong { class: "lp-title", "{title}" } }
+                if let Some(desc) = &p.description { p { class: "lp-desc", "{desc}" } }
+            }
+            if let Some(img) = p.image.clone().filter(|_| !broken()) {
+                img {
+                    class: "lp-image",
+                    src: "{img}",
+                    alt: "",
+                    loading: "lazy",
+                    referrerpolicy: "no-referrer",
+                    onerror: move |_| broken.set(true),
+                }
+            }
+        }
+    }
+}
+
+/// Immagine aperta a tutto schermo (stato globale: [`Store::viewer`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Viewer {
+    pub src: String,
+    pub name: String,
+    /// URL da aprire con «Apri originale».
+    pub original: Option<String>,
+    /// File della stanza (stanza, percorso), per «Scarica».
+    pub file: Option<(String, String)>,
+}
+
+/// Visualizzatore globale, montato nella radice della shell: così copre tutta la finestra
+/// (un `position: fixed` dentro un elemento animato con `transform` resterebbe chiuso lì).
+#[component]
+pub fn ImageViewer() -> Element {
+    let store = use_context::<Store>();
+    let mut viewer = store.viewer;
+    let Some(v) = viewer() else {
+        return rsx! {};
+    };
+    let download = v.file.clone().map(|(rid, path)| {
+        EventHandler::new(move |_: ()| {
+            let (rid, path) = (rid.clone(), path.clone());
+            spawn(async move {
+                if let Some(url) = store.report(store.api().download_url(&rid, &path, false).await)
+                {
+                    open_url(&url);
+                }
+            });
+        })
+    });
+    rsx! {
+        Lightbox {
+            src: v.src,
+            name: v.name,
+            original: v.original,
+            on_download: download,
+            on_close: move |_| viewer.set(None),
+        }
+    }
+}
+
+/// Immagine a tutto schermo sopra l'app (come su Discord). Si chiude con Esc, con la X o
+/// facendo clic fuori dall'immagine.
+#[component]
+pub(crate) fn Lightbox(
+    src: String,
+    name: String,
+    /// URL da aprire con «Apri originale».
+    #[props(default)]
+    original: Option<String>,
+    #[props(default)] on_download: Option<EventHandler<()>>,
+    on_close: EventHandler<()>,
+) -> Element {
+    rsx! {
+        div { class: "lightbox", role: "dialog", aria_label: "{name}",
+            onclick: move |_| on_close.call(()),
+            onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { on_close.call(()) },
+            div { class: "lightbox-bar", onclick: move |e| e.stop_propagation(),
+                span { class: "lightbox-name truncate", "{name}" }
+                if let Some(u) = original.clone() {
+                    button { r#type: "button", class: "lightbox-btn", title: "Apri l'originale",
+                        onclick: move |_| open_url(&u), Icon { name: "external-link" } }
+                }
+                if let Some(d) = on_download {
+                    button { r#type: "button", class: "lightbox-btn", title: "Scarica",
+                        onclick: move |_| d.call(()), Icon { name: "download" } }
+                }
+                button { r#type: "button", class: "lightbox-btn", title: "Chiudi (Esc)",
+                    onmounted: move |e| async move { let _ = e.set_focus(true).await; },
+                    onclick: move |_| on_close.call(()), Icon { name: "x" } }
+            }
+            img { class: "lightbox-img", src: "{src}", alt: "{name}", referrerpolicy: "no-referrer",
+                onclick: move |e| e.stop_propagation() }
         }
     }
 }
@@ -497,6 +1003,8 @@ pub(crate) fn Attachment(room_id: String, file: ChatFile) -> Element {
     let store = use_context::<Store>();
     let media = file.media();
     let mut retried = use_signal(|| false);
+    // Immagine aperta a tutto schermo: si mostra subito l'anteprima, poi l'originale.
+    let mut viewer = store.viewer;
 
     let (rid, path) = (room_id.clone(), file.path.clone());
     // Anteprima ridotta, se esiste: costa molta meno banda dell'originale.
@@ -521,7 +1029,7 @@ pub(crate) fn Attachment(room_id: String, file: ChatFile) -> Element {
     };
 
     let (rid, path) = (room_id.clone(), file.path.clone());
-    let download = move |_| {
+    let download = move || {
         let (rid, path) = (rid.clone(), path.clone());
         async move {
             if let Some(url) = store.report(store.api().download_url(&rid, &path, false).await) {
@@ -585,11 +1093,23 @@ pub(crate) fn Attachment(room_id: String, file: ChatFile) -> Element {
                                     loading: "lazy",
                                     onclick: {
                                         let (rid, path) = (room_id.clone(), file.path.clone());
+                                        let (name, thumb) = (file.name.clone(), u.clone());
                                         move |_| {
+                                            viewer.set(Some(Viewer {
+                                                src: thumb.clone(),
+                                                name: name.clone(),
+                                                original: None,
+                                                file: Some((rid.clone(), path.clone())),
+                                            }));
                                             let (rid, path) = (rid.clone(), path.clone());
                                             async move {
-                                                if let Some(u) = store.media_url(&rid, &path, false).await {
-                                                    open_url(&u);
+                                                // Subito l'anteprima, poi l'originale.
+                                                if let Some(full) = store.media_url(&rid, &path, false).await {
+                                                    let mut v = viewer.write();
+                                                    if let Some(cur) = v.as_mut().filter(|c| c.file.as_ref().is_some_and(|f| f.1 == path)) {
+                                                        cur.src = full.clone();
+                                                        cur.original = Some(full);
+                                                    }
                                                 }
                                             }
                                         }
@@ -629,7 +1149,7 @@ pub(crate) fn Attachment(room_id: String, file: ChatFile) -> Element {
                 button {
                     class: "icon-btn ghost sm",
                     title: "Scarica",
-                    onclick: download,
+                    onclick: move |_| { spawn(download()); },
                     Icon { name: "download" }
                 }
             }
@@ -661,6 +1181,56 @@ mod tests {
         assert_eq!(mention_query("ciao @ma "), None);
         assert_eq!(mention_query("mail@x"), None);
         assert_eq!(apply_mention("ciao @ma", "mario"), "ciao @mario ");
+    }
+
+    #[test]
+    fn link_per_anteprima() {
+        assert_eq!(
+            first_link("guarda https://example.org/a."),
+            Some("https://example.org/a".into())
+        );
+        assert_eq!(
+            first_link("[x](https://example.org/b)"),
+            Some("https://example.org/b".into())
+        );
+        assert_eq!(first_link("`https://example.org/c` no"), None);
+        assert_eq!(
+            first_link("```\nhttps://a.it\n``` e https://b.it"),
+            Some("https://b.it".into())
+        );
+        assert_eq!(
+            first_link("https://it.wikipedia.org/wiki/A_(b)"),
+            Some("https://it.wikipedia.org/wiki/A_(b)".into())
+        );
+        assert_eq!(first_link("niente"), None);
+    }
+
+    #[test]
+    fn reazioni_raggruppate() {
+        let item = |id: &str, sender: &str, key: &str| TimelineItem {
+            room_id: "!r".into(),
+            event_id: id.into(),
+            sender: sender.into(),
+            ts: 0,
+            kind: ItemKind::Reaction {
+                target: "$m".into(),
+                key: key.into(),
+            },
+            txn: None,
+            delivery: matrix::Delivery::Sent,
+        };
+        let list = vec![
+            item("$1", "@a", "👍"),
+            item("$2", "@b", "👍"),
+            item("$3", "@b", "👍"),
+            item("$4", "@a", "❤️"),
+        ];
+        let g = group_reactions(&list, "@b");
+        let gs = &g["$m"];
+        assert_eq!(gs.len(), 2);
+        assert_eq!(gs[0].users, vec!["@a".to_string(), "@b".to_string()]);
+        assert_eq!(gs[0].mine.as_ref().map(|m| m.0.as_str()), Some("$2"));
+        assert!(gs[1].mine.is_none());
     }
 
     #[test]

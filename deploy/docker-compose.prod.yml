@@ -79,6 +79,7 @@ services:
       LIVEKIT_API_URL: http://livekit:7880
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      KLIPY_API_KEY: ${KLIPY_API_KEY:-}
 
   web:
     image: fax-machine/web:latest

@@ -111,3 +111,16 @@ pub fn save_last_room(user_id: &str, room_id: Option<&str>) {
         None => imp::clear("last-room"),
     }
 }
+
+/// Emoji usate di recente (picker della chat), dalla più recente.
+pub fn load_recent_emoji() -> Vec<String> {
+    imp::read("recent-emoji")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_recent_emoji(list: &[String]) {
+    if let Ok(json) = serde_json::to_string(list) {
+        imp::write("recent-emoji", &json);
+    }
+}

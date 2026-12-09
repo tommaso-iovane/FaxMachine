@@ -18,6 +18,9 @@ pub struct SessionResponse {
     /// Account di servizio del backend: va invitato nelle stanze per
     /// abilitare cartella file e videochiamate.
     pub service_user_id: String,
+    /// Il server ha una chiave KLIPY: si possono cercare e inviare GIF.
+    #[serde(default)]
+    pub gifs: bool,
 }
 
 // ---------- Amministrazione utenti ----------
@@ -38,6 +41,55 @@ pub struct CreateUserRequest {
     pub displayname: Option<String>,
     #[serde(default)]
     pub admin: bool,
+}
+
+/// Nuova password scelta da un admin per un altro utente.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResetPasswordRequest {
+    pub password: String,
+    /// Chiude tutte le sessioni aperte dell'utente.
+    #[serde(default)]
+    pub logout: bool,
+}
+
+/// Concede o revoca il ruolo di amministratore del server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetAdminRequest {
+    pub admin: bool,
+}
+
+// ---------- Anteprime dei link e GIF ----------
+
+/// Anteprima di una pagina web (tag Open Graph), mostrata sotto i messaggi con un link.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LinkPreview {
+    /// URL finale, dopo i redirect.
+    pub url: String,
+    pub site_name: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// Immagine (URL assoluto `https`), se la pagina ne dichiara una.
+    pub image: Option<String>,
+}
+
+/// Una GIF di KLIPY: `url` per il messaggio, `preview` (più leggera) per la griglia.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Gif {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+    pub preview: String,
+    pub preview_width: u32,
+    pub preview_height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GifPage {
+    pub gifs: Vec<Gif>,
+    /// Numero (da 1) della pagina successiva, `None` se non ce ne sono altre.
+    pub next: Option<u32>,
 }
 
 // ---------- File di stanza ----------
