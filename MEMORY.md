@@ -4,7 +4,31 @@ Diario delle decisioni, dello stato e delle lezioni apprese. Va **aggiornato a f
 sessione di lavoro** (vedi `AGENTS.md`). Le voci più recenti vanno in cima a ogni sezione;
 le date sono assolute (AAAA-MM-GG).
 
-## Stato attuale (aggiornato 2026-12-08)
+## Stato attuale (aggiornato 2026-12-09)
+
+- **2026-12-09: punti di `TODO.md`**. Solo compilato (clippy pulito su server, nativo,
+  desktop, wasm) e 3 test unitari di `shortcuts.rs`; **niente provato a vista**.
+  - «Esci» bloccato su «Connessione alla chiamata…»: `leave_call` azzera subito lo stato e
+    chiude il media in un task a parte. Motore nativo: il `Cmd::Leave` restava in coda
+    dietro al `Room::connect` appeso; ora `leave()` incrementa `Engine::cancel` (watch,
+    fuori dalla coda) che interrompe la connessione. Timeout di connessione 25 s, con
+    messaggio sulle porte bloccate, sia nativo (`CONNECT_TIMEOUT`) sia in `call.js`, che
+    ora chiude anche la stanza orfana se si è usciti durante il `connect`.
+  - Mobile: immagini/GIF/anteprime/codice in chat larghe al massimo `92cqi - 4.5rem`
+    (`.messages` è un container `inline-size`): le percentuali non vincolano perché la
+    bolla prende la larghezza del contenuto. Vale anche per la chat nel pannello della
+    chiamata.
+  - Scorciatoie personalizzabili: `src/shortcuts.rs` (`GlobalSignal` `SHORTCUTS`, salvate
+    con `persist` in `shortcuts.json`/localStorage, per dispositivo). Il listener JS legge
+    `window.__faxKeys`; in Impostazioni «Modifica» registra il tasto (serve Ctrl/⌘ o Alt,
+    conflitti rifiutati), si può disattivare e ripristinare.
+  - Notifiche di sistema su Linux: la WebKitGTK negava `NotificationPermissionRequest`
+    (non gestita in `webview.rs`); ora è concessa. `requestPermission` anche con callback;
+    si notifica anche con finestra visibile ma senza focus (`foreground()` in `sounds.js`).
+    Da provare: che la notifica compaia davvero (WebKitGTK la manda via D-Bus).
+  - Porte UDP di LiveKit ridotte a 50000-50040 (limite del provider: 40 porte) in
+    `livekit.yaml` e nei compose; `livekit.local.yaml` resta 50000-50100. Va rifatto il
+    deploy della config.
 
 - **2026-12-08: GIF da Giphy a KLIPY**. Backend proxy su `api.klipy.com`
   (`/api/v1/{app_key}/gifs/trending|search`), chiave `KLIPY_API_KEY` (`KLIPY_API_URL` per i
@@ -771,8 +795,10 @@ le date sono assolute (AAAA-MM-GG).
 - [ ] La cronologia della chat filtra per tipo (`m.room.message`, `m.reaction`): nelle stanze
       cifrate gli eventi sono `m.room.encrypted` e la cronologia caricata resta vuota (da
       verificare, è precedente a questa sessione).
-- [ ] Produzione: aprire 7881/tcp e 50000-50100/udp nel firewall del provider e provare
-      una chiamata vera.
+- [ ] Produzione: UDP 50000-50040 aperte (2026-12-09); verificare
+      7881/tcp, rifare il deploy di `livekit.yaml`/compose e provare una chiamata vera.
+- [ ] Provare a vista: Esci durante «Connessione…» con porte bloccate (web e desktop Linux),
+      chat su telefono, registrazione scorciatoie, notifiche di sistema su Linux.
 - [x] Login: homeserver predefinito = origine della pagina sul web, l'host di produzione (`login.rs`)
       altrove (`PROD_HOMESERVER` in `ui/login.rs`, sostituibile con `FAX_DEFAULT_HOMESERVER`
       in compilazione) (2026-12-07/08).

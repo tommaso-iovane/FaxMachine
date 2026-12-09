@@ -23,8 +23,12 @@
     // Le notifiche di sistema vanno chieste al browser al momento dell'attivazione.
     if (next.system && "Notification" in window && Notification.permission !== "granted") {
       try {
-        const res = await Notification.requestPermission();
-        if (res !== "granted") next.system = false;
+        // Le WebKit più vecchie (WebKitGTK) conoscono solo la forma con callback.
+        const res = await new Promise((resolve) => {
+          const r = Notification.requestPermission(resolve);
+          if (r && r.then) r.then(resolve, () => resolve("denied"));
+        });
+        if (res !== "granted" && Notification.permission !== "granted") next.system = false;
       } catch (_) { next.system = false; }
     }
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch (_) {}
@@ -101,11 +105,17 @@
 
   // ---------- notifiche di sistema ----------
 
+  // L'app è davanti all'utente. Sul desktop una finestra coperta da un'altra non è
+  // `hidden` (lo diventa solo se ridotta a icona), quindi conta anche il focus.
+  function foreground() {
+    return !document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus());
+  }
+
   // Mostra una notifica solo se l'app non è in primo piano e l'utente l'ha permessa.
   // Il clic riporta in primo piano la finestra.
   function systemNotify(title, body, tag) {
     if (!prefs().system || !("Notification" in window)) return false;
-    if (Notification.permission !== "granted" || !document.hidden) return false;
+    if (Notification.permission !== "granted" || foreground()) return false;
     try {
       const n = new Notification(title, { body, tag: tag || undefined, silent: true });
       n.onclick = () => { window.focus(); n.close(); };
@@ -116,7 +126,7 @@
   // Un messaggio da segnalare: `kind` è "dm", "mention" o "room". `inView`: la stanza è
   // quella aperta, quindi si avvisa solo se la finestra non è visibile.
   function message(kind, title, body, tag, inView) {
-    if (inView && !document.hidden) return false;
+    if (inView && foreground()) return false;
     const p = prefs();
     const wanted = p.messages === "all" || (p.messages === "direct" && kind !== "room");
     if (!wanted) return false;

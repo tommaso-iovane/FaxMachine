@@ -102,7 +102,19 @@ enum Cmd {
 struct Engine {
     tx: mpsc::UnboundedSender<Cmd>,
     state: watch::Receiver<MediaState>,
+    /// Incrementato da [`leave`] fuori dalla coda dei comandi, così una
+    /// connessione ancora in corso (es. porte chiuse dal firewall) si interrompe
+    /// subito invece di bloccare l'uscita fino al timeout.
+    cancel: watch::Sender<u64>,
 }
+
+/// Messaggio per una connessione che non arriva mai: di solito una rete che
+/// blocca le porte di LiveKit (7881/tcp, UDP del media).
+pub const TIMEOUT_MSG: &str = "il server delle chiamate non risponde. La rete potrebbe bloccare \
+     le porte delle chiamate (es. rete aziendale): prova con un'altra connessione.";
+
+/// Oltre questo tempo una connessione a LiveKit si considera fallita.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 fn engine() -> &'static Engine {
     static E: OnceLock<Engine> = OnceLock::new();
@@ -113,6 +125,7 @@ fn engine() -> &'static Engine {
             ..Default::default()
         });
         let me = tx.clone();
+        let (cancel, cancel_rx) = watch::channel(0u64);
         std::thread::Builder::new()
             .name("fax-call".into())
             .spawn(move || {
@@ -126,13 +139,14 @@ fn engine() -> &'static Engine {
                     Actor {
                         me,
                         state: state_tx,
+                        cancel: cancel_rx,
                         call: None,
                     }
                     .run(rx),
                 );
             })
             .expect("thread delle chiamate");
-        Engine { tx, state }
+        Engine { tx, state, cancel }
     })
 }
 
@@ -166,6 +180,7 @@ pub async fn join(
 }
 
 pub async fn leave() {
+    engine().cancel.send_modify(|g| *g += 1);
     ask(Cmd::Leave).await;
 }
 
@@ -223,6 +238,7 @@ struct Call {
 struct Actor {
     me: mpsc::UnboundedSender<Cmd>,
     state: watch::Sender<MediaState>,
+    cancel: watch::Receiver<u64>,
     call: Option<Call>,
 }
 
@@ -329,9 +345,15 @@ impl Actor {
         let mut opts = RoomOptions::default();
         opts.adaptive_stream = true;
         opts.dynacast = true;
-        let (room, events) = Room::connect(&url, &token, opts)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut cancel = self.cancel.clone();
+        cancel.mark_unchanged();
+        let (room, events) = tokio::select! {
+            r = tokio::time::timeout(CONNECT_TIMEOUT, Room::connect(&url, &token, opts)) => match r {
+                Ok(r) => r.map_err(|e| e.to_string())?,
+                Err(_) => return Err(TIMEOUT_MSG.into()),
+            },
+            _ = cancel.changed() => return Err("connessione annullata".into()),
+        };
         let mut call = Call {
             room,
             events,

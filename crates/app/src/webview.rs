@@ -2,16 +2,18 @@
 //!
 //! WebKitGTK tiene spenti WebRTC e `getUserMedia` di default, e nega ogni
 //! richiesta di permesso che nessuno gestisce: senza questo livekit-client
-//! risponde «LiveKit doesn't seem to be supported on this browser».
+//! risponde «LiveKit doesn't seem to be supported on this browser». Lo stesso vale
+//! per le notifiche: senza un permesso esplicito `Notification.requestPermission()`
+//! risponde sempre `denied`.
 
 use dioxus::desktop::wry::WebViewExtUnix;
 use webkit2gtk::{
-    PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt,
-    glib::prelude::ObjectExt as _,
+    NotificationPermissionRequest, PermissionRequestExt, SettingsExt, UserMediaPermissionRequest,
+    WebViewExt, glib::prelude::ObjectExt as _,
 };
 
-/// Accende WebRTC e i media nella webview e concede microfono, camera e
-/// condivisione schermo. Va chiamata dentro l'app (serve il contesto desktop).
+/// Accende WebRTC e i media nella webview e concede microfono, camera,
+/// condivisione schermo e notifiche di sistema (mostrate da WebKitGTK via D-Bus). Va chiamata dentro l'app (serve il contesto desktop).
 pub fn enable_media() {
     let webview = dioxus::desktop::window().webview.webview();
     if let Some(settings) = WebViewExt::settings(&webview) {
@@ -22,7 +24,9 @@ pub fn enable_media() {
         settings.set_media_playback_requires_user_gesture(false);
     }
     webview.connect_permission_request(|_, request| {
-        if request.is::<UserMediaPermissionRequest>() {
+        if request.is::<UserMediaPermissionRequest>()
+            || request.is::<NotificationPermissionRequest>()
+        {
             request.allow();
             true
         } else {

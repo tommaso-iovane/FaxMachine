@@ -7,6 +7,7 @@ mod notify;
 mod persist;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod rtc;
+mod shortcuts;
 mod store;
 mod thumb;
 mod ui;
