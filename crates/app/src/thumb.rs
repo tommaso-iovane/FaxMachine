@@ -103,3 +103,40 @@ pub async fn attach(api: &Api, room_id: &str, file: &mut ChatFile, bytes: &[u8])
         file.thumb = Some(path);
     }
 }
+
+const SQUARE_JS: &str = r##"
+const b64 = await dioxus.recv();
+const side = await dioxus.recv();
+try {
+  const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const bmp = await createImageBitmap(new Blob([bin]));
+  const s = Math.min(bmp.width, bmp.height);
+  const c = document.createElement("canvas");
+  c.width = side; c.height = side;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, side, side);
+  ctx.drawImage(bmp, (bmp.width - s) / 2, (bmp.height - s) / 2, s, s, 0, 0, side, side);
+  if (bmp.close) bmp.close();
+  const blob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.88));
+  if (!blob) return "";
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  let out = "";
+  for (let i = 0; i < buf.length; i += 0x8000) out += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+  return blob.type + "," + btoa(out);
+} catch (_) {
+  return "";
+}
+"##;
+
+/// Ritaglia al centro un quadrato e lo riduce a `side`×`side` (JPEG), per la foto
+/// profilo. `None` se l'immagine non si decodifica.
+pub async fn square(bytes: &[u8], side: u32) -> Option<(String, Vec<u8>)> {
+    let ev = document::eval(SQUARE_JS);
+    ev.send(B64.encode(bytes)).ok()?;
+    ev.send(side).ok()?;
+    let out: String = ev.join().await.ok()?;
+    let (mime, data) = out.split_once(',')?;
+    let data = B64.decode(data).ok()?;
+    (!data.is_empty()).then(|| (mime.to_string(), data))
+}

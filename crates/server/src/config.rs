@@ -32,6 +32,11 @@ pub struct Config {
     pub livekit_api_url: String,
     pub livekit_api_key: String,
     pub livekit_api_secret: String,
+
+    /// Chiave API (app key) di KLIPY per le GIF in chat; senza, le GIF sono disattivate.
+    pub klipy_api_key: Option<String>,
+    /// Base dell'API di KLIPY (default `https://api.klipy.com`; cambiarla serve solo per i test).
+    pub klipy_api_url: String,
 }
 
 fn var(name: &str) -> anyhow::Result<String> {
@@ -76,6 +81,13 @@ impl Config {
             livekit_url: var("LIVEKIT_URL")?,
             livekit_api_key: var("LIVEKIT_API_KEY")?,
             livekit_api_secret: var("LIVEKIT_API_SECRET")?,
+            klipy_api_key: std::env::var("KLIPY_API_KEY")
+                .ok()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty()),
+            klipy_api_url: var_or("KLIPY_API_URL", "https://api.klipy.com")
+                .trim_end_matches('/')
+                .to_string(),
         })
     }
 }

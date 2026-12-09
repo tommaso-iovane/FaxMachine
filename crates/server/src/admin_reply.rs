@@ -154,11 +154,44 @@ pub fn check_deactivated(body: &str, user_id: &str) -> Result<(), String> {
     }
 }
 
+/// Esito di `users reset-password <mxid> <password>`. Come per la creazione, la risposta
+/// riporta la password: non si copia mai nei messaggi d'errore.
+pub fn check_password_reset(body: &str, user_id: &str) -> Result<(), String> {
+    match classify(body) {
+        Reply::Failed(e) => Err(translate(&e)),
+        Reply::Ok(b) if b.contains("Successfully reset the password") && b.contains(user_id) => {
+            Ok(())
+        }
+        Reply::Ok(_) => Err(format!(
+            "risposta inattesa del server al cambio password di {user_id}"
+        )),
+    }
+}
+
+/// Esito di `users force-demote <mxid> <admin room>`.
+pub fn check_demoted(body: &str, user_id: &str) -> Result<(), String> {
+    match classify(body) {
+        Reply::Failed(e) => Err(translate(&e)),
+        Reply::Ok(b) if b.contains(user_id) && b.contains("demoted") => Ok(()),
+        Reply::Ok(b) => Err(format!("risposta inattesa a force-demote: {b}")),
+    }
+}
+
+/// Esito di `users force-leave-room <mxid> <admin room>`.
+pub fn check_left(body: &str, user_id: &str) -> Result<(), String> {
+    match classify(body) {
+        Reply::Failed(e) => Err(translate(&e)),
+        Reply::Ok(b) if b.contains(user_id) && b.contains("has left") => Ok(()),
+        Reply::Ok(b) => Err(format!("risposta inattesa a force-leave-room: {b}")),
+    }
+}
+
 /// Traduce gli errori noti di Continuwuity; gli altri restano in inglese.
 fn translate(e: &str) -> String {
     let known = [
         ("Username is not available", "il nome utente è già in uso"),
         ("This account does not exist", "l'account non esiste"),
+        ("The provided user does not exist", "l'account non esiste"),
         ("This account is deactivated", "l'account è già disattivato"),
         (
             "Not allowed to deactivate the server service account",
@@ -264,6 +297,32 @@ mod tests {
         assert!(
             check_deactivated("User @q:localhost has been deactivated", "@p:localhost").is_err()
         );
+    }
+
+    #[test]
+    fn reset_password() {
+        let ok = "Successfully reset the password for user @a:localhost: `Segreta12345`\nAll existing sessions have been logged out.";
+        assert!(check_password_reset(ok, "@a:localhost").is_ok());
+        let err = "Command failed with error:\n```\nThe provided user does not exist.\n```";
+        assert_eq!(
+            check_password_reset(err, "@x:localhost").unwrap_err(),
+            "l'account non esiste"
+        );
+        // La password non finisce mai nell'errore.
+        let odd = "Qualcosa con `Segreta12345`";
+        assert!(
+            !check_password_reset(odd, "@a:localhost")
+                .unwrap_err()
+                .contains("Segreta")
+        );
+    }
+
+    #[test]
+    fn revoca_admin() {
+        let d = "User @a:localhost demoted themselves to the room default power level in !r:localhost - $ev";
+        assert!(check_demoted(d, "@a:localhost").is_ok());
+        assert!(check_left("@a:localhost has left !r:localhost.", "@a:localhost").is_ok());
+        assert!(check_left("Command failed with error:\n```\nnope\n```", "@a:localhost").is_err());
     }
 
     #[test]

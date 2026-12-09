@@ -41,7 +41,7 @@ impl History {
 
     fn types(self) -> &'static [&'static str] {
         match self {
-            History::Chat => &["m.room.message"],
+            History::Chat => &["m.room.message", "m.reaction"],
             History::Board => &[shared::BOARD_POST_EVENT_TYPE, BOARD_COMMENT_EVENT_TYPE],
         }
     }
@@ -94,6 +94,16 @@ pub struct Store {
     pub display_name: Signal<Option<String>>,
     /// Tema scuro attivo (specchio di `window.faxTheme`).
     pub dark: Signal<bool>,
+    /// Foto profilo per MXID (`data:` URL; `None` = nessuna foto). Manca la chiave finché
+    /// non è stata chiesta.
+    pub avatars: Signal<HashMap<String, Option<String>>>,
+    /// Foto profilo in download (solo `peek`).
+    avatar_inflight: Signal<HashSet<String>>,
+    /// Anteprime dei link per URL (`None` = la pagina non ne ha o non risponde).
+    pub previews: Signal<HashMap<String, Option<shared::LinkPreview>>>,
+    /// Immagine aperta a tutto schermo.
+    pub viewer: Signal<Option<crate::ui::chat::Viewer>>,
+    preview_inflight: Signal<HashSet<String>>,
     tasks: Signal<Vec<Task>>,
 }
 
@@ -121,6 +131,11 @@ impl Store {
             unread: Signal::new(HashMap::new()),
             display_name: Signal::new(None),
             dark: Signal::new(false),
+            avatars: Signal::new(HashMap::new()),
+            avatar_inflight: Signal::new(HashSet::new()),
+            previews: Signal::new(HashMap::new()),
+            viewer: Signal::new(None),
+            preview_inflight: Signal::new(HashSet::new()),
             tasks: Signal::new(Vec::new()),
         }
     }
@@ -153,6 +168,65 @@ impl Store {
     /// MXID dell'account di servizio del backend, se la sessione col backend è attiva.
     pub fn bot(&self) -> Option<String> {
         self.api.peek().as_ref().and_then(|a| a.service_user_id())
+    }
+
+    /// Foto profilo di un utente: la scarica la prima volta che serve (il componente si
+    /// aggiorna quando arriva). `None` finché non c'è o se l'utente non ne ha una.
+    pub fn avatar(self, user_id: &str) -> Option<String> {
+        if let Some(v) = self.avatars.read().get(user_id) {
+            return v.clone();
+        }
+        let client = self.client.peek().clone()?;
+        let mut inflight = self.avatar_inflight;
+        if !inflight.write().insert(user_id.to_string()) {
+            return None;
+        }
+        let uid = user_id.to_string();
+        let mut avatars = self.avatars;
+        spawn_forever(async move {
+            // Anche un errore (es. 404 di un profilo senza foto) si ricorda come «nessuna
+            // foto»: altrimenti ogni render ripeterebbe la richiesta. Si riprova quando
+            // l'utente cambia profilo (`forget_avatar`) o al prossimo accesso.
+            let url = matrix::avatar_data_url(&client, &uid)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::debug!("foto profilo di {uid}: {e}");
+                    None
+                });
+            avatars.write().insert(uid.clone(), url);
+            inflight.write().remove(&uid);
+        });
+        None
+    }
+
+    /// Dimentica la foto profilo in cache di un utente (ha cambiato profilo).
+    pub fn forget_avatar(self, user_id: &str) {
+        let mut avatars = self.avatars;
+        if avatars.peek().contains_key(user_id) {
+            avatars.write().remove(user_id);
+        }
+    }
+
+    /// Anteprima del link, dalla cache o chiesta al backend la prima volta.
+    pub fn link_preview(self, url: &str) -> Option<shared::LinkPreview> {
+        if let Some(v) = self.previews.read().get(url) {
+            return v.clone();
+        }
+        let api = self.api.peek().clone()?;
+        let mut inflight = self.preview_inflight;
+        if !inflight.write().insert(url.to_string()) {
+            return None;
+        }
+        let u = url.to_string();
+        let mut previews = self.previews;
+        spawn_forever(async move {
+            // Anche un errore si ricorda come «nessuna anteprima»: non si riprova a ogni
+            // render.
+            let p = api.link_preview(&u).await.ok().flatten();
+            previews.write().insert(u.clone(), p);
+            inflight.write().remove(&u);
+        });
+        None
     }
 
     /// La cronologia `kind` della stanza è già in cache?
@@ -430,6 +504,7 @@ impl Store {
                         spawn_forever(crate::verify::incoming(self, user_id, flow_id));
                     }
                     AppEvent::CallNotify(n) => crate::notify::on_call(self, n),
+                    AppEvent::Profile(uid) => self.forget_avatar(&uid),
                     AppEvent::Online(v) => {
                         self.online.set(v);
                         // Tornata la rete: riparte la coda di invio (si ferma sugli errori
@@ -536,6 +611,9 @@ impl Store {
         self.older.set(HashMap::new());
         self.paginating.set(HashSet::new());
         self.media_urls.set(HashMap::new());
+        self.avatars.set(HashMap::new());
+        self.previews.set(HashMap::new());
+        self.viewer.set(None);
         self.online.set(true);
         self.selected.set(None);
         self.display_name.set(None);
@@ -554,6 +632,11 @@ impl Store {
         let mut tl = self.timelines.write();
         for item in items {
             let list = tl.entry(item.room_id.clone()).or_default();
+            // Una cancellazione non si mostra: toglie l'evento (es. una reazione ritirata).
+            if let matrix::ItemKind::Redaction { redacts } = &item.kind {
+                list.retain(|i| i.event_id != *redacts);
+                continue;
+            }
             if item.delivery == Delivery::Sent
                 && let Some(txn) = &item.txn
             {

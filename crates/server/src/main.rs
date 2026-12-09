@@ -5,7 +5,9 @@ mod calls;
 mod config;
 mod error;
 mod files;
+mod gifs;
 mod homeserver;
+mod preview;
 
 use std::sync::Arc;
 
@@ -57,6 +59,13 @@ async fn main() -> anyhow::Result<()> {
             "/admin/users/{user_id}/deactivate",
             post(admin::deactivate_user),
         )
+        .route(
+            "/admin/users/{user_id}/password",
+            post(admin::reset_password),
+        )
+        .route("/admin/users/{user_id}/admin", post(admin::set_admin))
+        .route("/link-preview", get(preview::link_preview))
+        .route("/gifs", get(gifs::search))
         .route(
             "/rooms/{room_id}/files",
             get(files::list).delete(files::delete),

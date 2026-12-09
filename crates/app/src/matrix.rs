@@ -51,6 +51,11 @@ pub const BOARD_COMMENT_EVENT_TYPE: &str = "it.faxmachine.board.comment";
 pub const CHAT_FILE_KEY: &str = "it.faxmachine.file";
 /// Cartella (nei file della stanza) dove finiscono i file condivisi in chat.
 pub const CHAT_FOLDER: &str = "__chat";
+/// Campo custom di `m.room.message` che descrive una GIF (KLIPY).
+pub const CHAT_GIF_KEY: &str = "it.faxmachine.gif";
+/// Tag di stanza (account data dell'utente) delle conversazioni archiviate. Le stanze
+/// fissate in alto usano il tag standard `m.favourite`, così anche Element le vede.
+pub const ARCHIVED_TAG: &str = "it.faxmachine.archived";
 /// Cartella (nei file della stanza) dove finiscono gli allegati dei post della bacheca.
 pub const POSTS_FOLDER: &str = "__posts";
 
@@ -72,6 +77,18 @@ pub struct ChatFile {
     /// Anteprima ridotta (immagini grandi): percorso nella cartella della stanza.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb: Option<String>,
+}
+
+/// GIF inviata in chat: si mostra direttamente dal CDN del fornitore (KLIPY).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatGif {
+    pub url: String,
+    #[serde(default)]
+    pub w: u32,
+    #[serde(default)]
+    pub h: u32,
+    #[serde(default)]
+    pub title: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -140,6 +157,17 @@ pub enum ItemKind {
         /// Menzione di tutta la stanza (`@room`, `m.mentions.room`).
         room_mention: bool,
         file: Option<ChatFile>,
+        #[serde(default)]
+        gif: Option<ChatGif>,
+    },
+    /// Reazione (`m.reaction`, relazione `m.annotation`) a un messaggio.
+    Reaction {
+        target: String,
+        key: String,
+    },
+    /// Cancellazione (`m.room.redaction`) di un evento: non si mostra, toglie il bersaglio.
+    Redaction {
+        redacts: String,
     },
     Post {
         title: String,
@@ -213,6 +241,10 @@ pub struct RoomInfo {
     pub invited: bool,
     /// Messaggio diretto: MXID dell'altra persona (il bot di servizio è escluso).
     pub dm: Option<String>,
+    /// Fissata in cima alla barra laterale (tag `m.favourite`).
+    pub pinned: bool,
+    /// Archiviata: nascosta dagli elenchi principali (tag [`ARCHIVED_TAG`]).
+    pub archived: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -293,6 +325,8 @@ pub enum AppEvent {
     Local(Box<LocalUpdate>),
     /// Un membro ha avviato una chiamata (anche eventi vecchi: la UI scarta i scaduti).
     CallNotify(CallNotify),
+    /// Un utente ha cambiato profilo (nome o foto): l'avatar in cache va ricaricato.
+    Profile(String),
     SyncError(String),
 }
 
@@ -390,6 +424,26 @@ fn parse_event(room_id: &str, raw: &Raw<AnySyncTimelineEvent>) -> Option<Timelin
                 .unwrap_or_default(),
             room_mention: content["m.mentions"]["room"].as_bool().unwrap_or(false),
             file: serde_json::from_value(content[CHAT_FILE_KEY].clone()).ok(),
+            gif: serde_json::from_value::<ChatGif>(content[CHAT_GIF_KEY].clone())
+                .ok()
+                .filter(|g| g.url.starts_with("https://")),
+        },
+        "m.reaction" => {
+            let rel = &content["m.relates_to"];
+            if rel["rel_type"].as_str()? != "m.annotation" {
+                return None;
+            }
+            ItemKind::Reaction {
+                target: rel["event_id"].as_str()?.to_string(),
+                key: rel["key"].as_str()?.to_string(),
+            }
+        }
+        // Dalla v11 delle stanze `redacts` sta nel contenuto, prima era al livello dell'evento.
+        "m.room.redaction" => ItemKind::Redaction {
+            redacts: content["redacts"]
+                .as_str()
+                .or_else(|| v["redacts"].as_str())?
+                .to_string(),
         },
         BOARD_POST_EVENT_TYPE => ItemKind::Post {
             title: content["title"].as_str().unwrap_or_default().to_string(),
@@ -613,10 +667,15 @@ pub async fn run_sync(client: Client, tx: UnboundedSender<AppEvent>) {
             let rid = room.room_id().as_str();
             if let Some(item) = parse_event(rid, &ev) {
                 let _ = tx.unbounded_send(AppEvent::Timeline(Box::new(item)));
-            } else if let Ok(v) = ev.deserialize_as::<Value>()
-                && let Some(n) = parse_call_notify(rid, &v)
-            {
-                let _ = tx.unbounded_send(AppEvent::CallNotify(n));
+            } else if let Ok(v) = ev.deserialize_as::<Value>() {
+                if let Some(n) = parse_call_notify(rid, &v) {
+                    let _ = tx.unbounded_send(AppEvent::CallNotify(n));
+                } else if v["type"] == "m.room.member"
+                    && v["content"]["membership"] == "join"
+                    && let Some(uid) = v["state_key"].as_str()
+                {
+                    let _ = tx.unbounded_send(AppEvent::Profile(uid.to_string()));
+                }
             }
         }
     });
@@ -729,6 +788,8 @@ pub async fn room_list(client: &Client, bot: Option<&str>) -> Vec<RoomInfo> {
         .chain(client.invited_rooms().into_iter().map(|r| (r, true)))
     {
         let (dm, dm_name) = dm_partner(&room, invited, bot).await.unzip();
+        let tags = room.tags().await.ok().flatten().unwrap_or_default();
+        let archived = tags.keys().any(|t| t.as_ref() == ARCHIVED_TAG);
         let name = match dm_name {
             Some(n) => n,
             None => room
@@ -743,6 +804,8 @@ pub async fn room_list(client: &Client, bot: Option<&str>) -> Vec<RoomInfo> {
             topic: room.topic(),
             invited,
             dm,
+            pinned: room.is_favourite(),
+            archived,
         });
     }
     out.sort_by(|a, b| {
@@ -751,6 +814,28 @@ pub async fn room_list(client: &Client, bot: Option<&str>) -> Vec<RoomInfo> {
             .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     out
+}
+
+/// Fissa in alto (`m.favourite`) o archivia una stanza: è un tag dell'utente, quindi vale
+/// su tutti i suoi dispositivi.
+pub async fn set_room_flag(
+    room: &Room,
+    pinned: Option<bool>,
+    archived: Option<bool>,
+) -> anyhow::Result<()> {
+    use matrix_sdk::ruma::events::tag::{TagInfo, TagName};
+    if let Some(p) = pinned {
+        room.set_is_favourite(p, None).await.mx()?;
+    }
+    if let Some(a) = archived {
+        let tag = TagName::from(ARCHIVED_TAG);
+        if a {
+            room.set_tag(tag, TagInfo::new()).await.mx()?;
+        } else {
+            room.remove_tag(tag).await.mx()?;
+        }
+    }
+    Ok(())
 }
 
 /// Se la stanza è un messaggio diretto, restituisce MXID e nome dell'altra persona.
@@ -1074,6 +1159,44 @@ pub async fn send_file(room: &Room, file: &ChatFile) -> anyhow::Result<()> {
     .await
 }
 
+/// Invia una GIF. Per gli altri client Matrix è un messaggio con il link.
+pub async fn send_gif(room: &Room, gif: &ChatGif) -> anyhow::Result<()> {
+    enqueue(
+        room,
+        "m.room.message",
+        &json!({
+            "msgtype": "m.text",
+            "body": gif.url,
+            CHAT_GIF_KEY: gif,
+            "m.mentions": {},
+        }),
+    )
+    .await
+}
+
+/// Aggiunge una reazione (emoji) a un messaggio.
+pub async fn send_reaction(room: &Room, event_id: &str, key: &str) -> anyhow::Result<()> {
+    enqueue(
+        room,
+        "m.reaction",
+        &json!({
+            "m.relates_to": { "rel_type": "m.annotation", "event_id": event_id, "key": key },
+        }),
+    )
+    .await
+}
+
+/// Cancella un proprio evento (es. per togliere una reazione). Un'eco locale non ancora
+/// inviata si toglie dalla coda.
+pub async fn redact(room: &Room, event_id: &str, txn: Option<&str>) -> anyhow::Result<()> {
+    if let Some(local) = event_id.strip_prefix('~') {
+        return cancel_local(room, txn.unwrap_or(local)).await;
+    }
+    let id = matrix_sdk::ruma::EventId::parse(event_id)?;
+    room.redact(&id, None, None).await.mx()?;
+    Ok(())
+}
+
 /// Avvisa i membri della stanza che è iniziata una chiamata (MSC4075). Nei messaggi
 /// diretti il telefono squilla (`ring`), nelle stanze compare solo un avviso.
 pub async fn send_call_notify(room: &Room, ring: bool) -> anyhow::Result<()> {
@@ -1215,6 +1338,82 @@ pub async fn enable_cross_signing(client: &Client, password: &str) -> anyhow::Re
         Err(e) if e.as_uiaa_response().is_some() => anyhow::bail!("password errata"),
         Err(e) => Err(anyhow::anyhow!("{e}")),
     }
+}
+
+/// Foto profilo di un utente come `data:` URL (le immagini dei media Matrix richiedono
+/// l'autenticazione, quindi un `<img src>` non le caricherebbe). Si scarica una miniatura
+/// 96×96, tenuta anche nella cache dei media dell'SDK. `None` se l'utente non ha foto.
+pub async fn avatar_data_url(client: &Client, user_id: &str) -> anyhow::Result<Option<String>> {
+    use matrix_sdk::{
+        media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
+        ruma::{api::client::profile::get_avatar_url, events::room::MediaSource},
+    };
+    let uid = UserId::parse(user_id)?;
+    #[allow(deprecated)] // come in matrix-sdk: il campo singolo regge `{"avatar_url":null}`
+    let res = client
+        .send(get_avatar_url::v3::Request::new(uid))
+        .await
+        .mx()?;
+    let Some(mxc) = res.avatar_url else {
+        return Ok(None);
+    };
+    let media = client.media();
+    let thumb = MediaRequestParameters {
+        source: MediaSource::Plain(mxc.clone()),
+        format: MediaFormat::Thumbnail(MediaThumbnailSettings::new(96u32.into(), 96u32.into())),
+    };
+    let bytes = match media.get_media_content(&thumb, true).await {
+        Ok(b) => b,
+        // Server senza miniature: si usa l'originale (caricato già piccolo).
+        Err(_) => {
+            let file = MediaRequestParameters {
+                source: MediaSource::Plain(mxc),
+                format: MediaFormat::File,
+            };
+            media.get_media_content(&file, true).await.mx()?
+        }
+    };
+    Ok(Some(data_url(&bytes)))
+}
+
+/// `data:` URL di un'immagine, con il tipo riconosciuto dai primi byte.
+pub fn data_url(bytes: &[u8]) -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mime = match bytes {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xff, 0xd8, ..] => "image/jpeg",
+        [b'G', b'I', b'F', ..] => "image/gif",
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => "image/webp",
+        _ => "application/octet-stream",
+    };
+    format!("data:{mime};base64,{}", STANDARD.encode(bytes))
+}
+
+/// Carica e imposta la foto profilo; `None` la toglie.
+pub async fn set_avatar(client: &Client, image: Option<(String, Vec<u8>)>) -> anyhow::Result<()> {
+    let account = client.account();
+    match image {
+        Some((mime, data)) => {
+            let mime: mime::Mime = mime.parse()?;
+            account.upload_avatar(&mime, data).await.mx()?;
+        }
+        None => account.set_avatar_url(None).await.mx()?,
+    }
+    Ok(())
 }
 
 /// Nome visualizzato dell'utente corrente.

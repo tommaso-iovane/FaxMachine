@@ -426,6 +426,45 @@ impl Homeserver {
         Ok(())
     }
 
+    /// Imposta una nuova password; con `logout` chiude anche tutte le sessioni dell'utente.
+    pub async fn reset_password(
+        &self,
+        user_id: &str,
+        password: &str,
+        logout: bool,
+    ) -> ApiResult<()> {
+        let flag = if logout { "--logout " } else { "" };
+        let out = self
+            .admin_command(&format!("users reset-password {flag}{user_id} {password}"))
+            .await?;
+        admin_reply::check_password_reset(&out, user_id).map_err(ApiError::BadRequest)
+    }
+
+    /// Concede o revoca il ruolo di admin del server. Gli admin di Continuwuity sono i
+    /// membri della admin room: la revoca abbassa il livello di potere nella stanza e poi
+    /// ne fa uscire l'utente.
+    pub async fn set_admin(&self, user_id: &str, admin: bool) -> ApiResult<()> {
+        let is_admin = self.is_admin(user_id).await?;
+        if admin == is_admin {
+            return Ok(());
+        }
+        if admin {
+            let out = self
+                .admin_command(&format!("users make-user-admin {user_id}"))
+                .await?;
+            return admin_reply::check_made_admin(&out, user_id).map_err(ApiError::BadRequest);
+        }
+        let room = self.admin_room().await?;
+        let out = self
+            .admin_command(&format!("users force-demote {user_id} {room}"))
+            .await?;
+        admin_reply::check_demoted(&out, user_id).map_err(ApiError::BadRequest)?;
+        let out = self
+            .admin_command(&format!("users force-leave-room {user_id} {room}"))
+            .await?;
+        admin_reply::check_left(&out, user_id).map_err(ApiError::BadRequest)
+    }
+
     // ---------------- auto-join ----------------
 
     /// Loop di sync del bot: accetta gli inviti a stanze provenienti da utenti locali.

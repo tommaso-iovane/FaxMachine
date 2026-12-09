@@ -51,6 +51,11 @@ const THEME_JS: Asset = asset!(
 );
 
 fn main() {
+    // Con la feature `desktop` rustls ha due provider (aws-lc-rs da matrix-sdk, ring da
+    // LiveKit): senza un default esplicito la prima connessione `wss://` di LiveKit va in
+    // panic e uccide il thread delle chiamate («motore delle chiamate non disponibile»).
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     #[cfg(feature = "desktop")]
     dioxus::LaunchBuilder::desktop()
         .with_cfg(desktop_config())

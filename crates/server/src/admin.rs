@@ -4,7 +4,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use shared::{CreateUserRequest, UserSummary};
+use shared::{CreateUserRequest, ResetPasswordRequest, SetAdminRequest, UserSummary};
 
 use crate::{
     SharedState,
@@ -16,7 +16,7 @@ pub async fn list_users(
     State(st): State<SharedState>,
     user: AuthUser,
 ) -> ApiResult<Json<Vec<UserSummary>>> {
-    user.require_admin()?;
+    user.require_admin(&st).await?;
     Ok(Json(st.hs.list_users().await?))
 }
 
@@ -51,23 +51,14 @@ pub async fn create_user(
     user: AuthUser,
     Json(req): Json<CreateUserRequest>,
 ) -> ApiResult<(StatusCode, Json<UserSummary>)> {
-    user.require_admin()?;
+    user.require_admin(&st).await?;
     let localpart = req.username.trim().to_lowercase();
     if !valid_localpart(&localpart) {
         return Err(ApiError::BadRequest(
             "username non valido (a-z 0-9 . _ - = /)".into(),
         ));
     }
-    if req.password.chars().any(char::is_whitespace) {
-        return Err(ApiError::BadRequest(
-            "la password non può contenere spazi".into(),
-        ));
-    }
-    if req.password.len() < 10 {
-        return Err(ApiError::BadRequest(
-            "la password deve avere almeno 10 caratteri".into(),
-        ));
-    }
+    check_password(&req.password)?;
     // Niente controllo preventivo sul profilo: Continuwuity risponde 200 anche per gli
     // utenti inesistenti. Se il nome è preso lo dice `users create` (vedi create_user).
     let user_id = st.hs.user_id(&localpart);
@@ -96,12 +87,78 @@ pub async fn deactivate_user(
     user: AuthUser,
     Path(user_id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    user.require_admin()?;
+    user.require_admin(&st).await?;
     if user_id == user.user_id {
         return Err(ApiError::BadRequest(
             "non puoi disattivare te stesso".into(),
         ));
     }
     st.hs.deactivate_user(&user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Le password passano in un comando `!admin`: niente spazi, e almeno 10 caratteri.
+fn check_password(password: &str) -> ApiResult<()> {
+    if password.chars().any(char::is_whitespace) {
+        return Err(ApiError::BadRequest(
+            "la password non può contenere spazi".into(),
+        ));
+    }
+    if password.chars().count() < 10 {
+        return Err(ApiError::BadRequest(
+            "la password deve avere almeno 10 caratteri".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Solo utenti locali e mai l'account di servizio del backend.
+fn check_target(st: &SharedState, user_id: &str) -> ApiResult<()> {
+    if user_id == st.hs.bot_user_id {
+        return Err(ApiError::BadRequest(
+            "l'account di servizio non si modifica da qui".into(),
+        ));
+    }
+    let local = user_id
+        .strip_prefix('@')
+        .and_then(|u| u.split_once(':'))
+        .is_some_and(|(lp, server)| valid_localpart(lp) && server == st.cfg.server_name);
+    if !local {
+        return Err(ApiError::BadRequest("utente non valido".into()));
+    }
+    Ok(())
+}
+
+pub async fn reset_password(
+    State(st): State<SharedState>,
+    user: AuthUser,
+    Path(user_id): Path<String>,
+    Json(req): Json<ResetPasswordRequest>,
+) -> ApiResult<StatusCode> {
+    user.require_admin(&st).await?;
+    check_target(&st, &user_id)?;
+    check_password(&req.password)?;
+    st.hs
+        .reset_password(&user_id, &req.password, req.logout)
+        .await?;
+    tracing::info!(admin = %user.user_id, target = %user_id, logout = req.logout, "password reimpostata");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn set_admin(
+    State(st): State<SharedState>,
+    user: AuthUser,
+    Path(user_id): Path<String>,
+    Json(req): Json<SetAdminRequest>,
+) -> ApiResult<StatusCode> {
+    user.require_admin(&st).await?;
+    check_target(&st, &user_id)?;
+    if user_id == user.user_id && !req.admin {
+        return Err(ApiError::BadRequest(
+            "non puoi revocare il ruolo di admin a te stesso".into(),
+        ));
+    }
+    st.hs.set_admin(&user_id, req.admin).await?;
+    tracing::info!(admin = %user.user_id, target = %user_id, value = req.admin, "ruolo admin cambiato");
     Ok(StatusCode::NO_CONTENT)
 }

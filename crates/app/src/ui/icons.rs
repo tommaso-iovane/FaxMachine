@@ -158,6 +158,27 @@ fn paths(name: &str) -> &'static str {
         "palette" => {
             r#"<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>"#
         }
+        "smile" => {
+            r#"<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" x2="9.01" y1="9" y2="9"/><line x1="15" x2="15.01" y1="9" y2="9"/>"#
+        }
+        "smile-plus" => {
+            r#"<path d="M22 11v1a10 10 0 1 1-9-10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" x2="9.01" y1="9" y2="9"/><line x1="15" x2="15.01" y1="9" y2="9"/><path d="M16 5h6"/><path d="M19 2v6"/>"#
+        }
+        "pin" => {
+            r#"<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>"#
+        }
+        "archive" => {
+            r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>"#
+        }
+        "external-link" => {
+            r#"<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#
+        }
+        "camera" => {
+            r#"<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>"#
+        }
+        "keyboard" => {
+            r#"<path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/>"#
+        }
         _ => "",
     }
 }
@@ -210,9 +231,21 @@ pub fn Avatar(
 ) -> Element {
     let h = hue(&seed);
     let shape = if square { "square" } else { "" };
+    // Foto profilo degli utenti (il seme è l'MXID); le stanze restano con le iniziali.
+    let photo = if seed.starts_with('@') {
+        try_use_context::<crate::store::Store>().and_then(|s| s.avatar(&seed))
+    } else {
+        None
+    };
     rsx! {
-        span { class: "avatar avatar-{size} {shape}", style: "--h:{h}", title: "{label}",
-            "{initials(&label)}"
+        if let Some(src) = photo {
+            span { class: "avatar avatar-{size} {shape} photo", style: "--h:{h}", title: "{label}",
+                img { src: "{src}", alt: "", draggable: "false" }
+            }
+        } else {
+            span { class: "avatar avatar-{size} {shape}", style: "--h:{h}", title: "{label}",
+                "{initials(&label)}"
+            }
         }
     }
 }

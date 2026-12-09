@@ -326,6 +326,47 @@ pub async fn leave_call(mut store: Store) {
     store.call.write().reset();
 }
 
+/// Scorciatoie da tastiera della chiamata (su macOS vale anche ⌘ al posto di Ctrl).
+pub const SHORTCUT_MIC: &str = "Ctrl+Maiusc+M";
+pub const SHORTCUT_CAM: &str = "Ctrl+Maiusc+E";
+pub const SHORTCUT_LEAVE: &str = "Ctrl+Maiusc+H";
+
+/// Ascolta le scorciatoie della chiamata in tutta l'app, anche mentre si scrive in chat.
+/// Il listener JS intercetta i tasti solo durante una chiamata (`window.__faxInCall`,
+/// aggiornato da [`sync_in_call_flag`]); fuori restano al browser.
+pub async fn listen_shortcuts(store: Store) {
+    let mut ev = document::eval(
+        r#"if (window.__faxShortcuts) window.removeEventListener("keydown", window.__faxShortcuts, true);
+window.__faxShortcuts = (e) => {
+  if (!window.__faxInCall || !(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey || e.repeat) return;
+  const k = { KeyM: "mic", KeyE: "cam", KeyH: "leave" }[e.code];
+  if (!k) return;
+  e.preventDefault();
+  e.stopPropagation();
+  dioxus.send(k);
+};
+window.addEventListener("keydown", window.__faxShortcuts, true);
+await new Promise(() => {});"#,
+    );
+    while let Ok(k) = ev.recv::<String>().await {
+        let (in_call, ready) = {
+            let c = store.call.peek();
+            (c.room_id.is_some(), c.media.status == "connected")
+        };
+        match k.as_str() {
+            "mic" if ready => toggle(store, "toggleMic").await,
+            "cam" if ready => toggle(store, "toggleCam").await,
+            "leave" if in_call => leave_call(store).await,
+            _ => {}
+        }
+    }
+}
+
+/// Dice al listener JS delle scorciatoie se si è in chiamata.
+pub fn sync_in_call_flag(in_call: bool) {
+    document::eval(&format!("window.__faxInCall = {in_call};"));
+}
+
 async fn toggle(store: Store, what: &str) {
     if let Err(e) = backend::toggle(what).await {
         store.set_error(format!("Operazione non riuscita: {e}"));
@@ -533,11 +574,19 @@ fn Ctl(
     state: &'static str,
     #[props(default)] badge: usize,
     #[props(default)] disabled: bool,
+    /// Scorciatoia da tastiera, mostrata nel suggerimento.
+    #[props(default)]
+    shortcut: &'static str,
     onclick: EventHandler<()>,
     children: Element,
 ) -> Element {
+    let title = if shortcut.is_empty() {
+        label.clone()
+    } else {
+        format!("{label} ({shortcut})")
+    };
     rsx! {
-        button { r#type: "button", class: "ctl {state}", title: "{label}", aria_label: "{label}",
+        button { r#type: "button", class: "ctl {state}", title: "{title}", aria_label: "{label}",
             disabled, onclick: move |_| onclick.call(()),
             span { class: "ctl-icon",
                 {children}
@@ -778,12 +827,12 @@ fn CallView(room_id: String) -> Element {
                 div { class: "call-controls",
                     div { class: "ctl-group",
                         Ctl { label: if m.mic { "Silenzia" } else { "Attiva microfono" },
-                            state: pick(m.mic, "", "off"), disabled: !ready,
+                            state: pick(m.mic, "", "off"), disabled: !ready, shortcut: SHORTCUT_MIC,
                             onclick: move |_| { spawn(toggle(store, "toggleMic")); },
                             Icon { name: pick(m.mic, "mic", "mic-off") }
                         }
                         Ctl { label: if m.cam { "Spegni camera" } else { "Accendi camera" },
-                            state: pick(m.cam, "", "off"), disabled: !ready,
+                            state: pick(m.cam, "", "off"), disabled: !ready, shortcut: SHORTCUT_CAM,
                             onclick: move |_| { spawn(toggle(store, "toggleCam")); },
                             Icon { name: pick(m.cam, "video", "video-off") }
                         }
@@ -807,7 +856,7 @@ fn CallView(room_id: String) -> Element {
                             badge: unread, onclick: move |_| set_panel(Panel::Chat),
                             Icon { name: "chat" }
                         }
-                        Ctl { label: "Esci", state: "danger",
+                        Ctl { label: "Esci", state: "danger", shortcut: SHORTCUT_LEAVE,
                             onclick: move |_| { spawn(leave_call(store)); },
                             CallIcon { name: "phone-off" }
                         }
@@ -939,12 +988,12 @@ pub fn CallDock() -> Element {
             }
             div { class: "dock-actions",
                 button { r#type: "button", class: if m.mic { "icon-btn ghost sm" } else { "icon-btn ghost sm off" },
-                    title: if m.mic { "Silenzia" } else { "Attiva microfono" }, disabled: !ready,
+                    title: if m.mic { "Silenzia ({SHORTCUT_MIC})" } else { "Attiva microfono ({SHORTCUT_MIC})" }, disabled: !ready,
                     onclick: move |_| { spawn(toggle(store, "toggleMic")); },
                     Icon { name: pick(m.mic, "mic", "mic-off") }
                 }
                 button { r#type: "button", class: if m.cam { "icon-btn ghost sm" } else { "icon-btn ghost sm off" },
-                    title: if m.cam { "Spegni camera" } else { "Accendi camera" }, disabled: !ready,
+                    title: if m.cam { "Spegni camera ({SHORTCUT_CAM})" } else { "Accendi camera ({SHORTCUT_CAM})" }, disabled: !ready,
                     onclick: move |_| { spawn(toggle(store, "toggleCam")); },
                     Icon { name: pick(m.cam, "video", "video-off") }
                 }
@@ -952,7 +1001,7 @@ pub fn CallDock() -> Element {
                     onclick: move |_| focus_call(store),
                     CallIcon { name: "arrow-up-right" }
                 }
-                button { r#type: "button", class: "icon-btn ghost sm danger", title: "Esci dalla chiamata",
+                button { r#type: "button", class: "icon-btn ghost sm danger", title: "Esci dalla chiamata ({SHORTCUT_LEAVE})",
                     onclick: move |_| { spawn(leave_call(store)); },
                     CallIcon { name: "phone-off" }
                 }
