@@ -124,3 +124,12 @@ pub fn save_recent_emoji(list: &[String]) {
         imp::write("recent-emoji", &json);
     }
 }
+
+/// Scorciatoie da tastiera personalizzate (per dispositivo), JSON di `shortcuts::Shortcuts`.
+pub fn load_shortcuts() -> Option<String> {
+    imp::read("shortcuts")
+}
+
+pub fn save_shortcuts(json: &str) {
+    imp::write("shortcuts", json);
+}

@@ -1124,4 +1124,20 @@ html.dark {
 .shortcut-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .5rem 0; border-top: 1px solid var(--line); font-size: .875rem; }
 .shortcut-row:first-child { border-top: 0; }
 .keys { display: inline-flex; gap: .25rem; }
+.shortcut-edit { display: inline-flex; align-items: center; gap: .375rem; flex-wrap: wrap; justify-content: flex-end; }
 kbd { font-family: var(--mono); font-size: .75rem; padding: .1rem .4rem; border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text-strong); }
+
+/* Chat su schermi stretti (telefono, pannello della chiamata): immagini, GIF, anteprime
+   e blocchi di codice non superano la colonna dei messaggi. Senza questo le larghezze
+   fisse (28rem…) e le righe lunghe del codice allargano la bolla oltre lo schermo, perché
+   la bolla prende la larghezza del contenuto (le percentuali lì non vincolano).
+   `cqi` è la larghezza di `.messages`; 92% è il massimo di `.msg`, 4.5rem avatar e margini.
+   La prima dichiarazione è la riserva per i motori senza `cqi`. */
+.messages { container-type: inline-size; }
+.msg-main { max-width: 100%; }
+.msg .media-frame, .msg .gif-msg, .msg .link-preview, .msg .md .code-block pre, .msg .md table {
+  max-width: calc(100vw - 5rem);
+  max-width: calc(92cqi - 4.5rem);
+}
+.msg .md table { display: block; overflow-x: auto; }
+.msg .attachment audio { width: min(24rem, calc(92cqi - 4.5rem)); }

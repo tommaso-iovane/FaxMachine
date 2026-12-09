@@ -50,7 +50,7 @@ Continuwuity non ha un'API HTTP di amministrazione: si amministra con comandi
 ## Avvio del server (docker compose)
 
 Requisiti DNS: `matrix.<dominio>`, `rtc.<dominio>` e `s3.<dominio>` devono puntare all'host.
-Le porte da aprire sono 80, 443, 8448, 7881/tcp e 50000-50100/udp (media WebRTC).
+Le porte da aprire sono 80, 443, 8448, 7881/tcp e 50000-50040/udp (media WebRTC).
 
 ```bash
 cd deploy
@@ -111,7 +111,7 @@ Proxy host da creare nel proxy esterno (SSL Let's Encrypt, Force SSL, *Websocket
 | host del solo homeserver (opzionale) | `http://fax-continuwuity:8008` |
 
 In NPM conviene alzare il limite del body per gli upload (tab *Advanced*:
-`client_max_body_size 0;`). Le porte 7881/tcp e 50000-50100/udp restano pubblicate
+`client_max_body_size 0;`). Le porte 7881/tcp e 50000-50040/udp restano pubblicate
 direttamente dall'host.
 
 Su una VM piccola conviene compilare le immagini altrove e caricarle (la build web con

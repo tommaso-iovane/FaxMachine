@@ -381,11 +381,29 @@
       .on(E.Reconnected, guard(() => { status = "connected"; changed(); }))
       .on(E.MediaDevicesError, guard((e) => console.warn("faxCall: dispositivi", e)))
       .on(E.Disconnected, guard(() => { cleanup(); }));
+    // Se la rete blocca le porte di LiveKit la connessione può restare appesa a
+    // lungo: dopo 25 s si rinuncia con un messaggio chiaro.
+    let timer;
     try {
-      await r.connect(url, token);
+      await Promise.race([
+        r.connect(url, token),
+        new Promise((_, rej) => {
+          timer = setTimeout(() => rej(new Error(
+            "il server delle chiamate non risponde. La rete potrebbe bloccare le porte delle " +
+            "chiamate (es. rete aziendale): prova con un'altra connessione.")), 25000);
+        }),
+      ]);
     } catch (e) {
       if (room === r) { room = null; status = "idle"; }
+      r.disconnect().catch(() => {});
       throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+    // Uscito (o entrato altrove) mentre si connetteva: la stanza è orfana.
+    if (room !== r) {
+      r.disconnect().catch(() => {});
+      throw new Error("connessione annullata");
     }
     status = "connected";
     let warning = null;

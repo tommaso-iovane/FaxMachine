@@ -312,30 +312,104 @@ async fn load_devices(ask: bool) -> Result<MediaDevices, String> {
     Ok(d)
 }
 
-/// Scorciatoie da tastiera disponibili durante una chiamata.
+/// Scorciatoie da tastiera della chiamata, modificabili (salvate per dispositivo).
 #[component]
 fn ShortcutsCard() -> Element {
-    use crate::ui::call::{SHORTCUT_CAM, SHORTCUT_LEAVE, SHORTCUT_MIC};
-    let rows = [
-        ("Silenzia / attiva il microfono", SHORTCUT_MIC),
-        ("Accendi / spegni la camera", SHORTCUT_CAM),
-        ("Esci dalla chiamata", SHORTCUT_LEAVE),
-    ];
+    use crate::shortcuts::{self, Action, SHORTCUTS, Shortcuts};
+    let keys = SHORTCUTS.read().clone();
+    // Azione di cui si sta registrando la nuova combinazione.
+    let mut recording = use_signal(|| None::<Action>);
+    let mut error = use_signal(|| None::<String>);
+    use_drop(move || {
+        if recording.peek().is_some() {
+            shortcuts::cancel_record();
+        }
+    });
+
+    let mut start = move |a: Action| {
+        if recording.peek().is_some() {
+            shortcuts::cancel_record();
+        }
+        recording.set(Some(a));
+        error.set(None);
+        spawn(async move {
+            let res = shortcuts::record().await;
+            // Un'altra registrazione ha preso il posto di questa.
+            if *recording.peek() != Some(a) {
+                return;
+            }
+            recording.set(None);
+            match res {
+                Ok(Some(c)) => {
+                    let mut s = SHORTCUTS.peek().clone();
+                    if let Some(other) = s.conflict(a, &c) {
+                        error.set(Some(format!(
+                            "{} è già usata per «{}».",
+                            c.label(),
+                            other.label()
+                        )));
+                        return;
+                    }
+                    s.set(a, Some(c));
+                    shortcuts::save(s);
+                }
+                Ok(None) => {}
+                Err(e) => error.set(Some(e)),
+            }
+        });
+    };
+
     rsx! {
         div { class: "card",
             div { class: "card-head",
                 h3 { Icon { name: "keyboard" } " Scorciatoie da tastiera" }
-                p { class: "muted", "Valgono in tutta l'app mentre sei in chiamata. Su macOS puoi usare ⌘ al posto di Ctrl." }
+                p { class: "muted", "Valgono in tutta l'app mentre sei in chiamata. Su macOS puoi usare ⌘ al posto di Ctrl. Le modifiche restano su questo dispositivo." }
             }
             div { class: "shortcut-list",
-                for (what , keys) in rows {
-                    div { key: "{keys}", class: "shortcut-row",
-                        span { "{what}" }
-                        span { class: "keys",
-                            for k in keys.split('+') {
-                                kbd { key: "{k}", "{k}" }
+                for a in Action::ALL {
+                    div { key: "{a.id()}", class: "shortcut-row",
+                        span { "{a.label()}" }
+                        span { class: "shortcut-edit",
+                            if *recording.read() == Some(a) {
+                                span { class: "muted small", "Premi la combinazione… (Esc per annullare)" }
+                            } else if let Some(c) = keys.get(a) {
+                                span { class: "keys",
+                                    for k in c.keys() {
+                                        kbd { key: "{k}", "{k}" }
+                                    }
+                                }
+                            } else {
+                                span { class: "muted small", "Disattivata" }
+                            }
+                            button { r#type: "button", class: "btn ghost sm",
+                                onclick: move |_| start(a),
+                                "Modifica"
+                            }
+                            if keys.get(a).is_some() {
+                                button { r#type: "button", class: "btn ghost sm", title: "Disattiva la scorciatoia",
+                                    onclick: move |_| {
+                                        let mut s = SHORTCUTS.peek().clone();
+                                        s.set(a, None);
+                                        shortcuts::save(s);
+                                    },
+                                    Icon { name: "x" }
+                                }
                             }
                         }
+                    }
+                }
+            }
+            if let Some(e) = error() {
+                p { class: "error small", role: "alert", "{e}" }
+            }
+            if keys != Shortcuts::default() {
+                div {
+                    button { r#type: "button", class: "btn sm",
+                        onclick: move |_| {
+                            error.set(None);
+                            shortcuts::save(Shortcuts::default());
+                        },
+                        "Ripristina predefinite"
                     }
                 }
             }

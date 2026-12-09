@@ -43,7 +43,7 @@
 	reverse_proxy continuwuity:8008
 }
 
-# SFU LiveKit (segnalazione websocket). Il media passa da 7881/tcp e 50000-50100/udp.
+# SFU LiveKit (segnalazione websocket). Il media passa da 7881/tcp e 50000-50040/udp.
 {$RTC_HOST} {
 	reverse_proxy livekit:7880
 }

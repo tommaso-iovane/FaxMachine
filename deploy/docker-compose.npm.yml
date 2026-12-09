@@ -47,7 +47,7 @@ services:
       LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
     ports:
       - "7881:7881/tcp"
-      - "50000-50100:50000-50100/udp"
+      - "50000-50040:50000-50040/udp"
     networks: [default, proxy]
 
   s3:
