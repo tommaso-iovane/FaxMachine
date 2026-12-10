@@ -90,6 +90,43 @@ fn first_link(body: &str) -> Option<String> {
     None
 }
 
+/// Anteprima di una riga di un messaggio, per la citazione delle risposte.
+fn reply_snippet(kind: &ItemKind) -> String {
+    let ItemKind::Message {
+        body, file, gif, ..
+    } = kind
+    else {
+        return String::new();
+    };
+    if let Some(f) = file {
+        return format!("📎 {}", f.name);
+    }
+    if gif.is_some() {
+        return "GIF".into();
+    }
+    let line = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut out: String = line.chars().take(120).collect();
+    if line.chars().count() > 120 || body.lines().filter(|l| !l.trim().is_empty()).count() > 1 {
+        out.push('…');
+    }
+    out
+}
+
+/// Scorre fino al messaggio citato e lo evidenzia per un attimo.
+fn jump_to(event_id: &str) {
+    let id = serde_json::to_string(event_id).unwrap_or_default();
+    document::eval(&format!(
+        r#"const el = document.querySelector('[data-event="' + CSS.escape({id}) + '"]');
+if (el) {{
+  el.scrollIntoView({{ block: "center", behavior: "smooth" }});
+  el.classList.remove("flash");
+  void el.offsetWidth;
+  el.classList.add("flash");
+  setTimeout(() => el.classList.remove("flash"), 1600);
+}}"#
+    ));
+}
+
 /// Reazioni con la stessa emoji a un messaggio.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReactionGroup {
@@ -257,6 +294,8 @@ pub fn Chat(room_id: String) -> Element {
     let mut dragging = use_signal(|| false);
     let mut popover = use_signal(|| Popover::None);
     let mut viewer = store.viewer;
+    // Messaggio a cui si sta rispondendo.
+    let mut reply = use_signal(|| None::<TimelineItem>);
 
     // Cronologia: se è già in cache (precaricata) si vede subito; si scarica solo se manca
     // o se la sync ha saltato eventi. `spawn_forever`: cambiare stanza a metà non deve
@@ -373,12 +412,20 @@ pub fn Chat(room_id: String) -> Element {
         draft.set(String::new());
         let rid = send_rid.clone();
         let list = members.read().clone().flatten().unwrap_or_default();
+        let to = reply.take();
         spawn(async move {
             if let Some(room) = store.report(matrix::room(&store.client(), &rid)) {
-                let sent = store.report(matrix::send_text(&room, &text, &list, can_room).await);
-                // Invio fallito (rete assente): il testo torna nel composer, non si perde.
+                let target = to
+                    .as_ref()
+                    .map(|m| (m.event_id.as_str(), m.sender.as_str()));
+                let sent =
+                    store.report(matrix::send_text(&room, &text, &list, can_room, target).await);
+                // Invio fallito (rete assente): testo e risposta tornano nel composer.
                 if sent.is_none() && draft.peek().trim().is_empty() {
                     draft.set(text);
+                    if reply.peek().is_none() {
+                        reply.set(to);
+                    }
                 }
             }
         });
@@ -452,6 +499,7 @@ pub fn Chat(room_id: String) -> Element {
                 sel.set(0);
             }
             Key::Escape if n > 0 => closed.set(true),
+            Key::Escape if reply.peek().is_some() => reply.set(None),
             Key::Enter if !e.modifiers().shift() => {
                 e.prevent_default();
                 send.call(());
@@ -486,6 +534,11 @@ pub fn Chat(room_id: String) -> Element {
         toggle_reaction(store, react_rid.clone(), target, key, mine);
     };
 
+    // Messaggi citati dalle risposte, cercati tra quelli caricati.
+    let by_id: HashMap<String, TimelineItem> = messages
+        .iter()
+        .map(|m| (m.event_id.clone(), m.clone()))
+        .collect();
     let rows_empty = rows.is_empty();
     let pop = popover();
     rsx! {
@@ -517,12 +570,13 @@ pub fn Chat(room_id: String) -> Element {
                     }
                 }
                 for (m , head , day) in rows.into_iter().rev() {
-                    if let ItemKind::Message { body, mentions, room_mention, file, gif } = &m.kind {
+                    if let ItemKind::Message { body, mentions, room_mention, file, gif, reply_to } = &m.kind {
                         div {
                             // Il transaction id resta uguale tra eco locale ed evento vero:
                             // la riga non si ricrea quando il messaggio viene confermato.
                             key: "{m.txn.as_deref().unwrap_or(&m.event_id)}",
                             class: if head { "msg-row head" } else { "msg-row" },
+                            "data-event": "{m.event_id}",
                             if let Some(d) = day {
                                 div { class: "day-divider",
                                     span { "{d}" }
@@ -555,6 +609,24 @@ pub fn Chat(room_id: String) -> Element {
                                                 strong { "{short_name(&m.sender)}" }
                                             }
                                             span { "{format_ts(m.ts)}" }
+                                        }
+                                    }
+                                    if let Some(rid) = reply_to {
+                                        if let Some(orig) = by_id.get(rid) {
+                                            button { r#type: "button", class: "reply-quote", title: "Vai al messaggio",
+                                                onclick: {
+                                                    let rid = rid.clone();
+                                                    move |_| jump_to(&rid)
+                                                },
+                                                Icon { name: "reply" }
+                                                strong { "{short_name(&orig.sender)}" }
+                                                span { "{reply_snippet(&orig.kind)}" }
+                                            }
+                                        } else {
+                                            div { class: "reply-quote missing",
+                                                Icon { name: "reply" }
+                                                span { "Risposta a un messaggio non caricato" }
+                                            }
                                         }
                                     }
                                     if let Some(f) = file {
@@ -623,6 +695,16 @@ pub fn Chat(room_id: String) -> Element {
                                 // Barra al passaggio del mouse: reazioni rapide e selettore.
                                 if m.delivery == matrix::Delivery::Sent && !m.event_id.starts_with('~') {
                                     div { class: "msg-actions",
+                                        button { r#type: "button", class: "msg-action", title: "Rispondi",
+                                            onclick: {
+                                                let m = m.clone();
+                                                move |_| {
+                                                    reply.set(Some(m.clone()));
+                                                    document::eval(&format!("document.getElementById('{INPUT_ID}')?.focus()"));
+                                                }
+                                            },
+                                            Icon { name: "reply" }
+                                        }
                                         for q in QUICK_REACTIONS {
                                             button { key: "{q}", r#type: "button", class: "msg-action emoji", title: "Reagisci con {q}",
                                                 onclick: {
@@ -739,6 +821,20 @@ pub fn Chat(room_id: String) -> Element {
                                 span { class: "sugg-emoji", "{em}" }
                                 strong { ":{code}:" }
                             }
+                        }
+                    }
+                }
+                if let Some(r) = reply() {
+                    div { class: "reply-bar",
+                        Icon { name: "reply" }
+                        span { class: "reply-bar-text",
+                            "Rispondi a "
+                            strong { if r.sender == me { "te stesso" } else { "{short_name(&r.sender)}" } }
+                            span { class: "muted", " · {reply_snippet(&r.kind)}" }
+                        }
+                        button { r#type: "button", class: "icon-btn ghost sm", title: "Annulla risposta (Esc)",
+                            onclick: move |_| reply.set(None),
+                            Icon { name: "x" }
                         }
                     }
                 }

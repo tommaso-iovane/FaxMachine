@@ -38,6 +38,67 @@ pub fn Toast() -> Element {
     }
 }
 
+/// Copia `text` negli appunti. `navigator.clipboard` manca fuori dai contesti sicuri
+/// (e in alcune webview): in quel caso si passa da una textarea e `execCommand`.
+pub async fn copy_text(text: &str) -> bool {
+    let t = serde_json::to_string(text).unwrap_or_default();
+    let code = format!(
+        r#"const t = {t};
+try {{ await navigator.clipboard.writeText(t); return true; }} catch (_) {{}}
+const ta = document.createElement("textarea");
+ta.value = t; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+document.body.appendChild(ta); ta.select();
+let ok = false;
+try {{ ok = document.execCommand("copy"); }} catch (_) {{}}
+ta.remove();
+return ok;"#
+    );
+    document::eval(&code)
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Pulsante «copia»: copia `text` e mostra «Copiato» per un paio di secondi.
+#[component]
+pub fn CopyButton(
+    text: String,
+    #[props(default = "Copia".to_string())] label: String,
+    /// Mostra anche l'etichetta accanto all'icona.
+    #[props(default)]
+    show_label: bool,
+) -> Element {
+    let store = use_context::<Store>();
+    let mut done = use_signal(|| false);
+    let title = label.clone();
+    let icon = if done() { "check" } else { "copy" };
+    let text_label = if done() {
+        "Copiato".to_string()
+    } else {
+        label.clone()
+    };
+    rsx! {
+        button { r#type: "button", class: if done() { "copy-btn btn ghost sm done" } else { "copy-btn btn ghost sm" },
+            title: "{title}", aria_label: "{title}",
+            onclick: move |_| {
+                let text = text.clone();
+                spawn(async move {
+                    if copy_text(&text).await {
+                        done.set(true);
+                        crate::ui::call::sleep_ms(1800).await;
+                        done.set(false);
+                    } else {
+                        store.set_error("Impossibile copiare negli appunti.");
+                    }
+                });
+            },
+            Icon { name: icon }
+            if show_label { span { "{text_label}" } }
+        }
+    }
+}
+
 /// Stato vuoto con icona, titolo e testo, con eventuale azione come figlio.
 #[component]
 pub fn EmptyState(

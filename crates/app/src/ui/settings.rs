@@ -6,7 +6,7 @@ use crate::{
     matrix,
     store::Store,
     ui::{
-        format_day, format_ts,
+        CopyButton, format_day, format_ts,
         icons::{Avatar, Icon},
         short_name,
     },
@@ -153,7 +153,10 @@ fn ProfileCard() -> Element {
                 }
                 div { class: "list-meta",
                     strong { "{preview}" }
-                    span { "{me}" }
+                    span { class: "handle-row",
+                        span { "{me}" }
+                        CopyButton { text: me.clone(), label: "Copia il tuo ID" }
+                    }
                     div { class: "row",
                         label { class: "link-btn", r#for: "avatar-file", "Cambia foto" }
                         if has_photo {
@@ -173,7 +176,11 @@ fn ProfileCard() -> Element {
             }
             div { class: "field",
                 label { r#for: "sm", "ID Matrix" }
-                input { id: "sm", class: "input", value: "{me}", readonly: true }
+                div { class: "input-with-btn",
+                    input { id: "sm", class: "input", value: "{me}", readonly: true }
+                    CopyButton { text: me.clone(), label: "Copia", show_label: true }
+                }
+                span { class: "hint", "Condividilo per farti trovare: serve per i messaggi diretti e gli inviti." }
             }
             div { class: "card-foot",
                 if saved() { Saved { text: "Profilo aggiornato" } }
@@ -761,6 +768,17 @@ fn NotificationsCard() -> Element {
     }
 }
 
+/// Desktop Linux: la camera la cattura il motore nativo (`rtc`), che applica anche gli
+/// effetti; altrove li applica `assets/effects.js` nella pagina.
+const NATIVE_FX: bool = cfg!(all(feature = "desktop", target_os = "linux"));
+
+fn fx_preview_stop() {
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    crate::rtc::preview_off();
+    #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+    document::eval("window.__faxFxStop && (window.__faxFxStop(), window.__faxFxStop = null)");
+}
+
 /// Effetti della webcam (sfondo sfocato o immagine) con anteprima dal vivo.
 #[component]
 fn WebcamEffects(
@@ -773,7 +791,12 @@ fn WebcamEffects(
     let mut previewing = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut supported = use_signal(|| true);
+    // Desktop Linux: URL del flusso MJPEG dell'anteprima nativa.
+    let mut native_url = use_signal(|| None::<String>);
     use_hook(move || {
+        if NATIVE_FX {
+            return;
+        }
         spawn(async move {
             if let Ok(v) =
                 crate::ui::call::js("return !!(window.faxEffects && window.faxEffects.supported())")
@@ -783,14 +806,29 @@ fn WebcamEffects(
             }
         });
     });
-    use_drop(|| {
-        document::eval("window.__faxFxStop && (window.__faxFxStop(), window.__faxFxStop = null)");
-    });
+    use_drop(fx_preview_stop);
 
     // (Ri)avvia l'anteprima con l'effetto indicato.
     let start = move |effect: String, image: String, device: String| {
         spawn(async move {
             busy.set(true);
+            #[cfg(all(feature = "desktop", target_os = "linux"))]
+            {
+                crate::rtc::set_effect(&effect, &image);
+                match crate::rtc::preview(Some(device)).await {
+                    Ok(url) => {
+                        native_url.set(url);
+                        previewing.set(true);
+                    }
+                    Err(e) => {
+                        previewing.set(false);
+                        store.set_error(format!("Anteprima della webcam non riuscita: {e}"));
+                    }
+                }
+                busy.set(false);
+                return;
+            }
+            #[allow(unreachable_code)]
             let code = format!(
                 "if (window.__faxFxStop) {{ window.__faxFxStop(); window.__faxFxStop = null; }}\
                  const v = document.getElementById('fx-preview');\
@@ -812,17 +850,11 @@ fn WebcamEffects(
         });
     };
     let mut stop = move || {
-        document::eval("window.__faxFxStop && (window.__faxFxStop(), window.__faxFxStop = null)");
+        fx_preview_stop();
+        native_url.set(None);
         previewing.set(false);
     };
 
-    // Native Linux: la camera la cattura il motore Rust, gli effetti sono solo nel browser.
-    if cfg!(all(feature = "desktop", target_os = "linux")) {
-        return rsx! {
-            h4 { class: "settings-sub", "Effetti della webcam" }
-            span { class: "hint", "Sfondo sfocato e immagine di sfondo non sono ancora disponibili nell'app desktop per Linux." }
-        };
-    }
     if !supported() {
         return rsx! {
             h4 { class: "settings-sub", "Effetti della webcam" }
@@ -897,8 +929,14 @@ fn WebcamEffects(
             }
         }
         div { class: "fx-preview-wrap",
-            video { id: "fx-preview", class: if previewing() { "fx-preview on" } else { "fx-preview" },
-                autoplay: true, muted: true, playsinline: true }
+            if NATIVE_FX {
+                if let Some(url) = native_url() {
+                    img { class: "fx-preview on", src: "{url}", alt: "Anteprima della webcam" }
+                }
+            } else {
+                video { id: "fx-preview", class: if previewing() { "fx-preview on" } else { "fx-preview" },
+                    autoplay: true, muted: true, playsinline: true }
+            }
             if !previewing() {
                 span { class: "fx-preview-empty muted small", "Anteprima spenta" }
             }
@@ -916,7 +954,9 @@ fn WebcamEffects(
                     "Anteprima"
                 }
             }
-            span { class: "hint", "Il primo avvio scarica il modello (circa 9 MB)." }
+            if !NATIVE_FX {
+                span { class: "hint", "Il primo avvio scarica il modello (circa 9 MB)." }
+            }
         }
     }
 }

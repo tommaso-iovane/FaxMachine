@@ -3,7 +3,9 @@
 //! Si preferisce MJPEG a 1280×720 (le webcam USB danno 30 fps solo così); in
 //! alternativa YUYV a 640×480. I fotogrammi vanno al `NativeVideoSource` della
 //! traccia e, per l'anteprima locale, allo slot video: con MJPEG il JPEG della
-//! camera si passa così com'è, senza ricodificarlo.
+//! camera si passa così com'è, senza ricodificarlo. Con un effetto attivo
+//! ([`effects`](super::effects)) l'anteprima si ricodifica sempre, così mostra lo
+//! sfondo elaborato.
 
 use std::{
     sync::{
@@ -22,7 +24,10 @@ use v4l::{
     Device, FourCC, buffer::Type, io::traits::CaptureStream, prelude::MmapStream, video::Capture,
 };
 
-use super::video::{self, Slot};
+use super::{
+    effects,
+    video::{self, Slot},
+};
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct CameraInfo {
@@ -101,11 +106,12 @@ impl Camera {
         Ok((dev, fmt.width, fmt.height, fmt.fourcc.repr))
     }
 
-    /// Avvia la cattura in un thread dedicato.
+    /// Avvia la cattura in un thread dedicato. Senza `source` (anteprima delle
+    /// impostazioni) i fotogrammi vanno solo allo slot.
     pub fn start(
         dev: Device,
         (w, h, fourcc): (u32, u32, [u8; 4]),
-        source: NativeVideoSource,
+        source: Option<NativeVideoSource>,
         preview: Arc<Slot>,
     ) -> Camera {
         let stop = Arc::new(AtomicBool::new(false));
@@ -119,6 +125,22 @@ impl Camera {
             })
             .ok();
         Camera { stop, thread }
+    }
+}
+
+impl Camera {
+    /// Ferma la cattura e aspetta (al massimo `max`) che il dispositivo sia rilasciato,
+    /// così si può riaprire subito.
+    pub fn stop_wait(mut self, max: Duration) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = t.join();
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(max);
+        }
     }
 }
 
@@ -138,7 +160,7 @@ fn run(
     w: u32,
     h: u32,
     fourcc: [u8; 4],
-    source: NativeVideoSource,
+    source: Option<NativeVideoSource>,
     preview: Arc<Slot>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -146,12 +168,19 @@ fn run(
         MmapStream::with_buffers(&dev, Type::VideoCapture, 4).map_err(|e| e.to_string())?;
     let stride = dev.format().map(|f| f.stride).unwrap_or(w * 2).max(w * 2);
     let mut last_preview = Instant::now() - Duration::from_secs(1);
+    let mut effects = effects::Processor::default();
     while !stop.load(Ordering::Relaxed) {
         let (data, meta) = stream.next().map_err(|e| e.to_string())?;
         let used = (meta.bytesused as usize).min(data.len());
         let data = &data[..used];
-        let show = preview.wanted() && last_preview.elapsed() >= Duration::from_millis(60);
-        let i420 = if &fourcc == MJPG {
+        // Anteprima a ~15 fps: basta per vedersi e costa la metà alla webview.
+        let show = preview.wanted() && last_preview.elapsed() >= Duration::from_millis(66);
+        let fx = effects.active();
+        // Il JPEG della camera si passa così com'è solo se il riquadro è grande quanto
+        // lui e non c'è un effetto; altrimenti si ricodifica alla misura del riquadro.
+        let want = preview.want();
+        let raw_ok = &fourcc == MJPG && !fx && (want == 0 || want * 4 >= w * 3);
+        let mut i420 = if &fourcc == MJPG {
             let mut dec =
                 zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(data));
             dec.set_options(
@@ -162,21 +191,24 @@ fn run(
             let Some((dw, dh)) = dec.dimensions() else {
                 continue;
             };
-            if show {
+            if show && raw_ok {
                 preview.push(data.to_vec());
                 last_preview = Instant::now();
             }
             video::rgba_to_i420(&rgba, dw as u32, dh as u32)
         } else {
-            let mut buf = video::yuyv_to_i420(data, stride, w, h);
-            if show {
-                if let Some(j) = video::encode_i420(&mut buf, 1280) {
-                    preview.push(j);
-                }
-                last_preview = Instant::now();
-            }
-            buf
+            video::yuyv_to_i420(data, stride, w, h)
         };
+        if fx {
+            effects.apply(&mut i420);
+        }
+        if show && !raw_ok {
+            if let Some(j) = video::encode_i420(&mut i420, preview.width(1280)) {
+                preview.push(j);
+            }
+            last_preview = Instant::now();
+        }
+        let Some(source) = &source else { continue };
         let frame = VideoFrame {
             rotation: VideoRotation::VideoRotation0,
             timestamp_us: 0,

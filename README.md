@@ -201,6 +201,12 @@ il sito web viene copiato anche in `deploy/web/`. Le piattaforme che l'host non 
 compilare (mac/ios fuori da macOS, Windows senza mingw + makensis, Android senza
 SDK/NDK) vengono saltate con il motivo.
 
+L'APK Android contiene le ABI `arm64-v8a` (telefoni) e `x86_64` (emulatore) e l'icona
+del logo (niente `armeabi-v7a`: dioxus 0.7 non supporta Android a 32 bit); per restringerle:
+`ANDROID_TARGETS="aarch64-linux-android" scripts/build.sh android`. Senza una firma in
+`[bundle.android]` l'APK è firmato con la chiave di debug: si installa, ma non va sul
+Play Store.
+
 Dipendenze per Linux desktop: `libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libssl-dev
 libclang-dev` (`libclang` serve ai binding V4L2 della camera), oltre ai plugin GStreamer per
 audio e video in chat. La libwebrtc delle chiamate la scarica già compilata `webrtc-sys`.

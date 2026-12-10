@@ -4,7 +4,7 @@
 //! nella webview non può funzionare. Qui il media passa dal SDK Rust di LiveKit:
 //!
 //! - microfono e casse: `PlatformAudio` (PulseAudio/ALSA, con cancellazione dell'eco);
-//! - camera: V4L2 ([`camera`]);
+//! - camera: V4L2 ([`camera`]), con sfondo sfocato o sostituito ([`effects`]);
 //! - condivisione schermo: portale xdg + PipeWire ([`screen`]);
 //! - video verso la webview: flussi MJPEG da `127.0.0.1` ([`video`]).
 //!
@@ -13,6 +13,7 @@
 //! web, così la UI della chiamata è la stessa.
 
 mod camera;
+mod effects;
 mod screen;
 mod video;
 
@@ -29,7 +30,9 @@ use livekit::{
     AudioProcessingOptions, PlatformAudio,
     options::{DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoding, screenshare},
     prelude::*,
+    track::VideoQuality,
     webrtc::{
+        audio_stream::native::NativeAudioStream,
         video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource},
         video_stream::native::NativeVideoStream,
     },
@@ -51,6 +54,10 @@ pub struct Prefs {
     pub auto_gain_control: bool,
     /// Condivisione schermo: `motion` (fluida, 30 fps) o `detail` (testo nitido, 15 fps).
     pub screen_mode: String,
+    /// Effetto della webcam: `none`, `blur` o `image`.
+    pub bg_effect: String,
+    /// Immagine di sfondo (data URL JPEG già ridotto da `faxEffects.shrinkImage`).
+    pub bg_image: String,
 }
 
 impl Prefs {
@@ -70,6 +77,8 @@ impl Default for Prefs {
             noise_suppression: true,
             auto_gain_control: true,
             screen_mode: "motion".into(),
+            bg_effect: String::new(),
+            bg_image: String::new(),
         }
     }
 }
@@ -97,6 +106,13 @@ enum Cmd {
     Devices(oneshot::Sender<serde_json::Value>),
     /// La condivisione schermo `id` è finita da sola.
     ScreenEnded(u64),
+    /// Rilevamento locale della voce di un partecipante remoto (identità, parla).
+    Speaking(String, bool),
+    /// Anteprima della camera fuori chiamata (`Some(dispositivo)`) o spegnimento.
+    Preview(
+        Option<String>,
+        oneshot::Sender<Result<Option<String>, String>>,
+    ),
 }
 
 struct Engine {
@@ -141,6 +157,7 @@ fn engine() -> &'static Engine {
                         state: state_tx,
                         cancel: cancel_rx,
                         call: None,
+                        preview: None,
                     }
                     .run(rx),
                 );
@@ -167,6 +184,7 @@ pub async fn join(
     cam: bool,
     prefs: Prefs,
 ) -> Result<Option<String>, String> {
+    effects::set(&prefs.bg_effect, &prefs.bg_image);
     ask(|reply| Cmd::Join {
         url,
         token,
@@ -191,7 +209,28 @@ pub async fn toggle(what: Toggle) -> Result<bool, String> {
 }
 
 pub fn set_prefs(p: Prefs) {
+    effects::set(&p.bg_effect, &p.bg_image);
     let _ = engine().tx.send(Cmd::Prefs(p));
+}
+
+/// Effetto della webcam da applicare subito (anteprima delle impostazioni).
+pub fn set_effect(effect: &str, image: &str) {
+    effects::set(effect, image);
+}
+
+/// Accende l'anteprima della camera `device` (vuoto = la prima) e restituisce
+/// l'URL del flusso MJPEG; con `None` la spegne. In chiamata con la camera accesa
+/// si riusa il flusso della chiamata.
+pub async fn preview(device: Option<String>) -> Result<Option<String>, String> {
+    ask(|r| Cmd::Preview(device, r))
+        .await
+        .unwrap_or_else(|| Err("motore delle chiamate non disponibile".into()))
+}
+
+/// Spegne l'anteprima senza aspettare (per l'uscita dalla pagina).
+pub fn preview_off() {
+    let (tx, _) = oneshot::channel();
+    let _ = engine().tx.send(Cmd::Preview(None, tx));
 }
 
 /// Dispositivi nella stessa forma di `faxCall.devices()`.
@@ -230,7 +269,14 @@ struct Call {
     cam: Option<LocalVideo>,
     screen: Option<LocalVideo>,
     remote: HashMap<TrackSid, RemoteVideo>,
+    /// Chi parla secondo il server (in ritardo di qualche centinaio di ms).
     speaking: HashSet<String>,
+    /// Misura locale del volume dei microfoni remoti: (identità, task).
+    meters: HashMap<TrackSid, (String, tokio::task::JoinHandle<()>)>,
+    /// Chi parla secondo la misura locale (risponde subito, come Discord).
+    heard: HashSet<String>,
+    /// Qualità della propria connessione secondo il server.
+    quality: Option<ConnectionQuality>,
     prefs: Prefs,
     status: &'static str,
 }
@@ -240,6 +286,8 @@ struct Actor {
     state: watch::Sender<MediaState>,
     cancel: watch::Receiver<u64>,
     call: Option<Call>,
+    /// Anteprima della camera fuori chiamata: (cattura, slot del flusso, dispositivo).
+    preview: Option<(camera::Camera, u64, String)>,
 }
 
 impl Actor {
@@ -293,6 +341,8 @@ impl Actor {
                 reply,
             } => {
                 self.end().await;
+                // La camera non si può aprire due volte.
+                self.stop_preview();
                 let r = self.join(url, token, mic, cam, prefs).await;
                 self.emit();
                 let _ = reply.send(r);
@@ -302,6 +352,9 @@ impl Actor {
                 let _ = reply.send(());
             }
             Cmd::Toggle(what, reply) => {
+                if what == Toggle::Cam {
+                    self.stop_preview();
+                }
                 let me = self.me.clone();
                 let r = match self.call.as_mut() {
                     Some(c) => c.toggle(what, me).await,
@@ -319,6 +372,28 @@ impl Actor {
                 let audio = self.call.as_ref().and_then(|c| c.audio.clone());
                 let _ = reply.send(list_devices(audio).await);
             }
+            Cmd::Speaking(id, on) => {
+                if let Some(c) = self.call.as_mut() {
+                    let changed = if on {
+                        c.heard.insert(id)
+                    } else {
+                        c.heard.remove(&id)
+                    };
+                    if changed {
+                        self.emit();
+                    }
+                }
+            }
+            Cmd::Preview(device, reply) => {
+                let r = match device {
+                    Some(d) => self.start_preview(d).await.map(Some),
+                    None => {
+                        self.stop_preview();
+                        Ok(None)
+                    }
+                };
+                let _ = reply.send(r);
+            }
             Cmd::ScreenEnded(id) => {
                 if let Some(c) = self.call.as_mut()
                     && c.screen.as_ref().is_some_and(|s| s.screen_id == id)
@@ -327,6 +402,33 @@ impl Actor {
                     self.emit();
                 }
             }
+        }
+    }
+
+    async fn start_preview(&mut self, device: String) -> Result<String, String> {
+        if let Some(cam) = self.call.as_ref().and_then(|c| c.cam.as_ref()) {
+            return Ok(video::hub().url(cam.slot));
+        }
+        if let Some((_, slot, d)) = &self.preview
+            && *d == device
+        {
+            return Ok(video::hub().url(*slot));
+        }
+        self.stop_preview();
+        let id = device.clone();
+        let (dev, w, h, fourcc) = tokio::task::spawn_blocking(move || camera::Camera::open(&id))
+            .await
+            .map_err(|e| e.to_string())??;
+        let (slot, sink) = video::hub().create();
+        let cam = camera::Camera::start(dev, (w, h, fourcc), None, sink);
+        self.preview = Some((cam, slot, device));
+        Ok(video::hub().url(slot))
+    }
+
+    fn stop_preview(&mut self) {
+        if let Some((cam, slot, _)) = self.preview.take() {
+            cam.stop_wait(std::time::Duration::from_millis(300));
+            video::hub().remove(slot);
         }
     }
 
@@ -343,7 +445,10 @@ impl Actor {
             .map_err(|e| tracing::warn!("audio: {e}"))
             .ok();
         let mut opts = RoomOptions::default();
-        opts.adaptive_stream = true;
+        // Niente adaptive stream: l'SDK Rust non conosce la misura dei riquadri e il
+        // server resterebbe sullo strato più basso (180p). La qualità di ogni traccia
+        // la sceglie `pump_remote` in base alla misura riportata da `call.js`.
+        opts.adaptive_stream = false;
         opts.dynacast = true;
         let mut cancel = self.cancel.clone();
         cancel.mark_unchanged();
@@ -363,6 +468,9 @@ impl Actor {
             screen: None,
             remote: HashMap::new(),
             speaking: HashSet::new(),
+            meters: HashMap::new(),
+            heard: HashSet::new(),
+            quality: None,
             prefs: Prefs::default(),
             status: "connected",
         };
@@ -370,8 +478,19 @@ impl Actor {
         // Tracce già presenti al momento dell'ingresso.
         for p in call.room.remote_participants().values() {
             for publication in p.track_publications().values() {
-                if let Some(RemoteTrack::Video(t)) = publication.track() {
-                    call.add_remote_video(p.identity().to_string(), publication, t);
+                match publication.track() {
+                    Some(RemoteTrack::Video(t)) => {
+                        call.add_remote_video(p.identity().to_string(), publication, t);
+                    }
+                    Some(RemoteTrack::Audio(t)) => {
+                        call.add_meter(
+                            p.identity().to_string(),
+                            publication.sid(),
+                            t,
+                            self.me.clone(),
+                        );
+                    }
+                    None => {}
                 }
             }
         }
@@ -396,8 +515,21 @@ impl Actor {
             } => {
                 c.add_remote_video(participant.identity().to_string(), &publication, t);
             }
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Audio(t),
+                publication,
+                participant,
+            } => {
+                c.add_meter(
+                    participant.identity().to_string(),
+                    publication.sid(),
+                    t,
+                    self.me.clone(),
+                );
+            }
             RoomEvent::TrackUnsubscribed { publication, .. } => {
                 c.remove_remote_video(&publication.sid());
+                c.remove_meter(&publication.sid());
             }
             RoomEvent::ParticipantDisconnected(p) => {
                 let id = p.identity().to_string();
@@ -410,7 +542,17 @@ impl Actor {
                 for sid in gone {
                     c.remove_remote_video(&sid);
                 }
+                let gone: Vec<_> = c
+                    .meters
+                    .iter()
+                    .filter(|(_, (who, _))| *who == id)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for sid in gone {
+                    c.remove_meter(&sid);
+                }
                 c.speaking.remove(&id);
+                c.heard.remove(&id);
             }
             RoomEvent::ActiveSpeakersChanged { speakers } => {
                 c.speaking = speakers.iter().map(|p| p.identity().to_string()).collect();
@@ -421,9 +563,18 @@ impl Actor {
                 self.end().await;
                 return;
             }
-            RoomEvent::DataReceived { .. }
-            | RoomEvent::ConnectionQualityChanged { .. }
-            | RoomEvent::ChatMessage { .. } => return,
+            RoomEvent::ConnectionQualityChanged {
+                quality,
+                participant,
+            } => {
+                if participant.identity() != c.room.local_participant().identity()
+                    || c.quality == Some(quality)
+                {
+                    return;
+                }
+                c.quality = Some(quality);
+            }
+            RoomEvent::DataReceived { .. } | RoomEvent::ChatMessage { .. } => return,
             _ => {}
         }
         self.emit();
@@ -499,7 +650,7 @@ impl Call {
                 mic,
                 cam,
                 screen,
-                speaking: mic && self.speaking.contains(&id),
+                speaking: mic && self.is_speaking(&id),
                 hand: hand_of(&p.attributes()),
                 cam_url: if cam { url(false) } else { None },
                 screen_url: if screen { url(true) } else { None },
@@ -513,6 +664,48 @@ impl Call {
             screen: me.screen,
             hand: me.hand > 0.0,
             participants,
+            quality: match self.quality {
+                Some(ConnectionQuality::Excellent) => "excellent",
+                Some(ConnectionQuality::Good) => "good",
+                Some(ConnectionQuality::Poor) => "poor",
+                Some(ConnectionQuality::Lost) => "lost",
+                None => "",
+            }
+            .into(),
+            // Niente ping sul nativo: `Room::get_stats` di libwebrtc 0.4.2 fa `unwrap()` sul
+            // JSON delle statistiche dentro una callback C++ e, quando il JSON non è valido
+            // («key must be a string»), il panic chiude l'app con SIGABRT.
+            rtt: 0,
+        }
+    }
+
+    /// Per i remoti con un misuratore vale la misura locale, altrimenti il server.
+    fn is_speaking(&self, identity: &str) -> bool {
+        if self.meters.values().any(|(who, _)| who == identity) {
+            self.heard.contains(identity)
+        } else {
+            self.speaking.contains(identity)
+        }
+    }
+
+    fn add_meter(
+        &mut self,
+        identity: String,
+        sid: TrackSid,
+        track: RemoteAudioTrack,
+        me: mpsc::UnboundedSender<Cmd>,
+    ) {
+        self.remove_meter(&sid);
+        let task = tokio::spawn(meter(track, identity.clone(), me));
+        self.meters.insert(sid, (identity, task));
+    }
+
+    fn remove_meter(&mut self, sid: &TrackSid) {
+        if let Some((who, task)) = self.meters.remove(sid) {
+            task.abort();
+            if !self.meters.values().any(|(w, _)| *w == who) {
+                self.heard.remove(&who);
+            }
         }
     }
 
@@ -623,7 +816,7 @@ impl Call {
             false,
         );
         let (slot, preview) = video::hub().create();
-        let cam = camera::Camera::start(dev, (w, h, fourcc), source.clone(), preview);
+        let cam = camera::Camera::start(dev, (w, h, fourcc), Some(source.clone()), preview);
         let track = LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source));
         let res = self
             .room
@@ -633,6 +826,15 @@ impl Call {
                 TrackPublishOptions {
                     source: TrackSource::Camera,
                     simulcast: true,
+                    // Più banda dei predefiniti (1,7 Mbps a 720p) e uno strato intermedio
+                    // a 540p invece di 360p: i riquadri medi non scendono a 360p.
+                    video_encoding: Some(VideoEncoding {
+                        max_bitrate: if w >= 1280 { 2_500_000 } else { 1_200_000 },
+                        max_framerate: 30.0,
+                    }),
+                    simulcast_layers: (w >= 1280).then(|| {
+                        vec![livekit::options::video::H180, livekit::options::video::H540]
+                    }),
                     ..Default::default()
                 },
             )
@@ -747,7 +949,7 @@ impl Call {
         self.remove_remote_video(&sid);
         let screen = publication.source() == TrackSource::Screenshare;
         let (slot, out) = video::hub().create();
-        let task = tokio::spawn(pump_remote(track, out, screen));
+        let task = tokio::spawn(pump_remote(track, publication.clone(), out, screen));
         self.remote.insert(
             sid,
             RemoteVideo {
@@ -799,6 +1001,9 @@ impl Call {
         for sid in self.remote.keys().cloned().collect::<Vec<_>>() {
             self.remove_remote_video(&sid);
         }
+        for (_, (_, task)) in self.meters.drain() {
+            task.abort();
+        }
         for v in [self.cam.take(), self.screen.take()].into_iter().flatten() {
             video::hub().remove(v.slot);
         }
@@ -807,14 +1012,44 @@ impl Call {
     }
 }
 
-/// Riceve i fotogrammi di una traccia remota e li mette nello slot in JPEG,
-/// solo se qualcuno guarda e al massimo a ~20 fps (10 per gli schermi).
-async fn pump_remote(track: RemoteVideoTrack, slot: Arc<video::Slot>, screen: bool) {
+/// Strato simulcast adatto a un riquadro largo `w` pixel (0 = sconosciuto).
+fn quality_for(w: u32, screen: bool) -> VideoQuality {
+    match (w, screen) {
+        (0, _) => VideoQuality::High,
+        // Gli schermi hanno solo 720p15 e l'originale: il primo basta nei riquadri piccoli.
+        (w, true) if w <= 640 => VideoQuality::Low,
+        (_, true) => VideoQuality::High,
+        (w, false) if w <= 400 => VideoQuality::Low,
+        (w, false) if w <= 1000 => VideoQuality::Medium,
+        _ => VideoQuality::High,
+    }
+}
+
+/// Riceve i fotogrammi di una traccia remota e li mette nello slot in JPEG, alla
+/// misura del riquadro e solo se qualcuno guarda: al massimo ~20 fps (12 nei riquadri
+/// piccoli, 10 per gli schermi). Chiede anche al server lo strato simulcast adatto.
+async fn pump_remote(
+    track: RemoteVideoTrack,
+    publication: RemoteTrackPublication,
+    slot: Arc<video::Slot>,
+    screen: bool,
+) {
     let mut stream = NativeVideoStream::new(track.rtc_track());
     let busy = Arc::new(AtomicBool::new(false));
-    let every = std::time::Duration::from_millis(if screen { 100 } else { 50 });
-    let mut last = std::time::Instant::now() - every;
+    let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let mut quality = None;
     while let Some(frame) = stream.next().await {
+        let want = slot.want();
+        let q = quality_for(want, screen);
+        if quality != Some(q) && publication.simulcasted() {
+            publication.set_video_quality(q);
+            quality = Some(q);
+        }
+        let every = std::time::Duration::from_millis(match (screen, want) {
+            (true, _) => 100,
+            (false, w) if w > 0 && w <= 480 => 83,
+            _ => 50,
+        });
         if !slot.wanted() || busy.load(Ordering::Relaxed) || last.elapsed() < every {
             continue;
         }
@@ -823,11 +1058,60 @@ async fn pump_remote(track: RemoteVideoTrack, slot: Arc<video::Slot>, screen: bo
         let (slot, busy) = (slot.clone(), busy.clone());
         tokio::task::spawn_blocking(move || {
             let mut i420 = frame.buffer.to_i420();
-            if let Some(j) = video::encode_i420(&mut i420, if screen { 1920 } else { 1280 }) {
+            let cap = if screen { 1920 } else { 1280 };
+            if let Some(j) = video::encode_i420(&mut i420, slot.width(cap)) {
                 slot.push(j);
             }
             busy.store(false, Ordering::Relaxed);
         });
+    }
+}
+
+/// Soglia (RMS, 0..1) oltre la quale un blocco di audio conta come voce.
+const SPEAK_RMS: f64 = 0.02;
+/// Per quanto si resta «in voce» dopo l'ultimo blocco sopra soglia.
+const SPEAK_HOLD: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Misura il volume di un microfono remoto (audio già decodificato per le casse) e
+/// avvisa l'attore quando la persona inizia o smette di parlare.
+async fn meter(track: RemoteAudioTrack, identity: String, me: mpsc::UnboundedSender<Cmd>) {
+    let mut stream = NativeAudioStream::new(track.rtc_track(), 16_000, 1);
+    let mut loud_at: Option<std::time::Instant> = None;
+    let mut on = false;
+    let (mut sum, mut n) = (0f64, 0usize);
+    loop {
+        // Senza fotogrammi (traccia ferma) si considera silenzio.
+        let frame =
+            tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await;
+        match frame {
+            Ok(Some(f)) => {
+                for &s in f.data.iter() {
+                    let v = s as f64 / 32768.0;
+                    sum += v * v;
+                }
+                n += f.data.len();
+                // Blocchi di ~50 ms (5 fotogrammi da 10 ms).
+                if n < 800 {
+                    continue;
+                }
+                if (sum / n as f64).sqrt() > SPEAK_RMS {
+                    loud_at = Some(std::time::Instant::now());
+                }
+                (sum, n) = (0.0, 0);
+            }
+            Ok(None) => break,
+            Err(_) => {}
+        }
+        let now_on = loud_at.is_some_and(|t| t.elapsed() < SPEAK_HOLD);
+        if now_on != on {
+            on = now_on;
+            if me.send(Cmd::Speaking(identity.clone(), on)).is_err() {
+                break;
+            }
+        }
+    }
+    if on {
+        let _ = me.send(Cmd::Speaking(identity, false));
     }
 }
 

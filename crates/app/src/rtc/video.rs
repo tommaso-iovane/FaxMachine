@@ -6,6 +6,10 @@
 //! i fotogrammi (traccia remota, camera, schermo) ci mette l'ultimo JPEG e le
 //! connessioni aperte lo spediscono. Gli URL contengono un segreto casuale, così
 //! altri processi della macchina non possono guardare le chiamate.
+//!
+//! Decodificare JPEG grandi a 20 fps costa molta CPU alla webview: `call.js` comunica
+//! la larghezza a cui mostra ogni riquadro (`/s/<segreto>/<id>/<px>`) e i fotogrammi
+//! si codificano a quella misura, non a quella della sorgente.
 
 use std::{
     collections::HashMap,
@@ -14,7 +18,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -40,6 +44,8 @@ pub struct Slot {
     inner: Mutex<SlotInner>,
     cv: Condvar,
     viewers: AtomicUsize,
+    /// Larghezza (pixel del dispositivo) del riquadro che lo mostra; 0 = sconosciuta.
+    want_w: AtomicU32,
 }
 
 impl Slot {
@@ -54,6 +60,19 @@ impl Slot {
     /// Vale la pena codificare solo se qualcuno guarda.
     pub fn wanted(&self) -> bool {
         self.viewers.load(Ordering::Relaxed) > 0
+    }
+
+    /// Larghezza a cui codificare, al massimo `cap`.
+    pub fn width(&self, cap: u32) -> u32 {
+        match self.want_w.load(Ordering::Relaxed) {
+            0 => cap,
+            w => w.clamp(160, cap),
+        }
+    }
+
+    /// Larghezza chiesta dalla webview (0 = sconosciuta).
+    pub fn want(&self) -> u32 {
+        self.want_w.load(Ordering::Relaxed)
     }
 
     fn close(&self) {
@@ -170,6 +189,27 @@ fn serve(mut conn: TcpStream) {
     }
     let path = line.split_whitespace().nth(1).unwrap_or("");
     let hub = hub();
+    // `/s/<segreto>/<id>/<larghezza>`: misura del riquadro.
+    if let Some(rest) = path.strip_prefix("/s/") {
+        let mut it = rest.split('/');
+        let ok = it.next() == Some(hub.secret.as_str());
+        let slot = it.next().and_then(|id| id.parse::<u64>().ok());
+        let w = it.next().and_then(|w| w.parse::<u32>().ok());
+        let status = match (ok, slot.and_then(|id| hub.get(id)), w) {
+            (true, Some(slot), Some(w)) => {
+                slot.want_w.store(w.min(4096), Ordering::Relaxed);
+                "204 No Content"
+            }
+            _ => "404 Not Found",
+        };
+        let _ = conn.write_all(
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        return;
+    }
     let slot = path
         .strip_prefix("/v/")
         .and_then(|p| p.split_once('/'))
@@ -232,7 +272,7 @@ pub fn encode_i420(buf: &mut I420Buffer, max_w: u32) -> Option<Vec<u8>> {
 
 pub fn encode_rgba(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((w * h / 4) as usize);
-    jpeg_encoder::Encoder::new(&mut out, 70)
+    jpeg_encoder::Encoder::new(&mut out, 80)
         .encode(rgba, w as u16, h as u16, jpeg_encoder::ColorType::Rgba)
         .ok()?;
     Some(out)

@@ -6,3 +6,4 @@ deploy/prod.env
 deploy/data/
 deploy/web/*
 !deploy/web/.gitkeep
+TODO.md

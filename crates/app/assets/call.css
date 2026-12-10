@@ -110,7 +110,9 @@
   box-shadow: inset 0 0 0 0 transparent; transition: box-shadow .15s var(--ease);
 }
 .call-stage .tile.hand::after { box-shadow: inset 0 0 0 2px var(--hand); }
-.call-stage .tile.speaking::after { box-shadow: inset 0 0 0 3px #22c55e; }
+/* Chi parla: bordo verde ben visibile, anche sopra il video (come Discord e Meet). */
+.call-stage .tile.speaking::after { box-shadow: inset 0 0 0 3px #22c55e, inset 0 0 22px rgb(34 197 94 / .35); transition-duration: .08s; }
+.call-stage .tile.speaking { outline-color: #22c55e; }
 .tile-badges, .tile-actions, .call-stage .tile-label { z-index: 2; }
 
 .tile-avatar { position: absolute; inset: 0; display: grid; place-items: center; --h: 220; }
@@ -267,3 +269,24 @@
   .call-stage.focus .stage-main:not([data-n="1"]) { grid-template-columns: minmax(0, 1fr); grid-auto-rows: minmax(0, 1fr); grid-template-rows: none; }
   .tile-actions { opacity: 1; }
 }
+
+/* Invito nella chiamata (pannello Persone) */
+.people-list.invitable .btn { flex: none; gap: .3rem; }
+.people-list.invitable .btn .icon { width: .9rem; height: .9rem; }
+.people-list.invitable .ringing { color: var(--call-ok); cursor: default; }
+.people-list.invitable .ringing .icon { animation: ring-wiggle 1s ease-in-out infinite; }
+.people-list.invitable .person-name .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@keyframes ring-wiggle { 0%, 100% { transform: rotate(0); } 20% { transform: rotate(-12deg); } 40% { transform: rotate(10deg); } 60% { transform: rotate(-6deg); } }
+@media (prefers-reduced-motion: reduce) { .people-list.invitable .ringing .icon { animation: none; } }
+
+/* Qualità della connessione (tacche) nella barra della chiamata e nel pannello in basso a sinistra */
+.dock-status { display: flex; align-items: center; gap: .4rem; max-width: 100%; }
+.signal { display: inline-flex; align-items: center; gap: .25rem; color: var(--call-ok); font-size: .75rem; line-height: 1; }
+.signal svg { width: .95rem; height: .9rem; flex: none; }
+.signal rect { fill: currentColor; opacity: .25; }
+.signal rect.on { opacity: 1; }
+.signal.poor { color: var(--call-warn); }
+.signal.lost { color: var(--danger, #dc2626); }
+.signal.unknown { color: var(--muted); }
+.signal-ping { color: var(--muted); font-variant-numeric: tabular-nums; }
+.call-topbar .signal { margin-left: .25rem; }

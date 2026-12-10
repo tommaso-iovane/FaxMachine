@@ -9,8 +9,8 @@ title = "Fax Machine"
 identifier = "it.faxmachine.app"
 publisher = "Fax Machine"
 # Generate da `logo.png` con `icons/generate.sh`. Il primo .ico è l'icona dell'eseguibile
-# Windows; l'.icns per macOS lo crea il bundler dai PNG. Android e iOS: dx 0.7 non usa
-# ancora queste icone e mette le sue predefinite.
+# Windows; l'.icns per macOS lo crea il bundler dai PNG. Android: dx 0.7 le ignora, le
+# applica `scripts/build.sh android` da `icons/android/res`. iOS: ancora quelle di dx.
 icon = [
   "icons/32x32.png",
   "icons/128x128.png",

@@ -72,9 +72,12 @@
   // Condivisioni schermo mostrate insieme nell'area principale.
   const MAX_SIDE_BY_SIDE = 4;
   let stage = null, gridBox = null, mainBox = null, strip = null, parking = null, audioHost = null;
-  const tiles = new Map();     // chiave → { el, video, track }
+  const tiles = new Map();     // chiave → { el, video, track, sentW }
   let renderQueued = false;
   let resizeObs = null;
+  let tileObs = null;          // misura dei riquadri (flussi MJPEG nativi)
+  let pingTimer = null;
+  let lastRtt = 0;
 
   function ensureDom() {
     if (stage) return;
@@ -99,6 +102,47 @@
     if (window.ResizeObserver) {
       resizeObs = new ResizeObserver(() => layoutGrid());
       resizeObs.observe(stage);
+      tileObs = new ResizeObserver((entries) => {
+        for (const e of entries) { const t = tiles.get(e.target.dataset.key); if (t) reportSize(t); }
+      });
+    }
+  }
+
+  // La griglia è parcheggiata (vista della chiamata non visibile)?
+  function parked() { return !stage || stage.parentElement === parking; }
+
+  // ---------- flussi MJPEG nativi ----------
+  // Ogni <img> tiene aperta una connessione e la webview decodifica ogni fotogramma:
+  // a griglia nascosta i flussi si staccano, e a Rust si comunica la misura del
+  // riquadro, così i JPEG arrivano già della grandezza giusta (molta meno CPU).
+  function sizeUrl(url, w) { return url.replace("/v/", "/s/") + "/" + w; }
+
+  function reportSize(t) {
+    if (typeof t.track !== "string" || parked()) return;
+    const px = t.el.clientWidth * (window.devicePixelRatio || 1);
+    if (!px) return;
+    // A gradini di 160 px: niente richieste a ogni pixel di ridimensionamento.
+    const w = Math.min(1920, Math.max(160, Math.ceil(px / 160) * 160));
+    if (w === t.sentW) return;
+    t.sentW = w;
+    fetch(sizeUrl(t.track, w), { mode: "no-cors", cache: "no-store" }).catch(() => {});
+  }
+
+  function pauseStreams() {
+    for (const t of tiles.values()) {
+      if (t.video && t.video.tagName === "IMG" && t.video.getAttribute("src")) {
+        t.video.removeAttribute("src");
+      }
+    }
+  }
+
+  function resumeStreams() {
+    for (const t of tiles.values()) {
+      if (typeof t.track === "string" && t.video && !t.video.getAttribute("src")) {
+        t.sentW = 0;
+        reportSize(t);
+        t.video.src = t.track;
+      }
     }
   }
 
@@ -112,10 +156,18 @@
     return v ? Number(v) || 1 : 0;
   }
 
+  // Ping del canale di segnalazione (proprietà interna di livekit-client, se c'è).
+  function rtt() {
+    try { return Math.round((room && room.engine && room.engine.client && room.engine.client.rtt) || 0); } catch (_) { return 0; }
+  }
+
   function snapshot() {
     const lp = room && room.localParticipant;
+    const q = lp && lp.connectionQuality;
     return {
       status,
+      quality: q && q !== "unknown" ? q : "",
+      rtt: rtt(),
       mic: !!(lp && lp.isMicrophoneEnabled),
       cam: !!(lp && lp.isCameraEnabled),
       screen: !!(lp && lp.isScreenShareEnabled),
@@ -128,7 +180,7 @@
         mic: !!p.isMicrophoneEnabled,
         cam: !!p.isCameraEnabled,
         screen: !!p.isScreenShareEnabled,
-        speaking: !!p.isSpeaking,
+        speaking: speakingOf(p),
         hand: handOf(p),
       })),
     };
@@ -145,6 +197,73 @@
     renderQueued = true;
     // setTimeout e non requestAnimationFrame: deve funzionare anche a scheda nascosta.
     setTimeout(() => { renderQueued = false; render(); emit(); }, 0);
+  }
+
+  // ---------- chi parla ----------
+  // Il server segnala chi parla con qualche centinaio di ms di ritardo: come Discord si
+  // misura il volume in locale (Web Audio) su ogni microfono, proprio e degli altri.
+  const SPEAK_RMS = 0.02;      // soglia del volume (RMS, 0..1)
+  const SPEAK_HOLD_MS = 400;   // si resta «in voce» per così tanto dopo l'ultimo picco
+  let audioCtx = null;
+  const meters = new Map();    // identità → { track, src, an, buf, loudAt, on }
+  let meterTimer = null;
+
+  function speakingOf(p) {
+    const m = meters.get(p.identity);
+    return m ? m.on : !!p.isSpeaking;
+  }
+
+  function syncMeters() {
+    const want = new Map();
+    if (room) {
+      const S = LivekitClient.Track.Source;
+      for (const p of participants()) {
+        const pub = p.getTrackPublication(S.Microphone);
+        const t = pub && pub.track && !pub.isMuted && pub.track.mediaStreamTrack;
+        if (t && t.readyState === "live") want.set(p.identity, t);
+      }
+    }
+    for (const [id, m] of meters) {
+      if (want.get(id) !== m.track) { try { m.src.disconnect(); } catch (_) {} meters.delete(id); }
+    }
+    if (want.size && !audioCtx) {
+      try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (_) { return; }
+    }
+    if (!audioCtx) return;
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    for (const [id, t] of want) {
+      if (meters.has(id)) continue;
+      try {
+        const src = audioCtx.createMediaStreamSource(new MediaStream([t]));
+        const an = audioCtx.createAnalyser();
+        an.fftSize = 1024;
+        src.connect(an);
+        meters.set(id, { track: t, src, an, buf: new Float32Array(an.fftSize), loudAt: 0, on: false });
+      } catch (e) { console.warn("faxCall: misura del volume", e); }
+    }
+    if (meters.size && !meterTimer) meterTimer = setInterval(tickMeters, 80);
+    if (!meters.size && meterTimer) { clearInterval(meterTimer); meterTimer = null; }
+  }
+
+  function tickMeters() {
+    const now = performance.now();
+    let flip = false;
+    for (const m of meters.values()) {
+      m.an.getFloatTimeDomainData(m.buf);
+      let sum = 0;
+      for (const v of m.buf) sum += v * v;
+      if (Math.sqrt(sum / m.buf.length) > SPEAK_RMS) m.loudAt = now;
+      const on = now - m.loudAt < SPEAK_HOLD_MS;
+      if (on !== m.on) { m.on = on; flip = true; }
+    }
+    if (flip) changed();
+  }
+
+  function stopMeters() {
+    for (const m of meters.values()) { try { m.src.disconnect(); } catch (_) {} }
+    meters.clear();
+    if (meterTimer) { clearInterval(meterTimer); meterTimer = null; }
+    if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
   }
 
   // ---------- riquadri ----------
@@ -187,8 +306,9 @@
     el.addEventListener("dblclick", () => {
       if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
     });
-    const t = { el, video: null, track: null };
+    const t = { el, video: null, track: null, sentW: 0 };
     tiles.set(key, t);
+    if (tileObs) tileObs.observe(el);
     return t;
   }
 
@@ -199,15 +319,18 @@
     if (t.track && typeof t.track !== "string") t.track.detach(t.video);
     if (t.video) { t.video.removeAttribute("src"); t.video.remove(); t.video = null; }
     t.track = track;
+    t.sentW = 0;
     if (typeof track === "string") {
       const img = document.createElement("img");
       img.className = "tile-img";
       img.alt = "";
       img.draggable = false;
+      img.decoding = "async";
       if (local && !screen) img.classList.add("mirror");
-      img.src = track;
       t.el.prepend(img);
       t.video = img;
+      // A griglia nascosta il flusso parte solo quando la vista torna visibile.
+      if (!parked()) { reportSize(t); img.src = track; }
     } else if (track) {
       const v = document.createElement("video");
       v.autoplay = true;
@@ -232,7 +355,7 @@
     const S = LivekitClient.Track.Source;
     return participants().map((p) => ({
       id: p.identity, user: mxid(p), local: p === lp, mic: !!p.isMicrophoneEnabled,
-      speaking: !!p.isSpeaking, hand: handOf(p), cam: videoTrack(p, S.Camera),
+      speaking: speakingOf(p), hand: handOf(p), cam: videoTrack(p, S.Camera),
       screen: p.isScreenShareEnabled ? videoTrack(p, S.ScreenShare) : null,
     }));
   }
@@ -260,8 +383,9 @@
 
   function render() {
     if (!stage) return;
+    if (room) syncMeters();
     if (!room && !nat) {
-      for (const t of tiles.values()) { setVideo(t, null); t.el.remove(); }
+      for (const t of tiles.values()) { setVideo(t, null); if (tileObs) tileObs.unobserve(t.el); t.el.remove(); }
       tiles.clear();
       return;
     }
@@ -280,7 +404,7 @@
     const all = [...screens, ...order];
     const live = new Set(all.map((t) => t.el.dataset.key));
     for (const [k, t] of tiles) {
-      if (!live.has(k)) { setVideo(t, null); t.el.remove(); tiles.delete(k); }
+      if (!live.has(k)) { setVideo(t, null); if (tileObs) tileObs.unobserve(t.el); t.el.remove(); tiles.delete(k); }
     }
     if (pin && pin !== "grid" && !tiles.has(pin)) pin = null;
 
@@ -348,18 +472,28 @@
     pin = null;
     knownScreens = new Set();
     const pr = prefs();
+    const VP = LK.VideoPresets || {};
     const r = new LK.Room({
-      adaptiveStream: true,
+      // La misura dei riquadri conta in pixel del dispositivo: su schermi HiDPI si
+      // riceve lo strato giusto invece di uno sgranato.
+      adaptiveStream: { pixelDensity: "screen" },
       dynacast: true,
-      // Simulcast anche sulla condivisione schermo: chi ha una linea lenta riceve uno
-      // strato leggero (720p a 5 fps) invece di bloccarsi sul 1080p.
       publishDefaults: {
         simulcast: true,
+        // Camera: 720p30 a 2,5 Mbps (i predefiniti sono 1,7 Mbps) e strati 180p/540p
+        // invece di 180p/360p, così i riquadri medi non scendono a 360p.
+        videoEncoding: { maxBitrate: 2500000, maxFramerate: 30 },
+        videoSimulcastLayers: VP.h180 && VP.h540 ? [VP.h180, VP.h540] : undefined,
+        // Simulcast anche sulla condivisione schermo: chi ha una linea lenta riceve uno
+        // strato leggero (720p a 5 fps) invece di bloccarsi sul 1080p.
         screenShareSimulcastLayers:
           LK.ScreenSharePresets && LK.ScreenSharePresets.h720fps15 ? [LK.ScreenSharePresets.h720fps15] : undefined,
       },
       audioCaptureDefaults: audioConstraints(pr),
-      videoCaptureDefaults: pr.videoInput ? { deviceId: pr.videoInput } : {},
+      videoCaptureDefaults: Object.assign(
+        { resolution: VP.h720 ? VP.h720.resolution : { width: 1280, height: 720, frameRate: 30 } },
+        pr.videoInput ? { deviceId: pr.videoInput } : {},
+      ),
       audioOutput: pr.audioOutput ? { deviceId: pr.audioOutput } : undefined,
     });
     room = r;
@@ -376,6 +510,7 @@
       .on(E.TrackPublished, guard(changed))
       .on(E.TrackUnpublished, guard(changed))
       .on(E.ActiveSpeakersChanged, guard(changed))
+      .on(E.ConnectionQualityChanged, guard(changed))
       .on(E.ParticipantAttributesChanged, guard(changed))
       .on(E.Reconnecting, guard(() => { status = "reconnecting"; changed(); }))
       .on(E.Reconnected, guard(() => { status = "connected"; changed(); }))
@@ -406,6 +541,14 @@
       throw new Error("connessione annullata");
     }
     status = "connected";
+    // Il ping cambia senza eventi: lo si rimanda all'app quando varia.
+    clearInterval(pingTimer);
+    lastRtt = 0;
+    pingTimer = setInterval(() => {
+      if (room !== r) return;
+      const v = rtt();
+      if (Math.abs(v - lastRtt) >= 5) { lastRtt = v; emit(); }
+    }, 2000);
     let warning = null;
     try {
       if (opts.mic !== false) await r.localParticipant.setMicrophoneEnabled(true);
@@ -423,6 +566,9 @@
   function cleanup() {
     room = null;
     status = "idle";
+    clearInterval(pingTimer);
+    pingTimer = null;
+    stopMeters();
     pin = null;
     render();
     if (audioHost) audioHost.innerHTML = "";
@@ -545,14 +691,14 @@
     const slot = document.getElementById(slotId);
     if (!slot) return false;
     if (stage.parentElement !== slot) slot.appendChild(stage);
-    setTimeout(() => { layoutGrid(); playAll(); }, 0);
+    setTimeout(() => { layoutGrid(); playAll(); resumeStreams(); }, 0);
     return true;
   }
 
   function unmount(slotId) {
     if (!stage) return true;
     const parent = stage.parentElement;
-    if (parent && (!slotId || parent.id === slotId)) parking.appendChild(stage);
+    if (parent && (!slotId || parent.id === slotId)) { parking.appendChild(stage); pauseStreams(); }
     return true;
   }
 
