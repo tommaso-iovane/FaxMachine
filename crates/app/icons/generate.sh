@@ -53,4 +53,39 @@ magick -quiet "$tmp/full.png" -resize 192x192 -strip -depth 8 PNG32:"$assets/ico
 magick -quiet "$tmp/logo.png" -resize 140x \
   -background '#f6effb' -gravity center -extent 180x180 -strip -depth 8 PNG32:"$assets/apple-touch-icon.png"
 
+# Android: dx 0.7 scrive sempre le sue icone predefinite, quindi `scripts/build.sh android`
+# copia questa cartella `res/` sopra il progetto Gradle generato prima di assemblare l'APK.
+#   - ic_launcher.png: icona classica (Android < 8), la piastrella come sul desktop;
+#   - ic_launcher_foreground.png + colore di sfondo: icona adattiva (Android 8+). Il primo
+#     piano è 108 dp e il launcher ritaglia il centro (cerchio da 66 dp): il logo sta nel
+#     55% centrale per non essere tagliato.
+android="$here/android/res"
+rm -rf "$android"
+for d in mdpi:1 hdpi:1.5 xhdpi:2 xxhdpi:3 xxxhdpi:4; do
+  name=${d%%:*} scale=${d##*:}
+  dir="$android/mipmap-$name"
+  mkdir -p "$dir"
+  legacy=$(awk "BEGIN{print int(48*$scale)}")
+  fg=$(awk "BEGIN{print int(108*$scale)}")
+  logo=$(awk "BEGIN{print int(108*$scale*0.55)}")
+  magick -quiet "$tmp/full.png" -resize "${legacy}x${legacy}" -strip -depth 8 PNG32:"$dir/ic_launcher.png"
+  magick -quiet -size "${fg}x${fg}" xc:none \
+    \( "$tmp/logo.png" -resize "${logo}x${logo}" \) -gravity center -composite \
+    -strip -depth 8 PNG32:"$dir/ic_launcher_foreground.png"
+done
+mkdir -p "$android/mipmap-anydpi-v26" "$android/values"
+cat >"$android/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+</adaptive-icon>
+EOF
+cat >"$android/values/ic_launcher_background.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#F3EAF9</color>
+</resources>
+EOF
+
 echo "Icone rigenerate in $here e $assets"

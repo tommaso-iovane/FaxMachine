@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/shared", "crates/server", "crates/app"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MIT"
 
@@ -23,6 +23,14 @@ opt-level = 3
 [profile.dev.package.zune-core]
 opt-level = 3
 [profile.dev.package.jpeg-encoder]
+opt-level = 3
+# Segmentazione degli effetti della webcam (desktop Linux): in debug sarebbe troppo lenta
+# per 30 fps.
+[profile.dev.package.tract-core]
+opt-level = 3
+[profile.dev.package.tract-linalg]
+opt-level = 3
+[profile.dev.package.tract-data]
 opt-level = 3
 
 [profile.release]

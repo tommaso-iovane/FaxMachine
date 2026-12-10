@@ -18,6 +18,10 @@ APP_DIR="$ROOT/crates/app"
 DIST="$ROOT/dist"
 PLATFORMS=(linux windows mac android ios web)
 PROFILE_FLAG="--release"
+# ABI dell'APK Android: telefoni ARM a 64 bit e x86_64 per l'emulatore. Niente armv7:
+# dioxus 0.7 (manganis) rifiuta i target Android a 32 bit con un compile_error.
+# Si può restringere, es. ANDROID_TARGETS="aarch64-linux-android" scripts/build.sh android
+read -ra ANDROID_TARGETS <<<"${ANDROID_TARGETS:-aarch64-linux-android x86_64-linux-android}"
 
 # ---------------------------------------------------------------- output
 
@@ -131,7 +135,7 @@ check_android() {
     info "android: uso l'NDK $ANDROID_NDK_HOME"
   fi
   have java || { warn "android: serve un JDK (java) per Gradle"; return 1; }
-  ensure_targets aarch64-linux-android
+  ensure_targets "${ANDROID_TARGETS[@]}"
 }
 
 check_web() {
@@ -166,7 +170,77 @@ bundle_each() {
 build_linux()   { bundle_each "$DIST/linux"   "deb appimage" --platform linux; }
 build_mac()     { bundle_each "$DIST/mac"     "macos dmg"    --platform macos; }
 build_ios()     { bundle_each "$DIST/ios"     "ipa"          --platform ios; }
-build_android() { bundle_each "$DIST/android" "apk"          --platform android; }
+
+# Android: un solo APK con tutte le ABI di ANDROID_TARGETS e l'icona del logo.
+# dx 0.7 compila una ABI per volta e mette sempre le sue icone: compiliamo ogni target con
+# `dx build`, mettiamo da parte le sue jniLibs, poi le riuniamo nel progetto Gradle generato,
+# copiamo sopra `crates/app/icons/android/res` e rilanciamo Gradle.
+build_android() {
+  local out="$DIST/android" stage profile_dir
+  rm -rf "$out"; mkdir -p "$out"
+  stage="$(mktemp -d)"
+  profile_dir=release; [[ -z $PROFILE_FLAG ]] && profile_dir=debug
+  local project="$ROOT/target/dx/fax-machine/$profile_dir/android/app"
+  local jni="$project/app/src/main/jniLibs"
+
+  local t abi
+  for t in "${ANDROID_TARGETS[@]}"; do
+    abi="$(android_abi "$t")"
+    info "dx build --platform android --target $t $PROFILE_FLAG ($abi)"
+    (cd "$APP_DIR" && dx build --platform android --target "$t" $PROFILE_FLAG) \
+      || { rm -rf "$stage"; return 1; }
+    [[ -f "$jni/$abi/libmain.so" ]] || { err "android: $jni/$abi/libmain.so non trovato"; rm -rf "$stage"; return 1; }
+    cp -r "$jni/$abi" "$stage/"
+  done
+
+  info "Riunisco le ABI: $(ls "$stage" | tr '\n' ' ')"
+  rm -rf "$jni"; mkdir -p "$jni"
+  cp -r "$stage"/. "$jni/"
+  rm -rf "$stage"
+
+  # In release togliamo i simboli di debug: Gradle li conserva (keepDebugSymbols) e ogni
+  # libmain.so passerebbe i 100 MB.
+  if [[ -n $PROFILE_FLAG ]]; then
+    local strip="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+    [[ $HOST == mac ]] && strip="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-strip"
+    if [[ -x $strip ]]; then
+      find "$jni" -name '*.so' -exec "$strip" --strip-unneeded {} \;
+    else
+      warn "android: llvm-strip non trovato nell'NDK, librerie con i simboli di debug"
+    fi
+  fi
+
+  # Icona: via quelle predefinite di dx, dentro le nostre.
+  local res="$project/app/src/main/res"
+  rm -f "$res"/mipmap-*/ic_launcher.* "$res"/mipmap-*/ic_launcher_foreground.* \
+    "$res/drawable/ic_launcher_background.xml" "$res/drawable-v24/ic_launcher_foreground.xml"
+  cp -r "$APP_DIR/icons/android/res"/. "$res/"
+
+  # Come dx: assembleRelease solo se c'è una firma in [bundle.android], altrimenti l'APK
+  # è firmato con la chiave di debug (installabile, ma non pubblicabile sul Play Store).
+  local task=assembleDebug variant=debug
+  if [[ -n $PROFILE_FLAG ]] && grep -q '^\[bundle\.android\]' "$APP_DIR/Dioxus.toml"; then
+    task=assembleRelease variant=release
+  fi
+  info "gradle $task"
+  (cd "$project" && chmod +x gradlew && ./gradlew --quiet "$task") || return 1
+
+  local apk version
+  apk="$(ls "$project/app/build/outputs/apk/$variant"/*.apk 2>/dev/null | head -1)"
+  [[ -n $apk ]] || { err "android: APK non trovato in $project/app/build/outputs/apk/$variant"; return 1; }
+  version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
+  cp "$apk" "$out/fax-machine-${version:-dev}-$variant.apk"
+  info "APK: $out/fax-machine-${version:-dev}-$variant.apk"
+}
+
+android_abi() {
+  case "$1" in
+    aarch64-*) echo arm64-v8a ;;
+    armv7-*)   echo armeabi-v7a ;;
+    i686-*)    echo x86 ;;
+    x86_64-*)  echo x86_64 ;;
+  esac
+}
 
 build_windows() {
   if [[ $HOST == windows ]]; then

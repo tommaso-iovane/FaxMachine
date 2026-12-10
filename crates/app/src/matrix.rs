@@ -159,6 +159,9 @@ pub enum ItemKind {
         file: Option<ChatFile>,
         #[serde(default)]
         gif: Option<ChatGif>,
+        /// Messaggio a cui risponde (`m.relates_to.m.in_reply_to`).
+        #[serde(default)]
+        reply_to: Option<String>,
     },
     /// Reazione (`m.reaction`, relazione `m.annotation`) a un messaggio.
     Reaction {
@@ -274,6 +277,8 @@ pub struct CallNotify {
     pub ring: bool,
     /// Per quanto tempo l'avviso è valido, in ms.
     pub lifetime: u64,
+    /// Invito personale: solo questi utenti vanno avvisati. Vuoto = tutta la stanza.
+    pub targets: Vec<String>,
 }
 
 impl CallNotify {
@@ -295,7 +300,21 @@ fn parse_call_notify(room_id: &str, v: &Value) -> Option<CallNotify> {
         return None;
     };
     let origin = v["origin_server_ts"].as_u64().unwrap_or(0);
+    let mentions = &content["m.mentions"];
+    let targets = if mentions["room"].as_bool().unwrap_or(false) {
+        Vec::new()
+    } else {
+        mentions["user_ids"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|u| u.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     Some(CallNotify {
+        targets,
         room_id: room_id.to_string(),
         event_id: v["event_id"].as_str()?.to_string(),
         sender: v["sender"].as_str()?.to_string(),
@@ -412,22 +431,32 @@ fn parse_event(room_id: &str, raw: &Raw<AnySyncTimelineEvent>) -> Option<Timelin
     let ty = v["type"].as_str()?;
     let content = &v["content"];
     let kind = match ty {
-        "m.room.message" => ItemKind::Message {
-            body: content["body"].as_str()?.to_string(),
-            mentions: content["m.mentions"]["user_ids"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|u| u.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            room_mention: content["m.mentions"]["room"].as_bool().unwrap_or(false),
-            file: serde_json::from_value(content[CHAT_FILE_KEY].clone()).ok(),
-            gif: serde_json::from_value::<ChatGif>(content[CHAT_GIF_KEY].clone())
-                .ok()
-                .filter(|g| g.url.starts_with("https://")),
-        },
+        "m.room.message" => {
+            let reply_to = reply_target(content);
+            let body = content["body"].as_str()?;
+            ItemKind::Message {
+                body: if reply_to.is_some() {
+                    strip_reply_fallback(body)
+                } else {
+                    body
+                }
+                .to_string(),
+                mentions: content["m.mentions"]["user_ids"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|u| u.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                room_mention: content["m.mentions"]["room"].as_bool().unwrap_or(false),
+                file: serde_json::from_value(content[CHAT_FILE_KEY].clone()).ok(),
+                gif: serde_json::from_value::<ChatGif>(content[CHAT_GIF_KEY].clone())
+                    .ok()
+                    .filter(|g| g.url.starts_with("https://")),
+                reply_to,
+            }
+        }
         "m.reaction" => {
             let rel = &content["m.relates_to"];
             if rel["rel_type"].as_str()? != "m.annotation" {
@@ -465,6 +494,37 @@ fn parse_event(room_id: &str, raw: &Raw<AnySyncTimelineEvent>) -> Option<Timelin
         txn: v["unsigned"]["transaction_id"].as_str().map(str::to_string),
         delivery: Delivery::Sent,
     })
+}
+
+/// Evento a cui risponde un messaggio. Nei thread `m.in_reply_to` con
+/// `is_falling_back` è solo un ripiego per i client senza thread: non è una risposta.
+fn reply_target(content: &Value) -> Option<String> {
+    let rel = &content["m.relates_to"];
+    if rel["rel_type"] == "m.thread" && rel["is_falling_back"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    rel["m.in_reply_to"]["event_id"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Toglie dal corpo la citazione che i client vecchi mettono in cima alle risposte
+/// (righe `> …` seguite da una riga vuota).
+fn strip_reply_fallback(body: &str) -> &str {
+    if !body.starts_with("> ") {
+        return body;
+    }
+    let mut rest = body;
+    while let Some(line_end) = rest.find('\n') {
+        if !rest.starts_with('>') {
+            break;
+        }
+        rest = &rest[line_end + 1..];
+    }
+    if rest.starts_with('>') {
+        return body; // tutto citazione: meglio non toccarlo
+    }
+    rest.strip_prefix('\n').unwrap_or(rest)
 }
 
 /// Eco locale di un evento in coda: lo stesso parsing degli eventi veri, su un evento
@@ -1097,11 +1157,14 @@ pub async fn can_mention_room(room: &Room) -> bool {
 /// Invia un messaggio markdown. Le occorrenze `@localpart` di membri della stanza
 /// diventano menzioni (`m.mentions`) e, nel corpo HTML, link `matrix.to` (pill).
 /// `@room` menziona tutta la stanza, solo se `room_allowed` (vedi [`can_mention_room`]).
+/// Con `reply` = (evento, mittente) il messaggio è una risposta e il mittente
+/// dell'originale viene menzionato, così riceve l'avviso.
 pub async fn send_text(
     room: &Room,
     body: &str,
     members: &[MemberInfo],
     room_allowed: bool,
+    reply: Option<(&str, &str)>,
 ) -> anyhow::Result<()> {
     let localparts: Vec<String> = members
         .iter()
@@ -1140,7 +1203,32 @@ pub async fn send_text(
         None => RoomMessageEventContent::text_plain(body),
     }
     .add_mentions(mentions);
-    enqueue(room, "m.room.message", &serde_json::to_value(&content)?).await
+    let mut content = serde_json::to_value(&content)?;
+    if let Some((event_id, sender)) = reply {
+        add_reply(&mut content, event_id, sender, room.own_user_id().as_str());
+    }
+    enqueue(room, "m.room.message", &content).await
+}
+
+/// Trasforma il contenuto in una risposta (relazione `m.in_reply_to`, senza la vecchia
+/// citazione di ripiego, non più richiesta dalla specifica) e menziona l'autore.
+fn add_reply(content: &mut Value, event_id: &str, sender: &str, me: &str) {
+    content["m.relates_to"] = json!({ "m.in_reply_to": { "event_id": event_id } });
+    if sender == me {
+        return;
+    }
+    if !content["m.mentions"].is_object() {
+        content["m.mentions"] = json!({});
+    }
+    let ids = &mut content["m.mentions"]["user_ids"];
+    if !ids.is_array() {
+        *ids = json!([]);
+    }
+    if let Some(a) = ids.as_array_mut()
+        && !a.iter().any(|u| u == sender)
+    {
+        a.push(json!(sender));
+    }
 }
 
 /// Annuncia in chat un file già caricato nella cartella della stanza.
@@ -1209,6 +1297,21 @@ pub async fn send_call_notify(room: &Room, ring: bool) -> anyhow::Result<()> {
             "sender_ts": now,
             "lifetime": RING_LIFETIME_MS,
             "m.mentions": { "user_ids": [], "room": true },
+        }),
+    )
+    .await
+}
+
+/// Invita una persona nella chiamata in corso: squilla solo a lei (`m.mentions`).
+pub async fn send_call_invite(room: &Room, user_id: &str) -> anyhow::Result<()> {
+    send_raw_retry(
+        room,
+        RTC_NOTIFICATION_TYPE,
+        json!({
+            "notification_type": "ring",
+            "sender_ts": js_now_ms(),
+            "lifetime": RING_LIFETIME_MS,
+            "m.mentions": { "user_ids": [user_id], "room": false },
         }),
     )
     .await
@@ -1539,5 +1642,64 @@ mod tests {
         let msg =
             json!({ "type": "m.room.message", "event_id": "$g", "sender": "@a:x", "content": {} });
         assert!(parse_call_notify("!r:x", &msg).is_none());
+    }
+
+    #[test]
+    fn invito_personale_in_chiamata() {
+        let v = json!({
+            "type": RTC_NOTIFICATION_TYPE, "event_id": "$e", "sender": "@a:x", "origin_server_ts": 1,
+            "content": { "notification_type": "ring", "lifetime": 30000,
+                "m.mentions": { "user_ids": ["@b:x"], "room": false } }
+        });
+        assert_eq!(parse_call_notify("!r:x", &v).unwrap().targets, vec!["@b:x"]);
+        let all = json!({
+            "type": RTC_NOTIFICATION_TYPE, "event_id": "$e", "sender": "@a:x", "origin_server_ts": 1,
+            "content": { "notification_type": "notification",
+                "m.mentions": { "user_ids": [], "room": true } }
+        });
+        assert!(parse_call_notify("!r:x", &all).unwrap().targets.is_empty());
+    }
+
+    #[test]
+    fn risposte() {
+        let raw = |content: Value| {
+            let ev = json!({ "type": "m.room.message", "event_id": "$r", "sender": "@a:x",
+                "origin_server_ts": 1, "content": content });
+            Raw::from_json(serde_json::value::to_raw_value(&ev).unwrap())
+        };
+        let item = parse_event(
+            "!r:x",
+            &raw(json!({ "msgtype": "m.text",
+                "body": "> <@b:x> ciao\n> seconda riga\n\nrisposta",
+                "m.relates_to": { "m.in_reply_to": { "event_id": "$orig" } } })),
+        )
+        .unwrap();
+        let ItemKind::Message { body, reply_to, .. } = item.kind else {
+            panic!("non è un messaggio")
+        };
+        assert_eq!(reply_to.as_deref(), Some("$orig"));
+        assert_eq!(body, "risposta");
+
+        // Ripiego dei thread: non è una risposta, e la citazione resta.
+        let item = parse_event(
+            "!r:x",
+            &raw(json!({ "msgtype": "m.text", "body": "> citazione vera",
+                "m.relates_to": { "rel_type": "m.thread", "event_id": "$t", "is_falling_back": true,
+                    "m.in_reply_to": { "event_id": "$last" } } })),
+        )
+        .unwrap();
+        let ItemKind::Message { body, reply_to, .. } = item.kind else {
+            panic!("non è un messaggio")
+        };
+        assert!(reply_to.is_none());
+        assert_eq!(body, "> citazione vera");
+
+        let mut c = json!({ "msgtype": "m.text", "body": "ok", "m.mentions": {} });
+        add_reply(&mut c, "$orig", "@b:x", "@a:x");
+        assert_eq!(c["m.relates_to"]["m.in_reply_to"]["event_id"], "$orig");
+        assert_eq!(c["m.mentions"]["user_ids"], json!(["@b:x"]));
+        let mut c = json!({ "body": "ok" });
+        add_reply(&mut c, "$orig", "@a:x", "@a:x");
+        assert!(c["m.mentions"].is_null());
     }
 }

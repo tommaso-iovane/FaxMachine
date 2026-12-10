@@ -142,7 +142,7 @@ fn run(
                     let mut i420 = video::bgra_to_i420(&data, stride, w, h);
                     if preview.wanted() && last_preview.elapsed() >= Duration::from_millis(500) {
                         last_preview = Instant::now();
-                        if let Some(j) = video::encode_i420(&mut i420, 1280) {
+                        if let Some(j) = video::encode_i420(&mut i420, preview.width(1280)) {
                             preview.push(j);
                         }
                     }

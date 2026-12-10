@@ -11,7 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 web = ["dioxus/web"]
-desktop = ["dioxus/desktop", "dep:webkit2gtk", "dep:livekit", "dep:v4l", "dep:zune-jpeg", "dep:jpeg-encoder", "tokio/rt-multi-thread", "tokio/time", "tokio/macros"]
+desktop = ["dioxus/desktop", "dep:webkit2gtk", "dep:livekit", "dep:v4l", "dep:zune-jpeg", "dep:jpeg-encoder", "dep:tract-tflite", "tokio/rt-multi-thread", "tokio/time", "tokio/macros"]
 mobile = ["dioxus/mobile"]
 
 [dependencies]
@@ -52,6 +52,9 @@ livekit = { version = "0.12.2", features = ["rustls-tls-native-roots"], optional
 v4l = { version = "0.14", optional = true }
 zune-jpeg = { version = "0.5", optional = true }
 jpeg-encoder = { version = "0.7", features = ["simd"], optional = true }
+# Effetti della webcam nelle chiamate native: il modello di segmentazione di MediaPipe
+# (`assets/vendor/mediapipe/selfie_segmenter.tflite`) eseguito in Rust.
+tract-tflite = { version = "0.23", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 matrix-sdk = { version = "0.20", default-features = false, features = ["indexeddb", "js", "e2e-encryption", "markdown"] }

@@ -60,6 +60,11 @@ pub struct MediaState {
     pub screen: bool,
     pub hand: bool,
     pub participants: Vec<Participant>,
+    /// Qualità della propria connessione secondo il server: `excellent`, `good`,
+    /// `poor`, `lost`, oppure vuota se non ancora nota.
+    pub quality: String,
+    /// Ping verso il server delle chiamate, in ms (0 = sconosciuto).
+    pub rtt: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -565,6 +570,41 @@ fn CallIcon(name: &'static str) -> Element {
     rsx! { span { class: "icon", dangerous_inner_html: svg } }
 }
 
+/// Qualità della connessione come le tacche di Discord: 3 tacche verdi (ottima),
+/// 2 (buona), 1 arancione (scarsa), rossa se persa. Il ping è nel suggerimento.
+#[component]
+fn SignalBars(quality: String, rtt: u32, #[props(default)] show_ping: bool) -> Element {
+    let (level, cls, label) = match quality.as_str() {
+        "excellent" => (3, "excellent", "ottima"),
+        "good" => (2, "good", "buona"),
+        "poor" => (1, "poor", "scarsa"),
+        "lost" => (0, "lost", "persa"),
+        _ => (3, "unknown", "in misurazione"),
+    };
+    let ping = if rtt > 0 {
+        format!(" · ping {rtt} ms")
+    } else {
+        String::new()
+    };
+    let title = format!("Connessione {label}{ping}");
+    let bar = |i: u32, h: u32| {
+        let x = 1 + (i - 1) * 5;
+        let y = 14 - h;
+        let on = if i <= level { "on" } else { "" };
+        rsx! { rect { class: "{on}", x: "{x}", y: "{y}", width: "3", height: "{h}", rx: "1" } }
+    };
+    rsx! {
+        span { class: "signal {cls}", title: "{title}", role: "img", aria_label: "{title}",
+            svg { view_box: "0 0 15 14", "aria-hidden": "true",
+                {bar(1, 5)}
+                {bar(2, 9)}
+                {bar(3, 13)}
+            }
+            if show_ping && rtt > 0 { span { class: "signal-ping", "{rtt} ms" } }
+        }
+    }
+}
+
 /// Durata della chiamata, aggiornata ogni secondo.
 #[component]
 fn CallTimer(since: u64) -> Element {
@@ -811,6 +851,7 @@ fn CallView(room_id: String) -> Element {
                 div { class: "call-topbar",
                     span { class: "call-status {status.0}", span { class: "status-dot" } "{status.1}" }
                     if ready { CallTimer { since: call.started_ms } }
+                    if ready { SignalBars { quality: m.quality.clone(), rtt: m.rtt, show_ping: true } }
                     span { class: "call-topbar-spacer" }
                     if hands > 0 {
                         button { r#type: "button", class: "chip hand", title: "Mani alzate",
@@ -901,7 +942,7 @@ fn CallView(room_id: String) -> Element {
                     div { class: "call-side-body",
                         match call.panel {
                             Panel::Chat => rsx! { Chat { room_id: room_id.clone() } },
-                            _ => rsx! { PeopleList { participants: m.participants.clone() } },
+                            _ => rsx! { PeopleList { room_id: room_id.clone(), participants: m.participants.clone() } },
                         }
                     }
                 }
@@ -910,10 +951,52 @@ fn CallView(room_id: String) -> Element {
     }
 }
 
-/// Partecipanti, con chi ha la mano alzata in cima (in ordine di richiesta).
+/// Partecipanti, con chi ha la mano alzata in cima (in ordine di richiesta), e in fondo
+/// i membri della stanza non in chiamata, da invitare (squilla solo a loro).
 #[component]
-fn PeopleList(participants: Vec<Participant>) -> Element {
+fn PeopleList(room_id: String, participants: Vec<Participant>) -> Element {
     let store = use_context::<Store>();
+    let rid = room_id.clone();
+    let members = use_resource(move || {
+        let rid = rid.clone();
+        async move {
+            let room = crate::matrix::room(&store.client(), &rid).ok()?;
+            crate::matrix::members(&room).await.ok()
+        }
+    });
+    // Inviti appena inviati: il pulsante resta «Squilla…» finché dura l'avviso.
+    let mut ringing = use_signal(std::collections::HashSet::<String>::new);
+    let bot = store
+        .api
+        .read()
+        .as_ref()
+        .and_then(|a| a.service_user_id())
+        .unwrap_or_default();
+    let invitable: Vec<_> = members
+        .read()
+        .clone()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.user_id != bot && !participants.iter().any(|p| p.user == m.user_id))
+        .collect();
+    let invite = move |uid: String| {
+        let rid = room_id.clone();
+        ringing.write().insert(uid.clone());
+        spawn(async move {
+            let res = match crate::matrix::room(&store.client(), &rid) {
+                Ok(room) => crate::matrix::send_call_invite(&room, &uid).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = res {
+                store.set_error(format!("Invito non inviato: {e:#}"));
+                ringing.write().remove(&uid);
+                return;
+            }
+            sleep_ms(crate::matrix::RING_LIFETIME_MS as u32).await;
+            ringing.write().remove(&uid);
+        });
+    };
     let mut raised: Vec<_> = participants
         .iter()
         .filter(|p| p.hand > 0.0)
@@ -966,6 +1049,34 @@ fn PeopleList(participants: Vec<Participant>) -> Element {
                     for p in others { {row(p, None)} }
                 }
             }
+            if !invitable.is_empty() {
+                div { class: "people-label", "Invita nella chiamata · {invitable.len()}" }
+                ul { class: "people-list invitable",
+                    for m in invitable {
+                        li { key: "{m.user_id}", class: "person",
+                            Avatar { seed: m.user_id.clone(), label: m.name.clone(), size: "sm" }
+                            div { class: "person-name",
+                                strong { "{m.name}" }
+                                span { class: "muted small", "{m.user_id}" }
+                            }
+                            if ringing.read().contains(&m.user_id) {
+                                span { class: "btn sm ghost ringing", title: "Invito inviato",
+                                    Icon { name: "phone-call" } "Squilla…"
+                                }
+                            } else {
+                                button { r#type: "button", class: "btn sm", title: "Fai squillare {m.name}",
+                                    onclick: {
+                                        let uid = m.user_id.clone();
+                                        let mut invite = invite.clone();
+                                        move |_| invite(uid.clone())
+                                    },
+                                    Icon { name: "phone" } "Invita"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -996,7 +1107,10 @@ pub fn CallDock() -> Element {
         div { class: "call-dock",
             button { r#type: "button", class: "dock-info", title: "Torna alla chiamata",
                 onclick: move |_| focus_call(store),
-                span { class: "call-status {cls}", span { class: "status-dot" } "{label}" }
+                span { class: "dock-status",
+                    span { class: "call-status {cls}", span { class: "status-dot" } "{label}" }
+                    if ready { SignalBars { quality: m.quality.clone(), rtt: m.rtt, show_ping: true } }
+                }
                 span { class: "dock-room",
                     "{name}"
                     if ready { " · " CallTimer { since: call.started_ms } }
@@ -1058,7 +1172,9 @@ pub fn IncomingCallBanner() -> Element {
             div { class: "incoming-text",
                 strong { "{caller}" }
                 span { class: "muted",
-                    if inc.dm { "ti sta chiamando" } else { "ha avviato una chiamata in «{inc.room_name}»" }
+                    if inc.dm { "ti sta chiamando" }
+                    else if inc.invited { "ti invita nella chiamata in «{inc.room_name}»" }
+                    else { "ha avviato una chiamata in «{inc.room_name}»" }
                 }
                 if switching { span { class: "muted small", "Rispondendo lascerai la chiamata in corso." } }
             }

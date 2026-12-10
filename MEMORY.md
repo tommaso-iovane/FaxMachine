@@ -4,7 +4,44 @@ Diario delle decisioni, dello stato e delle lezioni apprese. Va **aggiornato a f
 sessione di lavoro** (vedi `AGENTS.md`). Le voci più recenti vanno in cima a ogni sezione;
 le date sono assolute (AAAA-MM-GG).
 
-## Stato attuale (aggiornato 2026-12-09)
+## Stato attuale (aggiornato 2026-12-10)
+
+- **2026-12-10: effetti della webcam anche sul desktop Linux nativo** (`rtc/effects.rs`):
+  sfondo sfocato e immagine di sfondo, con anteprima in Impostazioni. Verificato: test del
+  caricamento del modello, e pipeline completa su una foto (`surfer.jpg` con sfocatura e
+  con immagine: ritaglio corretto), ~10 ms a fotogramma 512×512 in release. Clippy pulito
+  su desktop, nativo e wasm. **Non provato** dentro l'app con una webcam vera (né
+  l'anteprima MJPEG in Impostazioni, né la chiamata): misurare CPU/fps a 720p.
+
+- **2026-12-10: risolto il crash del desktop Linux all'avvio di una chiamata** (vedi
+  insidie). Clippy pulito su nativo e desktop, wasm compila.
+
+- **2026-12-09 (sera): 7 punti di `TODO.md`** (qualità webcam, connessione, chi parla, CPU
+  della webview, risposte, invito in chiamata, copia ID). Verificato con Chrome headless
+  (puppeteer-core, camera/microfono finti, due utenti `admin` e `admtest` nella stanza
+  «E2E nuove funzioni», archiviata per admin) sulla build web di sviluppo, backend `:8090`:
+  - risposte: «Rispondi» al passaggio del mouse, barra sopra il composer (Esc annulla),
+    citazione sopra il messaggio vista anche dall'autore, clic → scorre e lampeggia l'originale;
+  - Impostazioni → Profilo: pulsante copia accanto all'ID (letto dagli appunti: giusto);
+  - chiamata: tacche verdi «Connessione ottima · ping N ms» nella barra e nel pannello in
+    basso a sinistra; pannello Persone → «Invita nella chiamata» → all'altro compare il
+    banner «ti invita nella chiamata in «stanza»», risponde ed entra; i riquadri di chi parla
+    si illuminano (misura locale del volume).
+  - clippy pulito su server, nativo, desktop e wasm; 30 test dell'app passano.
+  **Non provati**: tutto il lato desktop Linux nativo (solo compilato): flussi MJPEG alla
+  misura del riquadro, pausa dei flussi a vista nascosta, strati simulcast scelti da
+  `pump_remote`, misura del volume con `NativeAudioStream`, ping dalle statistiche ICE.
+  La qualità della webcam e la CPU di WebKit vanno misurate su una chiamata vera.
+
+- **2026-12-09: APK Android per telefoni ARM e con il logo** (`scripts/build.sh android`).
+  Un `dx build --target` per ABI (default `aarch64-linux-android x86_64-linux-android`,
+  variabile `ANDROID_TARGETS`), jniLibs riunite nel progetto Gradle di dx
+  (`target/dx/fax-machine/<profilo>/android/app`), `llvm-strip` in release, icone da
+  `crates/app/icons/android/res` (generate da `icons/generate.sh`: classica + adattiva) e
+  `gradlew assembleDebug`. Verificato: build ok, `aapt2 dump badging` dà
+  `native-code: 'arm64-v8a' 'x86_64'` e icona `mipmap-anydpi-v26/ic_launcher.xml`; APK
+  `dist/android/fax-machine-0.1.4-debug.apk` 74 MB. **Non provato** su un telefono né
+  nell'emulatore. APK firmato con la chiave di debug (manca `[bundle.android]`).
 
 - **2026-12-09: punti di `TODO.md`**. Solo compilato (clippy pulito su server, nativo,
   desktop, wasm) e 3 test unitari di `shortcuts.rs`; **niente provato a vista**.
@@ -236,6 +273,42 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+
+- **2026-12-10 — Effetti webcam nativi con `tract-tflite`** (pure Rust, niente librerie di
+  sistema) sullo stesso `selfie_segmenter.tflite` del web, incluso con `include_bytes!`.
+  L'ultimo operatore (`Convolution2DTransposeBias`, custom MediaPipe) `tract` non lo
+  conosce: all'avvio si accorcia il vettore degli operatori nel flatbuffer (via la sigmoide
+  finale) e si punta l'uscita sul tensore 128×128×16; la convoluzione trasposta 2×2 passo 2
+  e la sigmoide si fanno a mano coi pesi float16 letti dal modello. Tutto in I420: maschera
+  ingrandita da libyuv (Y e UV in un colpo), sfocatura = riduzione a 1/16 + box 3×3 +
+  ingrandimento; maschera mediata 2:1 con la precedente contro lo sfarfallio. Con un
+  effetto attivo l'anteprima locale si ricodifica (niente JPEG della camera passato
+  così com'è). Effetto in una variabile globale (`effects::set`, da `join`/`set_prefs`),
+  letta dal thread della camera. Anteprima delle Impostazioni = `rtc::preview(device)`:
+  camera senza sorgente LiveKit, flusso MJPEG in un `<img>`; in chiamata con la camera
+  accesa riusa quel flusso; si ferma (aspettando il rilascio del dispositivo) prima di
+  `join` o dell'accensione della camera. Profilo dev: `tract-core/linalg/data` a opt 3.
+
+- **2026-12-09 — Qualità webcam**: 720p30 a 2,5 Mbps con strati simulcast 180p/540p (non
+  180p/360p) su web e nativo. Web: `adaptiveStream: { pixelDensity: "screen" }`. Nativo:
+  `adaptive_stream = false` (l'SDK Rust non conosce i riquadri e il server restava a 180p);
+  lo strato lo sceglie `pump_remote` con `set_video_quality` dalla larghezza del riquadro.
+- **2026-12-09 — CPU della webview (nativo)**: `call.js` manda a Rust la larghezza dei
+  riquadri (`GET /s/<segreto>/<slot>/<px>`, a gradini di 160 px) e i JPEG si codificano a
+  quella misura; a griglia parcheggiata le `<img>` perdono `src` (connessione chiusa, niente
+  decodifica). Anteprima locale a 15 fps, remoti a 12 fps nei riquadri ≤ 480 px. JPEG a q80.
+- **2026-12-09 — Chi parla = misura locale del volume** (soglia RMS 0,02, tenuta 400 ms),
+  come Discord: web con Web Audio su ogni microfono (anche il proprio), nativo con
+  `NativeAudioStream` sui remoti (il proprio resta quello del server). Senza misuratore si
+  usa `ActiveSpeakers` del server.
+- **2026-12-09 — Qualità connessione**: `MediaState.quality` (`ConnectionQualityChanged` del
+  partecipante locale) e `rtt` (web: ping del canale di segnalazione, interno di
+  livekit-client; nativo: nessun ping, `rtt` resta 0 e la UI lo nasconde: vedi insidie 2026-12-10).
+- **2026-12-09 — Risposte** solo con `m.relates_to.m.in_reply_to` (niente citazione di
+  ripiego, non più richiesta dalla specifica) e l'autore dell'originale in `m.mentions`.
+  In lettura si toglie la citazione `> …` dei client vecchi. Solo per i messaggi di testo.
+- **2026-12-09 — Invito in chiamata** = `rtc.notification` `ring` con `m.mentions`
+  `{ user_ids: [utente], room: false }`; `CallNotify.targets` non vuoto → avvisa solo loro.
 - **2026-12-08 — Ruolo admin e password** (richiesta dell'utente): `POST
   /api/admin/users/{id}/admin` (`users make-user-admin`, oppure `force-demote` +
   `force-leave-room` sulla admin room) e `POST /api/admin/users/{id}/password`
@@ -291,6 +364,7 @@ le date sono assolute (AAAA-MM-GG).
   - web: `favicon.ico`, `icon-192.png`, `apple-touch-icon.png` in `assets/`, con
     `document::Link` in `App` (non sul desktop).
   - Android/iOS: dx 0.7.10 ignora `bundle.icon`/`android.icon`/`ios.icon` e usa le sue.
+    Android risolto il 2026-12-09 in `scripts/build.sh` (sovrascrive `res/` prima di Gradle).
   Verificato: compila nativo/desktop/wasm, clippy pulito, `dx build --platform web` copia le
   tre icone. **Non provati**: favicon nel browser, icona della finestra, `dx bundle`.
 - **2026-12-07 — Verifica delle sessioni con SAS (emoji)**, solo tra le proprie sessioni
@@ -324,8 +398,8 @@ le date sono assolute (AAAA-MM-GG).
   licenze nel README): livekit-client 2.26.2 e MediaPipe tasks-vision + `selfie_segmenter`
   (~9 MB, caricati solo al primo uso degli effetti). Niente più CDN.
 - **2026-12-07 — Effetti webcam = `TrackProcessor` di livekit-client** (`assets/effects.js`):
-  segmentazione a 256×144, composizione su canvas, `captureStream`. Solo nel browser/webview:
-  sul desktop Linux nativo la camera è del motore Rust, l'opzione è nascosta.
+  segmentazione a 256×144, composizione su canvas, `captureStream`. Nel browser/webview;
+  sul desktop Linux nativo vedi la decisione del 2026-12-10 (`rtc/effects.rs`).
 - **2026-12-07 — Schermo condiviso**: modalità «Fluida» (30 fps, 4 Mbps, mantiene i fps) e
   «Testo nitido» (15 fps, 2,5 Mbps, mantiene la risoluzione), più un livello simulcast
   720p15. Più schermi insieme: fino a 4 affiancati nello stage; clic per fissarne uno.
@@ -583,6 +657,30 @@ le date sono assolute (AAAA-MM-GG).
   `quay.io/minio/minio` non sono più scaricabili.
 
 ## Lezioni apprese / insidie
+
+- **2026-12-10 — `tract-tflite` non accetta operatori custom** né permette di registrarne
+  (il `Registry` è privato): per i modelli MediaPipe togliere gli operatori finali dal
+  flatbuffer e calcolarli a mano (vedi `rtc/effects.rs::load`). `gen` è parola riservata
+  in edition 2024.
+
+- **2026-12-10 — Mai chiamare `Room::get_stats()` sul desktop nativo.** L'app Linux si
+  chiudeva (SIGABRT) appena entrata in chiamata: `libwebrtc` 0.4.2
+  (`native/peer_connection.rs:453`) fa `serde_json::from_str(..).unwrap()` sulle statistiche
+  dentro una callback C++; il JSON di libwebrtc non era valido («key must be a string») e il
+  panic attraverso `cxx` abortisce il processo, senza modo di intercettarlo. Tolta la misura
+  del ping ogni 2 s (`measure_rtt`). Trovato con `gdb` sul `.deb` 0.1.5 contro la produzione.
+
+- **2026-12-09**: la classe `.invite` di `main.css` (schermata d'invito: testo centrato,
+  animazione `pop`) colpisce qualsiasi elemento con quella classe: per la lista del pannello
+  Persone si usa `.invitable`. Con `dx serve` un cambio di classe in `rsx!` arriva solo ai
+  client già aperti (hot reload): una pagina nuova riceve il wasm vecchio finché non si
+  ricompila. ESM di Node ignora `NODE_PATH`: per puppeteer-core globale serve un symlink in
+  `node_modules/` accanto allo script.
+
+- **2026-12-09 — Android a 32 bit impossibile con dioxus 0.7**: `manganis` ha
+  `compile_error!("Only 64-bit Android targets are supported")` su `armv7-linux-androideabi`.
+  I telefoni ARM si coprono con `arm64-v8a`. dx compila una sola ABI per volta e rigenera
+  `res/` con le sue icone a ogni build: le nostre vanno copiate dopo l'ultimo `dx build`.
 - **2026-12-08 — Di nuovo `spawn` cancellato dallo smontaggio**: fissare/archiviare sposta la
   voce in un'altra sezione della barra, il `RoomItem` si smonta e la richiesta non partiva mai
   (nessun errore, solo l'aggiornamento ottimistico). Stesso rischio per l'ultima reazione e
@@ -788,6 +886,11 @@ le date sono assolute (AAAA-MM-GG).
   perché termina la shell. Usare `kill $(pgrep -x fax-server)`.
 
 ## Da fare
+- [ ] Provare sul desktop Linux nativo con una chiamata vera (2026-12-09): CPU di
+      WebKitWebProcess con la camera accesa prima/dopo, nitidezza della webcam ricevuta, tacche
+      e ping, bordo di chi parla, flussi fermi quando si esce dalla vista della chiamata.
+- [ ] Risposte anche a file/GIF dal composer e in bacheca; citazione di un messaggio non
+      ancora caricato (ora «messaggio non caricato»).
 - [ ] Chiave KLIPY in produzione (`KLIPY_API_KEY` in `prod.env`, da partner.klipy.com; in
   «Testing» max 100 richieste/ora, poi chiedere l'accesso Production) e prova di una GIF vera.
 - [ ] Facoltativo: chiamare `POST /api/v1/{key}/gifs/share/{slug}` all'invio (personalizzazione KLIPY).
@@ -819,7 +922,10 @@ le date sono assolute (AAAA-MM-GG).
 - [x] `Dockerfile` per il client web e pipeline CI (2026-12-07). Da provare: `docker build -f
       deploy/Dockerfile.web .` e il primo giro della CI su GitHub.
 - [x] Ottimizzazione condivisione schermo (2026-12-07): da misurare su una rete vera.
-- [x] Effetti webcam: sfocatura e immagine di sfondo (2026-12-07; solo web/webview).
+- [x] Effetti webcam: sfocatura e immagine di sfondo (2026-12-07 web/webview; 2026-12-10
+  desktop Linux nativo).
+- [ ] Provare gli effetti nativi con una webcam vera: anteprima in Impostazioni, chiamata,
+  CPU e fps a 720p (se serve, segmentare un fotogramma sì e uno no).
 - [x] Più schermi condivisi visibili insieme (2026-12-07): da provare con 2+ persone vere.
 - [x] Notifiche di chiamata in app con suoneria e risposta dal banner (2026-12-07).
 - [ ] Notifiche push. Idea: il backend fa da push gateway (`/_matrix/push/v1/notify`) e
@@ -827,5 +933,5 @@ le date sono assolute (AAAA-MM-GG).
 - [x] Verifica dei dispositivi E2EE tra le proprie sessioni (2026-12-07). Resta: verifica di
       altri utenti (dal pannello Membri) e ripristino delle chiavi (backup/recovery).
   - [x] Paginazione infinita della chat (2026-12-07).
-- [x] Icone dell'app da `logo.png` (2026-12-07). Restano: icone Android/iOS (dx 0.7 non le
-      applica) e la prova di un `dx bundle` desktop vero.
+- [x] Icone dell'app da `logo.png` (2026-12-07). Restano: icone iOS (dx 0.7 non le
+      applica; Android fatto 2026-12-09) e la prova di un `dx bundle` desktop vero.

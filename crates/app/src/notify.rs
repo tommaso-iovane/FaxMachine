@@ -23,6 +23,8 @@ pub struct IncomingCall {
     pub caller: String,
     pub room_name: String,
     pub dm: bool,
+    /// Invito personale dal pannello della chiamata.
+    pub invited: bool,
 }
 
 fn js_str(s: &str) -> String {
@@ -70,6 +72,7 @@ pub fn on_message(store: Store, item: &TimelineItem) {
         room_mention,
         file,
         gif,
+        ..
     } = &item.kind
     else {
         return;
@@ -131,6 +134,10 @@ pub fn on_call(mut store: Store, n: CallNotify) {
     if n.sender == me || n.expired(now_ms()) || store.call.peek().is_in(&n.room_id) {
         return;
     }
+    // Invito rivolto ad altri.
+    if !n.targets.is_empty() && !n.targets.contains(&me) {
+        return;
+    }
     let Some(room) = store
         .rooms
         .peek()
@@ -143,16 +150,20 @@ pub fn on_call(mut store: Store, n: CallNotify) {
     spawn_forever(async move {
         let caller = member_name(store, &n.room_id, &n.sender).await;
         let dm = room.dm.is_some();
-        let ring = n.ring || dm;
+        let invited = !n.targets.is_empty();
+        let ring = n.ring || dm || invited;
         let incoming = IncomingCall {
             notify: n.clone(),
             caller: caller.clone(),
             room_name: room.name.clone(),
             dm,
+            invited,
         };
         store.incoming.set(Some(incoming));
         let body = if dm {
             "Chiamata in arrivo".to_string()
+        } else if invited {
+            format!("Ti invita nella chiamata in {}", room.name)
         } else {
             format!("Chiamata avviata in {}", room.name)
         };
