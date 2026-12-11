@@ -37,6 +37,7 @@
     pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
     grid: '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
     screen: '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
+    volume: '<path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6A1.4 1.4 0 0 1 5.4 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/>',
   };
   function icon(name) {
     return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
@@ -72,12 +73,20 @@
   // Condivisioni schermo mostrate insieme nell'area principale.
   const MAX_SIDE_BY_SIDE = 4;
   let stage = null, gridBox = null, mainBox = null, strip = null, parking = null, audioHost = null;
-  const tiles = new Map();     // chiave → { el, video, track, sentW }
+  const tiles = new Map();     // chiave → { el, video, track, sentW, ar }
+  // Riquadro ingrandito a tutta finestra quando la Fullscreen API manca o non regge
+  // (WebView di Android: entra e ne esce subito).
+  let maxed = null;
+  let fsWant = null, fsAt = 0;
+  let aspectTimer = null;
   let renderQueued = false;
   let resizeObs = null;
   let tileObs = null;          // misura dei riquadri (flussi MJPEG nativi)
   let pingTimer = null;
   let lastRtt = 0;
+  // Alta qualità (1080p, più banda) della camera e della condivisione schermo: scelta
+  // per la sola chiamata in corso, spenta a ogni ingresso.
+  let hd = { cam: false, screen: false };
 
   function ensureDom() {
     if (stage) return;
@@ -156,6 +165,12 @@
     return v ? Number(v) || 1 : 0;
   }
 
+  // Attributo `hd` del partecipante: "cam", "screen" o "cam,screen".
+  function hdOf(p, what) {
+    const v = (p.attributes && p.attributes.hd) || "";
+    return v.split(",").includes(what);
+  }
+
   // Ping del canale di segnalazione (proprietà interna di livekit-client, se c'è).
   function rtt() {
     try { return Math.round((room && room.engine && room.engine.client && room.engine.client.rtt) || 0); } catch (_) { return 0; }
@@ -172,6 +187,8 @@
       cam: !!(lp && lp.isCameraEnabled),
       screen: !!(lp && lp.isScreenShareEnabled),
       hand: !!(lp && handOf(lp)),
+      hd_cam: hd.cam,
+      hd_screen: hd.screen,
       participants: participants().map((p) => ({
         id: p.identity,
         user: mxid(p),
@@ -182,6 +199,8 @@
         screen: !!p.isScreenShareEnabled,
         speaking: speakingOf(p),
         hand: handOf(p),
+        hd_cam: hdOf(p, "cam"),
+        hd_screen: hdOf(p, "screen"),
       })),
     };
   }
@@ -273,13 +292,89 @@
     return pub.track;
   }
 
+  // ---------- schermo intero ----------
+  function fsElement() { return document.fullscreenElement || document.webkitFullscreenElement || null; }
+  function isFull(el) { return fsElement() === el || maxed === el; }
+  function maximize(el) {
+    if (maxed && maxed !== el) maxed.classList.remove("maximized");
+    maxed = el;
+    el.classList.add("maximized");
+  }
+  function exitFull() {
+    fsWant = null;
+    const fs = fsElement();
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (fs && exit) {
+      try { const r = exit.call(document); if (r && r.catch) r.catch(() => {}); } catch (_) {}
+    }
+    if (maxed) { maxed.classList.remove("maximized"); maxed = null; changed(); }
+  }
+  function toggleFull(el) {
+    if (fsElement() || maxed) { exitFull(); return; }
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    const enabled = document.fullscreenEnabled || document.webkitFullscreenEnabled;
+    if (!req || enabled === false) { maximize(el); return; }
+    fsWant = el;
+    fsAt = performance.now();
+    try {
+      const r = req.call(el);
+      if (r && r.catch) r.catch(() => { if (fsWant === el) { fsWant = null; maximize(el); } });
+    } catch (_) { fsWant = null; maximize(el); }
+  }
+  function onFullscreenChange() {
+    const fs = fsElement();
+    if (!fs && fsWant && performance.now() - fsAt < 1500) {
+      // Uscita subito dopo l'ingresso senza averla chiesta: la piattaforma non regge lo
+      // schermo intero vero, si ripiega sul riquadro a tutta finestra.
+      const el = fsWant;
+      fsWant = null;
+      if (el.isConnected) maximize(el);
+    } else if (!fs) {
+      fsWant = null;
+    }
+    // Gli spostamenti rimandati durante lo schermo intero si applicano ora.
+    changed();
+  }
+  document.addEventListener("fullscreenchange", onFullscreenChange);
+  document.addEventListener("webkitfullscreenchange", onFullscreenChange);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && maxed) exitFull(); });
+
+  // ---------- proporzioni dei video ----------
+  // Una camera in verticale (telefono) ha il riquadro in verticale, invece di un 16:9
+  // che la ritaglia. `ar` = larghezza/altezza del video se verticale, 0 altrimenti.
+  function mediaSize(m) {
+    if (!m) return [0, 0];
+    return m.tagName === "VIDEO" ? [m.videoWidth, m.videoHeight] : [m.naturalWidth, m.naturalHeight];
+  }
+  function checkAspect(t) {
+    const [w, h] = mediaSize(t.track ? t.video : null);
+    const ar = w && h && h > w * 1.05 ? Math.max(0.45, w / h) : 0;
+    if (Math.abs(ar - (t.ar || 0)) < 0.01) return false;
+    t.ar = ar;
+    t.el.classList.toggle("portrait", ar > 0);
+    if (ar) t.el.style.setProperty("--ar", ar.toFixed(4));
+    else t.el.style.removeProperty("--ar");
+    return true;
+  }
+  function checkAspects() {
+    let changedAny = false;
+    for (const t of tiles.values()) changedAny = checkAspect(t) || changedAny;
+    if (changedAny) layoutGrid();
+    // Con i flussi MJPEG nativi non c'è un evento per il cambio di misura: si controlla
+    // ogni secondo finché ci sono riquadri.
+    if (tiles.size && !aspectTimer) aspectTimer = setInterval(checkAspects, 1000);
+    if (!tiles.size && aspectTimer) { clearInterval(aspectTimer); aspectTimer = null; }
+  }
+
   function makeTile(key) {
     const el = document.createElement("div");
     el.className = "tile";
     el.dataset.key = key;
     el.innerHTML =
       '<div class="tile-avatar"><span class="tile-initials"></span></div>' +
-      '<div class="tile-badges"><span class="tile-hand" title="Mano alzata">' + icon("hand") + "</span></div>" +
+      '<div class="tile-badges"><span class="tile-hand" title="Mano alzata">' + icon("hand") + "</span>" +
+      '<span class="tile-hd" title="Alta qualità (1080p)">HD</span>' +
+      '<span class="tile-sb" title="Soundboard">' + icon("volume") + '<span class="tile-sb-name"></span></span></div>' +
       '<div class="tile-actions">' +
       '<button type="button" class="tile-btn" data-act="pin" title="Metti in evidenza">' + icon("pin") + "</button>" +
       '<button type="button" class="tile-btn" data-act="full" title="Schermo intero">' + icon("expand") + "</button>" +
@@ -289,10 +384,11 @@
       const act = e.target.closest("[data-act]");
       if (act && act.dataset.act === "full") {
         e.stopPropagation();
-        if (document.fullscreenElement) document.exitFullscreen();
-        else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
+        toggleFull(el);
         return;
       }
+      // A schermo intero un clic non cambia la disposizione della griglia.
+      if (isFull(el)) return;
       // Clic su un riquadro → in evidenza da solo. Clic su quello già in evidenza:
       // - tra più schermi affiancati → resta solo lui;
       // - schermo fissato mentre altri condividono → di nuovo tutti gli schermi;
@@ -303,10 +399,8 @@
       else pin = "grid";
       changed();
     });
-    el.addEventListener("dblclick", () => {
-      if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
-    });
-    const t = { el, video: null, track: null, sentW: 0 };
+    el.addEventListener("dblclick", () => toggleFull(el));
+    const t = { el, video: null, track: null, sentW: 0, ar: 0 };
     tiles.set(key, t);
     if (tileObs) tileObs.observe(el);
     return t;
@@ -327,6 +421,7 @@
       img.draggable = false;
       img.decoding = "async";
       if (local && !screen) img.classList.add("mirror");
+      img.addEventListener("load", () => { if (checkAspect(t)) layoutGrid(); });
       t.el.prepend(img);
       t.video = img;
       // A griglia nascosta il flusso parte solo quando la vista torna visibile.
@@ -337,10 +432,15 @@
       v.playsInline = true;
       v.muted = true; // l'audio passa dagli elementi <audio> separati
       if (local && !screen) v.classList.add("mirror");
+      // `resize` arriva anche quando il telefono di chi trasmette ruota.
+      const fit = () => { if (checkAspect(t)) layoutGrid(); };
+      v.addEventListener("loadedmetadata", fit);
+      v.addEventListener("resize", fit);
       t.el.prepend(v);
       track.attach(v);
       t.video = v;
     }
+    checkAspect(t);
   }
 
   // Partecipanti in forma comune ai due motori.
@@ -349,6 +449,7 @@
       return (nat.participants || []).map((p) => ({
         id: p.id, user: p.user, local: !!p.local, mic: !!p.mic, speaking: !!p.speaking,
         hand: p.hand || 0, cam: p.cam_url || null, screen: p.screen_url || null,
+        hdCam: !!p.hd_cam, hdScreen: !!p.hd_screen,
       }));
     }
     const lp = room.localParticipant;
@@ -357,6 +458,7 @@
       id: p.identity, user: mxid(p), local: p === lp, mic: !!p.isMicrophoneEnabled,
       speaking: speakingOf(p), hand: handOf(p), cam: videoTrack(p, S.Camera),
       screen: p.isScreenShareEnabled ? videoTrack(p, S.ScreenShare) : null,
+      hdCam: hdOf(p, "cam"), hdScreen: hdOf(p, "screen"),
     }));
   }
 
@@ -373,6 +475,10 @@
     c.toggle("speaking", !screen && p.speaking && p.mic);
     c.toggle("mic-off", !screen && !p.mic);
     c.toggle("hand", !screen && !!p.hand);
+    c.toggle("hd", !!track && (screen ? p.hdScreen : p.hdCam));
+    const sb = screen ? null : sbOf(p.user);
+    c.toggle("sb", !!sb);
+    t.el.querySelector(".tile-sb-name").textContent = sb ? sb.name : "";
     const av = t.el.querySelector(".tile-avatar");
     av.style.setProperty("--h", hue(p.user));
     t.el.querySelector(".tile-initials").textContent = initials(p.user);
@@ -404,7 +510,10 @@
     const all = [...screens, ...order];
     const live = new Set(all.map((t) => t.el.dataset.key));
     for (const [k, t] of tiles) {
-      if (!live.has(k)) { setVideo(t, null); if (tileObs) tileObs.unobserve(t.el); t.el.remove(); tiles.delete(k); }
+      if (!live.has(k)) {
+        if (maxed === t.el) maxed = null;
+        setVideo(t, null); if (tileObs) tileObs.unobserve(t.el); t.el.remove(); tiles.delete(k);
+      }
     }
     if (pin && pin !== "grid" && !tiles.has(pin)) pin = null;
 
@@ -422,28 +531,47 @@
       t.el.classList.toggle("main", main);
       t.el.classList.toggle("pinned", main && pin === t.el.dataset.key);
       const parent = focus.length ? (main ? mainBox : strip) : gridBox;
-      if (t.el.parentElement !== parent) parent.appendChild(t.el);
+      // Spostare nel DOM l'elemento a schermo intero fa uscire dallo schermo intero:
+      // resta dov'è finché non se ne esce (poi `fullscreenchange` ridisegna).
+      if (t.el.parentElement !== parent && t.el !== fsElement()) parent.appendChild(t.el);
     }
-    // Ordine stabile nella griglia, nella striscia e tra gli schermi affiancati.
-    for (const t of all) t.el.parentElement.appendChild(t.el);
+    // Ordine stabile nella griglia, nella striscia e tra gli schermi affiancati, toccando
+    // il DOM solo se l'ordine è davvero cambiato (vedi sopra).
+    const fs = fsElement();
+    for (const box of [gridBox, mainBox, strip]) {
+      const want = all.map((t) => t.el).filter((el) => el.parentElement === box);
+      const have = [...box.children];
+      if (want.length === have.length && want.every((el, i) => el === have[i])) continue;
+      if (fs && box.contains(fs)) continue;
+      for (const el of want) box.appendChild(el);
+    }
+    checkAspects();
     layoutGrid();
     playAll();
   }
 
-  // Sceglie il numero di colonne che rende i riquadri 16:9 più grandi possibile.
+  // Sceglie l'altezza comune dei riquadri più grande possibile: ogni riquadro è largo
+  // altezza × proporzioni (16:9, o quelle del video se è in verticale) e le righe vanno a
+  // capo come nel flex-wrap della griglia.
   function layoutGrid() {
     if (!gridBox || stage.classList.contains("focus")) return;
-    const n = gridBox.children.length;
-    const W = gridBox.clientWidth, H = gridBox.clientHeight;
-    if (!n || !W || !H) return;
+    const items = [...gridBox.children];
+    const W = gridBox.clientWidth - 1, H = gridBox.clientHeight;
+    if (!items.length || W <= 0 || !H) return;
     const gap = 8;
-    let best = 0;
-    for (let cols = 1; cols <= n; cols++) {
-      const rows = Math.ceil(n / cols);
-      const w = Math.min((W - gap * (cols - 1)) / cols, ((H - gap * (rows - 1)) / rows) * 16 / 9);
-      if (w > best) best = w;
-    }
-    gridBox.style.setProperty("--tile-w", Math.floor(best) + "px");
+    const ars = items.map((el) => { const t = tiles.get(el.dataset.key); return t && t.ar ? t.ar : 16 / 9; });
+    const fits = (h) => {
+      let rows = 1, x = 0;
+      for (const a of ars) {
+        const w = a * h;
+        if (w > W) return false;
+        if (x > 0 && x + gap + w > W) { rows++; x = w; } else x += (x > 0 ? gap : 0) + w;
+      }
+      return rows * h + (rows - 1) * gap <= H;
+    };
+    let lo = 0, hi = H;
+    for (let i = 0; i < 20; i++) { const mid = (lo + hi) / 2; if (fits(mid)) lo = mid; else hi = mid; }
+    gridBox.style.setProperty("--tile-h", Math.floor(lo) + "px");
   }
 
   function playAll() {
@@ -491,43 +619,84 @@
   // Un suono è un messaggio dati a tutti ({ t: "sb", id } per quelli inclusi nell'app,
   // { t: "sb", url, name } per quelli della stanza): ognuno lo riproduce da sé, col
   // proprio volume, a meno di aver silenziato la soundboard.
+  // Cliccare di nuovo un suono che si sta suonando lo ferma per tutti ({ t: "sb-stop" }).
+  // Mentre un suono suona, il riquadro di chi l'ha mandato è evidenziato.
   const SB_TOPIC = "soundboard";
   const SB_MAX_MS = 10000;
-  let sbPlaying = [];
+  let sbPlaying = [];          // { a, from, key, name, timer }
+  function sbKey(msg) { return String(msg.key || msg.id || msg.url || ""); }
+  function sbOf(user) { return sbPlaying.find((x) => x.from && x.from === user) || null; }
+  function sbDone(entry) {
+    if (!sbPlaying.includes(entry)) return;
+    clearTimeout(entry.timer);
+    try { entry.a.pause(); } catch (_) {}
+    sbPlaying = sbPlaying.filter((x) => x !== entry);
+    changed();
+  }
+  function stopSoundsOf(from, key) {
+    for (const x of sbPlaying.slice()) if (x.from === (from || "") && (!key || x.key === key)) sbDone(x);
+  }
   function soundUrl(msg) {
     if (msg.url) return msg.url;
     const base = window.FAX_SOUNDBOARD_BASE || "";
     return msg.id && /^[\w-]+$/.test(msg.id) ? base + "/" + msg.id + "/" + msg.id + ".mp3" : null;
   }
-  async function playSound(msg) {
+  // Suona (o ferma) un suono arrivato da un altro partecipante, o il proprio (`own`:
+  // si sente anche con la soundboard silenziata, che riguarda solo i suoni degli altri).
+  async function playSound(msg, own) {
+    if (!msg) return false;
+    if (msg.t === "sb-stop") { stopSoundsOf(msg.from, sbKey(msg)); return true; }
+    if (msg.t !== "sb") return false;
     const pr = prefs();
-    if (pr.soundboardMuted || !msg || msg.t !== "sb") return false;
+    if (pr.soundboardMuted && !own) return false;
     const url = soundUrl(msg);
     // I suoni della stanza sono URL dello storage: solo http(s), niente altri schemi.
     if (!url || (msg.url && !/^https?:\/\//.test(msg.url))) return false;
+    // Un nuovo suono della stessa persona prende il posto del precedente.
+    stopSoundsOf(msg.from);
     const a = new Audio(url);
     a.volume = (pr.volume / 100) * (pr.soundboardVolume == null ? 0.8 : pr.soundboardVolume / 100);
-    if (pr.audioOutput && a.setSinkId) { try { await a.setSinkId(pr.audioOutput); } catch (_) {} }
-    sbPlaying = sbPlaying.filter((x) => !x.ended);
-    sbPlaying.push(a);
+    const entry = { a, from: String(msg.from || ""), key: sbKey(msg), name: String(msg.name || "").slice(0, 60), timer: 0 };
     // Al massimo 10 secondi, come i suoni caricati dagli utenti.
-    const stop = setTimeout(() => { a.pause(); }, SB_MAX_MS);
-    a.addEventListener("ended", () => clearTimeout(stop));
-    try { await a.play(); } catch (e) { console.warn("faxCall: suono", e); return false; }
+    entry.timer = setTimeout(() => sbDone(entry), SB_MAX_MS);
+    a.addEventListener("ended", () => sbDone(entry));
+    a.addEventListener("error", () => sbDone(entry));
+    sbPlaying.push(entry);
+    changed();
+    if (pr.audioOutput && a.setSinkId) { try { await a.setSinkId(pr.audioOutput); } catch (_) {} }
+    if (!sbPlaying.includes(entry)) return false; // fermato nel frattempo
+    try { await a.play(); } catch (e) { console.warn("faxCall: suono", e); sbDone(entry); return false; }
     return true;
   }
   function stopSounds() {
-    for (const a of sbPlaying) { try { a.pause(); } catch (_) {} }
-    sbPlaying = [];
+    for (const x of sbPlaying.slice()) sbDone(x);
+  }
+  // Prima la parte locale: il proprio suono parte (o si ferma) subito, senza aspettare la
+  // rete. Restituisce il messaggio da mandare agli altri: il suono, o il suo stop se era
+  // già in corso (secondo clic sullo stesso suono).
+  function localSound(msg) {
+    const key = sbKey(msg);
+    const from = String(msg.from || "");
+    const mine = sbPlaying.some((x) => x.from === from && x.key === key);
+    const out = mine ? { t: "sb-stop", from, key } : msg;
+    playSound(out, true);
+    return out;
   }
   // Manda il suono a tutti e lo suona anche qui (i messaggi dati non tornano al mittente).
   async function sendSound(msg) {
     const r = room;
     if (!r) throw new Error("non sei in chiamata");
-    const data = new TextEncoder().encode(JSON.stringify(msg));
+    const out = localSound(msg);
+    const data = new TextEncoder().encode(JSON.stringify(out));
     await r.localParticipant.publishData(data, { reliable: true, topic: SB_TOPIC });
-    playSound(msg);
-    return true;
+    return out.t === "sb" ? "playing" : "stopped";
+  }
+  // Si risolve quando il suono `key` di `from` smette di suonare qui.
+  function soundEnded(from, key) {
+    return new Promise((res) => {
+      const tick = () => (sbPlaying.some((x) => x.from === from && x.key === key) ? setTimeout(tick, 200) : res(true));
+      tick();
+    });
   }
 
   // ---------- API ----------
@@ -542,6 +711,7 @@
     status = "connecting";
     pin = null;
     knownScreens = new Set();
+    hd = { cam: false, screen: false };
     const pr = prefs();
     const VP = LK.VideoPresets || {};
     const r = new LK.Room({
@@ -551,10 +721,9 @@
       dynacast: true,
       publishDefaults: {
         simulcast: true,
-        // Camera: 720p30 a 2,5 Mbps (i predefiniti sono 1,7 Mbps) e strati 180p/540p
-        // invece di 180p/360p, così i riquadri medi non scendono a 360p.
-        videoEncoding: { maxBitrate: 2500000, maxFramerate: 30 },
-        videoSimulcastLayers: VP.h180 && VP.h540 ? [VP.h180, VP.h540] : undefined,
+        // Camera: vedi `camOptions()` (720p30 a 2,5 Mbps, o 1080p in alta qualità).
+        videoEncoding: camOptions().publish.videoEncoding,
+        videoSimulcastLayers: camOptions().publish.videoSimulcastLayers,
         // Simulcast anche sulla condivisione schermo: chi ha una linea lenta riceve uno
         // strato leggero (720p a 5 fps) invece di bloccarsi sul 1080p.
         screenShareSimulcastLayers:
@@ -630,7 +799,8 @@
     } catch (e) { warning = "Microfono non disponibile: " + (e.message || e); }
     try {
       if (opts.cam) {
-        await r.localParticipant.setCameraEnabled(true);
+        const o = camOptions();
+        await r.localParticipant.setCameraEnabled(true, o.capture, o.publish);
         warning = (await applyEffectSafe()) || warning;
       }
     } catch (e) { warning = "Camera non disponibile: " + (e.message || e); }
@@ -645,10 +815,11 @@
     pingTimer = null;
     stopMeters();
     pin = null;
+    hd = { cam: false, screen: false };
     render();
     if (audioHost) audioHost.innerHTML = "";
     stopSounds();
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    exitFull();
     emit();
   }
 
@@ -676,7 +847,12 @@
 
   async function toggleCam() {
     const p = lp();
-    await p.setCameraEnabled(!p.isCameraEnabled);
+    if (p.isCameraEnabled) {
+      await p.setCameraEnabled(false);
+    } else {
+      const o = camOptions();
+      await p.setCameraEnabled(true, o.capture, o.publish);
+    }
     if (p.isCameraEnabled) await applyEffectSafe();
     changed();
     return p.isCameraEnabled;
@@ -705,14 +881,62 @@
     return null;
   }
 
+  // Opzioni di cattura e di pubblicazione della camera.
+  // Normale: 720p30 a 2,5 Mbps (i predefiniti di LiveKit sono 1,7 Mbps) e strati
+  // simulcast 180p/540p invece di 180p/360p, così i riquadri medi non scendono a 360p.
+  // Alta qualità: 1080p30 a 5 Mbps con strati 360p/720p. Il simulcast resta: chi ha poca
+  // banda o un riquadro piccolo riceve uno strato basso, e con `dynacast` il 1080p si
+  // codifica solo se qualcuno lo guarda davvero.
+  function camOptions() {
+    const LK = window.LivekitClient;
+    const VP = (LK && LK.VideoPresets) || {};
+    const pr = prefs();
+    const capture = Object.assign(
+      { resolution: hd.cam ? { width: 1920, height: 1080, frameRate: 30 } : { width: 1280, height: 720, frameRate: 30 } },
+      pr.videoInput ? { deviceId: pr.videoInput } : {},
+    );
+    const publish = hd.cam
+      ? {
+          videoEncoding: { maxBitrate: 5000000, maxFramerate: 30 },
+          videoSimulcastLayers: VP.h360 && VP.h720 ? [VP.h360, VP.h720] : undefined,
+        }
+      : {
+          videoEncoding: { maxBitrate: 2500000, maxFramerate: 30 },
+          videoSimulcastLayers: VP.h180 && VP.h540 ? [VP.h180, VP.h540] : undefined,
+        };
+    return { capture, publish };
+  }
+
   // Opzioni di cattura e di pubblicazione della condivisione schermo.
   // Le impostazioni predefinite di LiveKit (1080p a 15 fps, risoluzione prima di tutto, e
   // uno strato simulcast a 5 fps) danno pochi fotogrammi anche con una buona connessione.
   // In modalità «fluida» si chiedono 30 fps e, se la banda o la CPU non bastano, si
   // sacrifica la risoluzione invece dei fotogrammi; «testo nitido» fa il contrario.
+  // In alta qualità i fotogrammi raddoppiano (60 fps fluida, 30 testo nitido) e la banda
+  // sale a 8 / 6 Mbps, con strati 360p15 e 720p per chi guarda in piccolo o ha poca banda.
+  // Si resta su VP8 con simulcast: con VP9 livekit-client pubblica la condivisione
+  // schermo in un solo strato (L1T3), e chi ha una linea lenta resterebbe senza.
   function screenOptions() {
     const LK = window.LivekitClient;
+    const SP = (LK && LK.ScreenSharePresets) || {};
     const motion = prefs().screenMode !== "detail";
+    if (hd.screen) {
+      const fps = motion ? 60 : 30;
+      const top = motion ? SP.h720fps30 : SP.h720fps15;
+      return {
+        capture: {
+          audio: true,
+          selfBrowserSurface: "exclude",
+          resolution: { width: 1920, height: 1080, frameRate: fps },
+          contentHint: motion ? "motion" : "detail",
+        },
+        publish: {
+          screenShareEncoding: { maxBitrate: motion ? 8000000 : 6000000, maxFramerate: fps },
+          degradationPreference: motion ? "maintain-framerate" : "maintain-resolution",
+          screenShareSimulcastLayers: SP.h360fps15 && top ? [SP.h360fps15, top] : undefined,
+        },
+      };
+    }
     const fps = motion ? 30 : 15;
     const capture = {
       audio: true,
@@ -746,6 +970,65 @@
     }
     changed();
     return p.isScreenShareEnabled;
+  }
+
+  // Pubblica agli altri quali video sono in alta qualità (badge «HD» sui riquadri).
+  async function publishHd(p) {
+    const v = [hd.cam && "cam", hd.screen && "screen"].filter(Boolean).join(",");
+    try { await p.setAttributes({ hd: v }); } catch (e) { console.warn("faxCall: attributo hd", e); }
+  }
+
+  // Attiva o spegne l'alta qualità di camera e schermo. La codifica di una traccia
+  // pubblicata non si cambia al volo: la si ripubblica (gli altri la perdono per circa
+  // un secondo). Lo schermo riusa la stessa cattura, quindi il selettore non ricompare.
+  async function setQuality(q) {
+    const before = hd;
+    hd = { cam: !!(q && q.cam), screen: !!(q && q.screen) };
+    if (!room) return hd;
+    const p = room.localParticipant;
+    const S = LivekitClient.Track.Source;
+    await publishHd(p);
+    let warning = null;
+    if (hd.cam !== before.cam) {
+      const pub = p.getTrackPublication(S.Camera);
+      // Anche con la camera spenta (traccia in muto) la si toglie: alla riaccensione
+      // userebbe ancora la vecchia risoluzione.
+      if (pub && pub.track) {
+        const on = p.isCameraEnabled;
+        await p.unpublishTrack(pub.track, true);
+        if (on) {
+          try {
+            const o = camOptions();
+            await p.setCameraEnabled(true, o.capture, o.publish);
+            warning = await applyEffectSafe();
+          } catch (e) { warning = "Camera non disponibile: " + (e.message || e); }
+        }
+      }
+    }
+    if (hd.screen !== before.screen) {
+      const pub = p.getTrackPublication(S.ScreenShare);
+      const t = pub && pub.track;
+      if (t) {
+        const o = screenOptions();
+        const res = o.capture.resolution;
+        await p.unpublishTrack(t, false);
+        try {
+          await t.mediaStreamTrack.applyConstraints({
+            width: { ideal: res.width }, height: { ideal: res.height }, frameRate: { ideal: res.frameRate },
+          });
+        } catch (e) { console.warn("faxCall: vincoli dello schermo", e); }
+        try {
+          await p.publishTrack(t, Object.assign({ source: S.ScreenShare }, o.publish));
+        } catch (e) {
+          // Senza video si toglie anche l'audio della condivisione.
+          try { await p.setScreenShareEnabled(false); } catch (_) {}
+          t.stop();
+          warning = "Condivisione schermo interrotta: " + (e.message || e);
+        }
+      }
+    }
+    changed();
+    return { cam: hd.cam, screen: hd.screen, warning };
   }
 
   async function toggleHand() {
@@ -784,7 +1067,7 @@
   function nativeState(st) {
     ensureDom();
     if (!st || st.status === "idle") {
-      if (nat) { nat = null; status = "idle"; pin = null; render(); if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); }
+      if (nat) { nat = null; status = "idle"; pin = null; stopSounds(); exitFull(); render(); }
       return true;
     }
     if (!nat) { pin = null; knownScreens = new Set(); }
@@ -836,6 +1119,9 @@
     const next = Object.assign({}, before, patch || {});
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch (_) {}
     const r = room;
+    // L'effetto della webcam che non parte: la preferenza resta salvata, ma la UI
+    // deve saperlo (altrimenti l'opzione risulta scelta senza effetto visibile).
+    let fxError = null;
     if (r) {
       try {
         if (next.audioInput !== before.audioInput) await r.switchActiveDevice("audioinput", next.audioInput || "default");
@@ -843,7 +1129,10 @@
         if (next.audioOutput !== before.audioOutput) await r.switchActiveDevice("audiooutput", next.audioOutput || "default");
       } catch (e) { console.warn("faxCall: cambio dispositivo", e); }
       if (next.bgEffect !== before.bgEffect || next.bgImage !== before.bgImage) {
-        try { await applyEffect(); } catch (e) { console.warn("faxCall: effetto", e); }
+        try { await applyEffect(); } catch (e) {
+          console.warn("faxCall: effetto", e);
+          fxError = (e && e.message) || String(e);
+        }
       }
       const proc = ["echoCancellation", "noiseSuppression", "autoGainControl"];
       if (proc.some((k) => next[k] !== before[k])) {
@@ -855,6 +1144,7 @@
     }
     if (next.volume !== before.volume) applyVolumes();
     if (next.soundboardMuted) stopSounds();
+    if (fxError) throw new Error("effetto della webcam non disponibile (" + fxError + ")");
     return next;
   }
 
@@ -947,9 +1237,9 @@
   }
 
   window.faxCall = {
-    join, leave, toggleMic, toggleCam, toggleScreen, toggleHand, lowerHand,
+    join, leave, toggleMic, toggleCam, toggleScreen, toggleHand, lowerHand, setQuality,
     mount, unmount, showGrid, subscribe, nativeState, state: () => (room ? snapshot() : { status }),
     prefs, setPrefs, devices, startMicTest, stopMicTest, testSpeaker,
-    userAudio, setUserAudio, playSound, sendSound,
+    userAudio, setUserAudio, playSound, sendSound, localSound, soundEnded,
   };
 })();

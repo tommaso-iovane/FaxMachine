@@ -417,7 +417,7 @@ fn FilePreview(room_id: String, entry: FileEntry, on_close: EventHandler<()>) ->
             return None;
         }
         let u = url.read().clone().flatten()?;
-        let res = reqwest::get(&u).await.ok()?;
+        let res = crate::api::http_client().get(&u).send().await.ok()?;
         res.error_for_status().ok()?.text().await.ok()
     });
     let lang = ext(&entry.name);

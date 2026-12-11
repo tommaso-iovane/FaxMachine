@@ -70,8 +70,11 @@ enum PutError {
     Fatal(anyhow::Error),
 }
 
-fn http_client() -> reqwest::Client {
+pub(crate) fn http_client() -> reqwest::Client {
     let b = reqwest::Client::builder();
+    // Android: CA di sistema lette dai file, senza il verificatore di piattaforma (vedi tls.rs).
+    #[cfg(target_os = "android")]
+    let b = b.tls_certs_only(crate::tls::roots());
     #[cfg(not(target_arch = "wasm32"))]
     // Niente timeout totale (gli upload grandi su linee lente durano minuti), ma una
     // connessione che non si apre o resta muta viene chiusa.

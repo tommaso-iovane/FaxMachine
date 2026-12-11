@@ -1,4 +1,5 @@
 use dioxus::prelude::*;
+use futures::FutureExt;
 
 use crate::{matrix, store::Store, ui::icons::Icon};
 
@@ -45,9 +46,14 @@ pub fn Login() -> Element {
             } else {
                 api_url().trim().to_string()
             };
-            match matrix::login(&hs, &api, username().trim(), &password()).await {
-                Ok((client, saved)) => store.start(client, &saved.api_url).await,
-                Err(e) => store.set_error(format!("Login fallito: {e}")),
+            // Un panic nel login (es. TLS su Android) non deve lasciare il pulsante bloccato
+            // su «Accesso in corso…»: lo si trasforma in un errore e si può riprovare.
+            let (user, pass) = (username().trim().to_string(), password());
+            let attempt = matrix::login(&hs, &api, &user, &pass);
+            match std::panic::AssertUnwindSafe(attempt).catch_unwind().await {
+                Ok(Ok((client, saved))) => store.start(client, &saved.api_url).await,
+                Ok(Err(e)) => store.set_error(format!("Login fallito: {e}")),
+                Err(_) => store.set_error("Login fallito: errore interno dell'app (vedi i log)"),
             }
             busy.set(false);
         });

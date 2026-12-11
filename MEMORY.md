@@ -6,6 +6,47 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Stato attuale (aggiornato 2026-12-11)
 
+- **2026-12-11: 7 punti di `TODO.md`** (ricerca, menu su mobile, camera verticale, login
+  Android, schermo intero, soundboard, workflow di release). Verificato con Chrome headless
+  (puppeteer-core, `admin` + `admtest` in «E2E nuove funzioni», build web di sviluppo,
+  camera finta verticale 360×640 da un `.y4m`), 16/16: riquadro verticale per la camera
+  verticale e 16:9 per l'altra; schermo intero che resta dopo 20 ridisegni; ripiego a tutta
+  finestra se la Fullscreen API rifiuta, Esc per uscire; soundboard evidenziata sul proprio
+  riquadro e su quello visto dall'altro (badge col nome), secondo clic che la ferma per
+  entrambi; a 390 px soundboard/Effetti/HD e menu utente dentro lo schermo; ricerca a 38 px
+  con `.app-root.framed`. Clippy 0 warning su nativo, wasm, desktop e
+  `aarch64-linux-android` (mobile). **Non provati**: login sull'APK vero (fix TLS solo
+  compilato), schermo intero in WebKitGTK e nella WebView di Android, il workflow di
+  release su GitHub (YAML valido, passo delle note provato in locale).
+
+- **2026-12-11: qualità HD in chiamata (opt-in per chiamata)**. Pulsante «Qualità HD»
+  nei controlli → pannello con due interruttori: «Webcam HD» (1080p30, 5 Mbps, strati
+  360p/720p) e «Condivisione schermo HD» (60 fps / 8 Mbps in «Fluida», 30 fps / 6 Mbps in
+  «Testo nitido», strati 360p15 + 720p). Spenti a ogni ingresso; badge «HD» sui riquadri
+  (attributo `hd` del partecipante). Web: `faxCall.setQuality`; nativo:
+  `rtc::set_quality` (camera riaperta a 1080p se offerta in MJPEG, schermo ripubblicato
+  dalla stessa cattura). Lo schermo nativo ora è sempre ridotto a stare in 1920×1080
+  (`screen::fit`). Clippy 0 warning su nativo, desktop e wasm. Verificato con Chrome
+  headless (puppeteer-core, camera/schermo finti, `admin` + `admtest` in «E2E nuove
+  funzioni», build web di sviluppo): con HD attivo e il riquadro fissato a HiDPI l'altro
+  riceve camera e schermo a 1920×1080 (strati q/h/f pubblicati, `getSettings` dello schermo
+  60 fps); senza HD la camera torna a 720p; badge «HD» sui riquadri visto dall'altro;
+  uscita e rientro → HD spento. **Non provati**: desktop Linux nativo (solo compilato),
+  Android, qualità e CPU reali (headless si ferma a ~20 fps).
+
+- **2026-12-11: effetti della webcam cambiabili durante la chiamata**. Pulsante «Effetti»
+  nella barra dei controlli (`CallEffects` in `ui/call.rs`, popover con lo stile della
+  soundboard): Nessuno / Sfocato / Immagine, con caricamento dell'immagine
+  (`settings::background_image`, condivisa con le Impostazioni). Salva in `bgEffect`/`bgImage`
+  con `setPrefs`, che lo applica subito (web: `applyEffect`; desktop Linux: `rtc::effects::set`).
+  `setPrefs` ora **lancia un errore** se l'effetto non parte (prima solo `console.warn`: la UI
+  mostrava l'opzione scelta senza effetto). Verificato con Chrome headless (build web di
+  sviluppo, `admin` nella stanza «E2E nuove funzioni», camera finta): pannello, scelta salvata,
+  toast d'errore quando MediaPipe non ha WebGL, ritorno a «Nessuno», chiusura. **Non visto**
+  l'effetto applicato davvero: in headless non c'è WebGL, e con `--enable-unsafe-swiftshader`
+  la pagina non si carica. Nemmeno provato sul desktop Linux nativo. Clippy 0 warning su
+  nativo, desktop e wasm.
+
 - **2026-12-11: 14 punti di `TODO.md`**. Verificato con Chrome headless (puppeteer-core,
   `admin` + `admtest` nella stanza «E2E nuove funzioni», build web di sviluppo, backend
   `:8090`): presenza (pallini online/inattivo, «N online» in Membri), digitazione veloce
@@ -297,6 +338,33 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+
+- **2026-12-11 — Android: CA di sistema dai file, non `rustls-platform-verifier`**.
+  reqwest 0.13 (anche quello di matrix-sdk) verifica col verificatore di piattaforma, che su
+  Android vuole l'init JNI e le sue classi Kotlin: senza, panic alla prima connessione TLS
+  (login bloccato su «Accesso in corso…»). `src/tls.rs` legge le CA da
+  `/apex/com.android.conscrypt/cacerts` o `/system/etc/security/cacerts` e le passa con
+  `tls_certs_only` (api.rs) e `disable_built_in_root_certificates` +
+  `add_root_certificates` (matrix.rs). Ogni nuovo client reqwest deve passare da
+  `api::http_client()`. Il login gira anche dentro `catch_unwind`.
+- **2026-12-11 — Soundboard: messaggio `{ t: "sb-stop", from, key }`** per fermare un suono
+  per tutti; `key` = id del suono incluso o percorso del file della stanza (l'URL presigned
+  cambia per utente). Il mittente suona/ferma in locale *prima* di pubblicare
+  (`faxCall.localSound`), e i propri suoni si sentono anche con «Silenzia» (che vale solo
+  per quelli degli altri). Lo stop non ha la pausa anti-spam.
+- **2026-12-11 — Release**: `.github/workflows/release.yml` parte quando cambia
+  `Cargo.toml` su main e manca il tag `v<versione>`; build con `scripts/build.sh` su
+  Linux (ubuntu-22.04), Windows, macOS (bash da brew), Android (NDK 27.2), web; release solo
+  se tutte riescono. Niente iOS (serve la firma). APK firmato con la chiave di debug.
+
+- **2026-12-11 — Alta qualità come scelta per chiamata, non preferenza salvata**
+  (richiesta dell'utente: opt-in in ogni chiamata, spenta di default). Il simulcast resta
+  anche in HD (chi ha poca banda o un riquadro piccolo riceve uno strato basso; con
+  `dynacast` il 1080p si codifica solo se qualcuno lo guarda). Cambiare HD a traccia
+  pubblicata = ripubblicarla (la codifica non si cambia al volo): circa un secondo di buco
+  per chi guarda. Sul web lo schermo HD resta VP8: con VP9 livekit-client pubblica la
+  condivisione in un solo strato SVC (`L1T3`) e chi ha poca banda resterebbe senza.
+  Banda: ogni spettatore a tutto schermo costa al server fino a 8 Mbps in uscita.
 
 - **2026-12-10 — Effetti webcam nativi con `tract-tflite`** (pure Rust, niente librerie di
   sistema) sullo stesso `selfie_segmenter.tflite` del web, incluso con `include_bytes!`.
@@ -715,6 +783,19 @@ le date sono assolute (AAAA-MM-GG).
   dal tema dell'Activity.
 
 ## Lezioni apprese / insidie
+- **2026-12-11 — Schermo intero che si chiude da solo**: `render()` di call.js rimetteva
+  ogni riquadro in coda con `appendChild` a ogni ridisegno (anche «chi parla»), e spostare
+  nel DOM l'elemento a schermo intero ne fa uscire. Ora si riordina solo se l'ordine cambia
+  e mai l'elemento a schermo intero. Se si esce entro 1,5 s senza averlo chiesto (WebView
+  Android senza `onShowCustomView`) si ripiega su `.tile.maximized`.
+- **2026-12-11 — `animation: pop` con `fill: both` annulla `transform`**: i pannelli dei
+  controlli di chiamata (centrati con `translateX(-50%)`) uscivano a destra; ora `translate`.
+- **2026-12-11 — rsx: `if c { "a" } else { "b" }` dà una `String`**, non `&'static str`: per
+  props `&'static str` (es. `Icon { name }`) serve una funzione.
+- **2026-12-11 — E2E: «fantasmi» in LiveKit**: un browser chiuso senza `faxCall.leave()`
+  resta in stanza con la stessa persona; nei test cercare i riquadri per `data-key`.
+- **2026-12-11 — puppeteer `setViewport` con `isMobile`/`hasTouch` ricarica la pagina**
+  (e fa uscire dalla chiamata): per provare il layout stretto basta la larghezza.
 - **2026-12-11 — Stanze v12: i creatori non sono in `m.room.power_levels.users`** (potere
   illimitato, MSC4289). Il server li ricava da `m.room.create?format=event` (mittente +
   `additional_creators`), vedi `homeserver::power_level`; senza, il creatore risultava 0.
@@ -965,7 +1046,13 @@ le date sono assolute (AAAA-MM-GG).
   perché termina la shell. Usare `kill $(pgrep -x fax-server)`.
 
 ## Da fare
-- [ ] Provare su Android (2026-12-11): login (cartella dati) e tema scuro di sistema.
+- [ ] Provare la qualità HD in una chiamata vera (2026-12-11): nitidezza a 1080p, CPU con
+      effetti webcam a 1080p, rampa della banda, ripubblicazione dello schermo al volo;
+      sul desktop Linux nativo anche camera a 1080p (V4L2) e schermo 4K ridotto.
+- [ ] Provare su Android (2026-12-11): login (cartella dati e CA di sistema, `src/tls.rs`),
+      tema scuro di sistema, camera verticale e schermo intero (ripiego a tutta finestra).
+- [ ] Primo giro del workflow di release su GitHub (alla prossima versione in Cargo.toml).
+- [ ] Firma dell'APK di release (`[bundle.android]` + segreti nel workflow).
 - [ ] Provare sul desktop Linux nativo (2026-12-11): soundboard (invio/ricezione via
       `livekit`), silenzia per me, «Silenzia per tutti».
 - [ ] Ricerca nei post della bacheca lato server (ora solo su quanto già caricato).

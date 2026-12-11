@@ -61,9 +61,10 @@ pub struct Prefs {
 }
 
 impl Prefs {
-    /// Fotogrammi al secondo della condivisione schermo.
-    fn screen_fps(&self) -> u64 {
-        if self.screen_mode == "detail" { 15 } else { 30 }
+    /// Fotogrammi al secondo della condivisione schermo (il doppio in alta qualità).
+    fn screen_fps(&self, hd: bool) -> u64 {
+        let base = if self.screen_mode == "detail" { 15 } else { 30 };
+        if hd { base * 2 } else { base }
     }
 }
 
@@ -81,6 +82,13 @@ impl Default for Prefs {
             bg_image: String::new(),
         }
     }
+}
+
+/// Alta qualità (1080p, più banda) scelta per la chiamata in corso; spenta a ogni ingresso.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Quality {
+    pub cam: bool,
+    pub screen: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,6 +110,7 @@ enum Cmd {
     },
     Leave(oneshot::Sender<()>),
     Toggle(Toggle, oneshot::Sender<Result<bool, String>>),
+    Quality(Quality, oneshot::Sender<Result<Option<String>, String>>),
     Prefs(Prefs),
     Devices(oneshot::Sender<serde_json::Value>),
     /// La condivisione schermo `id` è finita da sola.
@@ -212,6 +221,14 @@ pub async fn toggle(what: Toggle) -> Result<bool, String> {
         .unwrap_or_else(|| Err("non sei in chiamata".into()))
 }
 
+/// Attiva o spegne l'alta qualità di camera e schermo. `Ok(Some(avviso))` se un video
+/// non è ripartito dopo il cambio.
+pub async fn set_quality(q: Quality) -> Result<Option<String>, String> {
+    ask(|r| Cmd::Quality(q, r))
+        .await
+        .unwrap_or_else(|| Err("non sei in chiamata".into()))
+}
+
 /// Utenti (MXID) silenziati solo per sé: il loro audio non si riproduce.
 fn muted_users() -> &'static std::sync::Mutex<HashSet<String>> {
     static M: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
@@ -292,9 +309,16 @@ pub fn subscribe() -> watch::Receiver<MediaState> {
 struct LocalVideo {
     sid: TrackSid,
     slot: u64,
-    /// Tiene viva la cattura (camera o schermo): il drop la ferma.
-    _capture: Box<dyn Send>,
+    /// Tiene viva la cattura: il drop la ferma.
+    capture: Capture,
+    /// Sorgente della traccia: si riusa per ripubblicare con un'altra codifica.
+    source: NativeVideoSource,
     screen_id: u64,
+}
+
+enum Capture {
+    Camera(camera::Camera),
+    Screen(screen::Screen),
 }
 
 struct RemoteVideo {
@@ -323,6 +347,8 @@ struct Call {
     /// Qualità della propria connessione secondo il server.
     quality: Option<ConnectionQuality>,
     prefs: Prefs,
+    /// Alta qualità scelta per questa chiamata.
+    hd: Quality,
     status: &'static str,
 }
 
@@ -408,6 +434,14 @@ impl Actor {
                 self.emit();
                 let _ = reply.send(r);
             }
+            Cmd::Quality(q, reply) => {
+                let r = match self.call.as_mut() {
+                    Some(c) => Ok(c.set_quality(q).await),
+                    None => Err("non sei in chiamata".into()),
+                };
+                self.emit();
+                let _ = reply.send(r);
+            }
             Cmd::Prefs(p) => {
                 if let Some(c) = self.call.as_mut() {
                     c.apply_prefs(p);
@@ -479,9 +513,10 @@ impl Actor {
         }
         self.stop_preview();
         let id = device.clone();
-        let (dev, w, h, fourcc) = tokio::task::spawn_blocking(move || camera::Camera::open(&id))
-            .await
-            .map_err(|e| e.to_string())??;
+        let (dev, w, h, fourcc) =
+            tokio::task::spawn_blocking(move || camera::Camera::open(&id, false))
+                .await
+                .map_err(|e| e.to_string())??;
         let (slot, sink) = video::hub().create();
         let cam = camera::Camera::start(dev, (w, h, fourcc), None, sink);
         self.preview = Some((cam, slot, device));
@@ -536,6 +571,7 @@ impl Actor {
             audio_tracks: HashMap::new(),
             quality: None,
             prefs: Prefs::default(),
+            hd: Quality::default(),
             status: "connected",
         };
         call.apply_prefs(prefs);
@@ -673,6 +709,13 @@ fn short(mxid: &str) -> String {
         .to_string()
 }
 
+/// Attributo `hd` del partecipante: `cam`, `screen` o `cam,screen`.
+fn hd_of(attrs: &HashMap<String, String>, what: &str) -> bool {
+    attrs
+        .get("hd")
+        .is_some_and(|v| v.split(',').any(|x| x.trim() == what))
+}
+
 fn hand_of(attrs: &HashMap<String, String>) -> f64 {
     match attrs.get("hand").map(|s| s.trim()) {
         Some(v) if !v.is_empty() => v.parse().unwrap_or(1.0),
@@ -697,6 +740,8 @@ impl Call {
             screen: self.screen.is_some(),
             speaking: mic && self.speaking.contains(&lid),
             hand: hand_of(&lp.attributes()),
+            hd_cam: self.hd.cam,
+            hd_screen: self.hd.screen,
             cam_url: self.cam.as_ref().map(|v| hub.url(v.slot)),
             screen_url: self.screen.as_ref().map(|v| hub.url(v.slot)),
         };
@@ -731,6 +776,8 @@ impl Call {
                 screen,
                 speaking: mic && self.is_speaking(&id),
                 hand: hand_of(&p.attributes()),
+                hd_cam: hd_of(&p.attributes(), "cam"),
+                hd_screen: hd_of(&p.attributes(), "screen"),
                 cam_url: if cam { url(false) } else { None },
                 screen_url: if screen { url(true) } else { None },
                 id,
@@ -742,6 +789,8 @@ impl Call {
             cam: me.cam,
             screen: me.screen,
             hand: me.hand > 0.0,
+            hd_cam: self.hd.cam,
+            hd_screen: self.hd.screen,
             participants,
             quality: match self.quality {
                 Some(ConnectionQuality::Excellent) => "excellent",
@@ -894,9 +943,11 @@ impl Call {
 
     async fn start_cam(&mut self) -> Result<(), String> {
         let id = self.prefs.video_input.clone();
-        let (dev, w, h, fourcc) = tokio::task::spawn_blocking(move || camera::Camera::open(&id))
-            .await
-            .map_err(|e| e.to_string())??;
+        let hd = self.hd.cam;
+        let (dev, w, h, fourcc) =
+            tokio::task::spawn_blocking(move || camera::Camera::open(&id, hd))
+                .await
+                .map_err(|e| e.to_string())??;
         let source = NativeVideoSource::new(
             VideoResolution {
                 width: w,
@@ -906,34 +957,20 @@ impl Call {
         );
         let (slot, preview) = video::hub().create();
         let cam = camera::Camera::start(dev, (w, h, fourcc), Some(source.clone()), preview);
-        let track = LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source));
+        let track =
+            LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source.clone()));
         let res = self
             .room
             .local_participant()
-            .publish_track(
-                LocalTrack::Video(track),
-                TrackPublishOptions {
-                    source: TrackSource::Camera,
-                    simulcast: true,
-                    // Più banda dei predefiniti (1,7 Mbps a 720p) e uno strato intermedio
-                    // a 540p invece di 360p: i riquadri medi non scendono a 360p.
-                    video_encoding: Some(VideoEncoding {
-                        max_bitrate: if w >= 1280 { 2_500_000 } else { 1_200_000 },
-                        max_framerate: 30.0,
-                    }),
-                    simulcast_layers: (w >= 1280).then(|| {
-                        vec![livekit::options::video::H180, livekit::options::video::H540]
-                    }),
-                    ..Default::default()
-                },
-            )
+            .publish_track(LocalTrack::Video(track), cam_options(w))
             .await;
         match res {
             Ok(p) => {
                 self.cam = Some(LocalVideo {
                     sid: p.sid(),
                     slot,
-                    _capture: Box::new(cam),
+                    capture: Capture::Camera(cam),
+                    source,
                     screen_id: 0,
                 });
                 Ok(())
@@ -949,7 +986,8 @@ impl Call {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (slot, preview) = video::hub().create();
-        let fps = self.prefs.screen_fps();
+        let (hd, detail) = (self.hd.screen, self.prefs.screen_mode == "detail");
+        let fps = self.prefs.screen_fps(hd);
         let (cap, ready, setter) = screen::start(preview, fps, move || {
             let _ = me.send(Cmd::ScreenEnded(id));
         });
@@ -972,39 +1010,22 @@ impl Call {
             true,
         );
         setter.set_source(source.clone());
-        let track =
-            LocalVideoTrack::create_video_track("screen_share", RtcVideoSource::Native(source));
+        let track = LocalVideoTrack::create_video_track(
+            "screen_share",
+            RtcVideoSource::Native(source.clone()),
+        );
         let res = self
             .room
             .local_participant()
-            .publish_track(
-                LocalTrack::Video(track),
-                TrackPublishOptions {
-                    source: TrackSource::Screenshare,
-                    video_codec: VideoCodec::VP9,
-                    simulcast: true,
-                    // Senza, l'SDK usa 15 fps e uno strato ridotto a 3 fps: chi guarda in un
-                    // riquadro piccolo (o con poca banda) vede quasi un'immagine ferma.
-                    video_encoding: Some(VideoEncoding {
-                        max_bitrate: if fps >= 30 { 4_000_000 } else { 2_500_000 },
-                        max_framerate: fps as f64,
-                    }),
-                    simulcast_layers: Some(vec![screenshare::H720_FPS15]),
-                    degradation_preference: Some(if fps >= 30 {
-                        DegradationPreference::MaintainFramerate
-                    } else {
-                        DegradationPreference::MaintainResolution
-                    }),
-                    ..Default::default()
-                },
-            )
+            .publish_track(LocalTrack::Video(track), screen_options(fps, detail, hd))
             .await;
         match res {
             Ok(p) => {
                 self.screen = Some(LocalVideo {
                     sid: p.sid(),
                     slot,
-                    _capture: Box::new(cap),
+                    capture: Capture::Screen(cap),
+                    source,
                     screen_id: id,
                 });
                 Ok(())
@@ -1014,6 +1035,76 @@ impl Call {
                 Err(e.to_string())
             }
         }
+    }
+
+    /// Cambia l'alta qualità. La codifica di una traccia pubblicata non si cambia al
+    /// volo: la camera si riapre alla nuova risoluzione, lo schermo si ripubblica dalla
+    /// stessa cattura (il selettore non ricompare). Restituisce un avviso se un video non
+    /// è ripartito.
+    async fn set_quality(&mut self, q: Quality) -> Option<String> {
+        let before = self.hd;
+        self.hd = q;
+        let v = [q.cam.then_some("cam"), q.screen.then_some("screen")]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Err(e) = self
+            .room
+            .local_participant()
+            .set_attributes(HashMap::from([("hd".to_string(), v)]))
+            .await
+        {
+            tracing::warn!("attributo hd: {e}");
+        }
+        let mut warning = None;
+        if q.cam != before.cam
+            && let Some(v) = self.cam.take()
+        {
+            let _ = self.room.local_participant().unpublish_track(&v.sid).await;
+            video::hub().remove(v.slot);
+            // Il dispositivo va rilasciato prima di riaprirlo.
+            if let Capture::Camera(c) = v.capture {
+                let _ = tokio::task::spawn_blocking(move || {
+                    c.stop_wait(std::time::Duration::from_secs(1))
+                })
+                .await;
+            }
+            if let Err(e) = self.start_cam().await {
+                warning = Some(format!("Camera non disponibile: {e}"));
+            }
+        }
+        if q.screen != before.screen
+            && let Some(v) = self.screen.as_mut()
+        {
+            let fps = self.prefs.screen_fps(q.screen);
+            let detail = self.prefs.screen_mode == "detail";
+            if let Capture::Screen(cap) = &v.capture {
+                cap.set_fps(fps);
+            }
+            let lp = self.room.local_participant();
+            let _ = lp.unpublish_track(&v.sid).await;
+            let track = LocalVideoTrack::create_video_track(
+                "screen_share",
+                RtcVideoSource::Native(v.source.clone()),
+            );
+            match lp
+                .publish_track(
+                    LocalTrack::Video(track),
+                    screen_options(fps, detail, q.screen),
+                )
+                .await
+            {
+                Ok(p) => v.sid = p.sid(),
+                Err(e) => {
+                    if let Some(v) = self.screen.take() {
+                        video::hub().remove(v.slot);
+                    }
+                    warning = Some(format!("Condivisione schermo interrotta: {e}"));
+                }
+            }
+        }
+        warning
     }
 
     async fn stop_screen(&mut self) {
@@ -1102,6 +1193,73 @@ impl Call {
 }
 
 /// Strato simulcast adatto a un riquadro largo `w` pixel (0 = sconosciuto).
+/// Codifica della camera. Normale: 720p30 a 2,5 Mbps (i predefiniti sono 1,7 Mbps) con
+/// strati 180p/540p, così i riquadri medi non scendono a 360p. Alta qualità (camera a
+/// 1080p): 5 Mbps con strati 360p/720p. Il simulcast resta: chi ha poca banda o un
+/// riquadro piccolo riceve uno strato basso, e con `dynacast` il 1080p si codifica solo
+/// se qualcuno lo guarda.
+fn cam_options(w: u32) -> TrackPublishOptions {
+    use livekit::options::video::{H180, H360, H540, H720};
+    let (max_bitrate, layers) = match w {
+        w if w >= 1920 => (5_000_000, Some(vec![H360, H720])),
+        w if w >= 1280 => (2_500_000, Some(vec![H180, H540])),
+        _ => (1_200_000, None),
+    };
+    TrackPublishOptions {
+        source: TrackSource::Camera,
+        simulcast: true,
+        video_encoding: Some(VideoEncoding {
+            max_bitrate,
+            max_framerate: 30.0,
+        }),
+        simulcast_layers: layers,
+        ..Default::default()
+    }
+}
+
+/// Codifica della condivisione schermo (VP9). Senza `video_encoding` l'SDK usa 15 fps e
+/// uno strato ridotto a 3 fps: chi guarda in un riquadro piccolo (o con poca banda) vede
+/// quasi un'immagine ferma. «Fluida» mantiene i fotogrammi (30 fps, 4 Mbps), «testo
+/// nitido» la risoluzione (15 fps, 2,5 Mbps). In alta qualità: 60 fps a 8 Mbps e 30 fps
+/// a 6 Mbps, con strati 360p15 e 720p per chi guarda in piccolo o ha poca banda.
+fn screen_options(fps: u64, detail: bool, hd: bool) -> TrackPublishOptions {
+    use livekit::options::VideoPreset;
+    let (max_bitrate, layers) = match (hd, detail) {
+        (false, false) => (4_000_000, vec![screenshare::H720_FPS15]),
+        (false, true) => (2_500_000, vec![screenshare::H720_FPS15]),
+        (true, false) => (
+            8_000_000,
+            vec![
+                VideoPreset::new(640, 360, 400_000, 15.0),
+                VideoPreset::new(1280, 720, 2_500_000, 30.0),
+            ],
+        ),
+        (true, true) => (
+            6_000_000,
+            vec![
+                VideoPreset::new(640, 360, 400_000, 15.0),
+                screenshare::H720_FPS15,
+            ],
+        ),
+    };
+    TrackPublishOptions {
+        source: TrackSource::Screenshare,
+        video_codec: VideoCodec::VP9,
+        simulcast: true,
+        video_encoding: Some(VideoEncoding {
+            max_bitrate,
+            max_framerate: fps as f64,
+        }),
+        simulcast_layers: Some(layers),
+        degradation_preference: Some(if detail {
+            DegradationPreference::MaintainResolution
+        } else {
+            DegradationPreference::MaintainFramerate
+        }),
+        ..Default::default()
+    }
+}
+
 fn quality_for(w: u32, screen: bool) -> VideoQuality {
     match (w, screen) {
         (0, _) => VideoQuality::High,

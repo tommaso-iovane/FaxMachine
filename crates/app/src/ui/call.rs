@@ -42,6 +42,9 @@ pub struct Participant {
     pub speaking: bool,
     /// Istante (ms) in cui ha alzato la mano, 0 se abbassata.
     pub hand: f64,
+    /// Camera e schermo in alta qualità (attributo `hd` del partecipante).
+    pub hd_cam: bool,
+    pub hd_screen: bool,
     /// Solo chiamate native: flussi MJPEG locali della camera e dello schermo.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cam_url: Option<String>,
@@ -65,6 +68,9 @@ pub struct MediaState {
     pub quality: String,
     /// Ping verso il server delle chiamate, in ms (0 = sconosciuto).
     pub rtt: u32,
+    /// Alta qualità (1080p) scelta per questa chiamata: camera e condivisione schermo.
+    pub hd_cam: bool,
+    pub hd_screen: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -524,6 +530,25 @@ pub(crate) mod backend {
         }
     }
 
+    /// Alta qualità di camera e schermo per la chiamata in corso. `Ok(Some(avviso))` se
+    /// un video non è ripartito dopo il cambio.
+    pub async fn set_quality(cam: bool, screen: bool) -> Result<Option<String>, String> {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        {
+            crate::rtc::set_quality(crate::rtc::Quality { cam, screen }).await
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        {
+            let v = js(&format!(
+                "return await window.faxCall.setQuality({{ cam: {cam}, screen: {screen} }});"
+            ))
+            .await?;
+            Ok(v.get("warning")
+                .and_then(|w| w.as_str())
+                .map(str::to_string))
+        }
+    }
+
     /// Salva le preferenze (localStorage via `call.js`) e le applica alla chiamata.
     pub async fn set_prefs(json: &str) -> Result<(), String> {
         let v = js(&format!("return await window.faxCall.setPrefs({json})")).await?;
@@ -845,6 +870,8 @@ fn CallView(room_id: String) -> Element {
     let hands = m.participants.iter().filter(|p| p.hand > 0.0).count();
     let ready = !call.connecting;
     let mut sb_open = use_signal(|| false);
+    let mut fx_open = use_signal(|| false);
+    let mut hd_open = use_signal(|| false);
     let mut set_panel = move |p: Panel| {
         let mut c = store.call.write();
         c.panel = if c.panel == p { Panel::None } else { p };
@@ -909,11 +936,30 @@ fn CallView(room_id: String) -> Element {
                         }
                         div { class: "ctl-anchor",
                             Ctl { label: "Soundboard", state: pick(sb_open(), "on", ""), disabled: !ready,
-                                onclick: move |_| sb_open.toggle(),
+                                onclick: move |_| { sb_open.toggle(); fx_open.set(false); hd_open.set(false); },
                                 Icon { name: "volume" }
                             }
                             if sb_open() {
                                 crate::ui::soundboard::Soundboard { room_id: room_id.clone(), on_close: move |_| sb_open.set(false) }
+                            }
+                        }
+                        div { class: "ctl-anchor",
+                            Ctl { label: "Effetti", state: pick(fx_open(), "on", ""), disabled: !ready,
+                                onclick: move |_| { fx_open.toggle(); sb_open.set(false); hd_open.set(false); },
+                                Icon { name: "sparkles" }
+                            }
+                            if fx_open() {
+                                CallEffects { cam: m.cam, on_close: move |_| fx_open.set(false) }
+                            }
+                        }
+                        div { class: "ctl-anchor",
+                            Ctl { label: "Qualità HD", state: pick(hd_open() || m.hd_cam || m.hd_screen, "on", ""),
+                                disabled: !ready,
+                                onclick: move |_| { hd_open.toggle(); sb_open.set(false); fx_open.set(false); },
+                                span { class: "ctl-hd", "HD" }
+                            }
+                            if hd_open() {
+                                CallQuality { cam: m.hd_cam, screen: m.hd_screen, on_close: move |_| hd_open.set(false) }
                             }
                         }
                     }
@@ -958,6 +1004,181 @@ fn CallView(room_id: String) -> Element {
                             Panel::Chat => rsx! { Chat { room_id: room_id.clone() } },
                             _ => rsx! { PeopleList { room_id: room_id.clone(), participants: m.participants.clone() } },
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Effetti della webcam scelti durante la chiamata: si applicano subito alla camera
+/// (`setPrefs` → `applyEffect` sul web, `rtc::effects` sul desktop Linux) e restano
+/// salvati come nelle Impostazioni.
+/// Alta qualità per questa chiamata (spenta a ogni ingresso): camera a 1080p30 e
+/// condivisione schermo a 60 fps (30 in «Testo nitido»), con più banda.
+#[component]
+fn CallQuality(cam: bool, screen: bool, on_close: EventHandler<()>) -> Element {
+    let store = use_context::<Store>();
+    // Valori scelti e non ancora confermati dallo stato del media.
+    let mut want = use_signal(|| None::<(bool, bool)>);
+    let mut busy = use_signal(|| false);
+    let (cur_cam, cur_screen) = want().unwrap_or((cam, screen));
+    let mut set = move |c: bool, s: bool| {
+        want.set(Some((c, s)));
+        busy.set(true);
+        // `spawn_forever`: la ripubblicazione deve finire anche se il pannello si chiude.
+        spawn_forever(async move {
+            match backend::set_quality(c, s).await {
+                Ok(Some(w)) => store.set_error(w),
+                Ok(None) => {}
+                Err(e) => store.set_error(format!("Qualità non cambiata: {e}")),
+            }
+            want.set(None);
+            busy.set(false);
+        });
+    };
+    rsx! {
+        div { class: "soundboard call-hd", role: "dialog", aria_label: "Qualità video",
+            onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { on_close.call(()) },
+            div { class: "soundboard-head",
+                strong { "Qualità video" }
+                if busy() { Icon { name: "loader", class: "spin" } }
+                button { r#type: "button", class: "icon-btn ghost sm", title: "Chiudi",
+                    onclick: move |_| on_close.call(()),
+                    Icon { name: "x" }
+                }
+            }
+            div { class: "soundboard-scroll switch-list",
+                label { class: "switch-row",
+                    span { class: "switch-text",
+                        strong { "Webcam HD" }
+                        span { class: "muted", "1080p a 30 fps, fino a 5 Mbps in uscita." }
+                    }
+                    input { r#type: "checkbox", class: "switch", checked: cur_cam, disabled: busy(),
+                        onchange: move |e| set(e.checked(), cur_screen) }
+                }
+                label { class: "switch-row",
+                    span { class: "switch-text",
+                        strong { "Condivisione schermo HD" }
+                        span { class: "muted", "1080p a 60 fps (30 in «Testo nitido»), fino a 8 Mbps in uscita." }
+                    }
+                    input { r#type: "checkbox", class: "switch", checked: cur_screen, disabled: busy(),
+                        onchange: move |e| set(cur_cam, e.checked()) }
+                }
+                p { class: "muted small",
+                    "Vale solo per questa chiamata. Serve una buona connessione: se la banda non basta "
+                    "la qualità scende da sola, e chi guarda in un riquadro piccolo riceve comunque "
+                    "una versione leggera."
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn CallEffects(cam: bool, on_close: EventHandler<()>) -> Element {
+    let store = use_context::<Store>();
+    // (effetto, immagine) dalle preferenze; `None` finché non sono lette.
+    let mut cur = use_signal(|| None::<(String, String)>);
+    let mut supported = use_signal(|| true);
+    use_hook(move || {
+        spawn(async move {
+            if !crate::ui::settings::NATIVE_FX
+                && let Ok(v) =
+                    js("return !!(window.faxEffects && window.faxEffects.supported())").await
+            {
+                supported.set(v.as_bool().unwrap_or(false));
+            }
+            if let Ok(p) = js("return window.faxCall ? window.faxCall.prefs() : null").await {
+                let effect = p["bgEffect"].as_str().unwrap_or("none").to_string();
+                let image = p["bgImage"].as_str().unwrap_or_default().to_string();
+                cur.set(Some((effect, image)));
+            }
+        });
+    });
+
+    let mut apply = move |effect: String, image: String| {
+        cur.set(Some((effect.clone(), image.clone())));
+        // `spawn_forever`: il salvataggio deve finire anche se il pannello si chiude.
+        spawn_forever(async move {
+            let patch = serde_json::json!({ "bgEffect": effect, "bgImage": image });
+            if let Err(e) = backend::set_prefs(&patch.to_string()).await {
+                store.set_error(format!("Effetto non applicato: {e}"));
+            }
+        });
+    };
+
+    let (effect, image) = cur().unwrap_or_else(|| ("none".into(), String::new()));
+    let effect = if effect.is_empty() {
+        "none".to_string()
+    } else {
+        effect
+    };
+    let options = [
+        ("none", "video", "Nessuno"),
+        ("blur", "sparkles", "Sfocato"),
+        ("image", "image", "Immagine"),
+    ];
+    let img_for_pick = image.clone();
+
+    rsx! {
+        div { class: "soundboard call-fx", role: "dialog", aria_label: "Effetti della webcam",
+            onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { on_close.call(()) },
+            div { class: "soundboard-head",
+                strong { "Effetti della webcam" }
+                button { r#type: "button", class: "icon-btn ghost sm", title: "Chiudi",
+                    onclick: move |_| on_close.call(()),
+                    Icon { name: "x" }
+                }
+            }
+            div { class: "soundboard-scroll",
+                if !supported() {
+                    p { class: "muted small", "Questo ambiente non permette di elaborare il video della webcam." }
+                } else {
+                    div { class: "theme-picker", role: "radiogroup",
+                        for (value, icon, label) in options {
+                            button { key: "{value}", r#type: "button", role: "radio",
+                                class: if effect == value { "theme-option active" } else { "theme-option" },
+                                "aria-checked": effect == value,
+                                disabled: cur().is_none(),
+                                onclick: {
+                                    let img = img_for_pick.clone();
+                                    move |_| apply(value.to_string(), img.clone())
+                                },
+                                span { class: "theme-label", Icon { name: icon } "{label}" }
+                            }
+                        }
+                    }
+                    if effect == "image" {
+                        div { class: "fx-image-row",
+                            if !image.is_empty() {
+                                img { class: "fx-image-thumb", src: "{image}", alt: "Sfondo scelto" }
+                            }
+                            label { class: "btn sm",
+                                Icon { name: "upload" }
+                                if image.is_empty() { "Scegli un'immagine" } else { "Cambia immagine" }
+                                input { r#type: "file", accept: "image/*", class: "sr-only",
+                                    onchange: move |e: FormEvent| {
+                                        let files = e.files();
+                                        spawn(async move {
+                                            let Some(f) = files.into_iter().next() else { return };
+                                            match crate::ui::settings::background_image(f).await {
+                                                Ok(small) => apply("image".into(), small),
+                                                Err(e) => store.set_error(format!("Immagine non valida: {e}")),
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if image.is_empty() {
+                            span { class: "hint", "Finché non scegli un'immagine la webcam resta senza effetti." }
+                        }
+                    }
+                    if !cam {
+                        span { class: "hint", "La camera è spenta: l'effetto si applica quando la accendi." }
+                    } else if !crate::ui::settings::NATIVE_FX && effect != "none" {
+                        span { class: "hint", "Il primo uso scarica il modello (circa 9 MB)." }
                     }
                 }
             }
