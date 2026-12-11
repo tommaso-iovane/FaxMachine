@@ -4,7 +4,29 @@ Diario delle decisioni, dello stato e delle lezioni apprese. Va **aggiornato a f
 sessione di lavoro** (vedi `AGENTS.md`). Le voci più recenti vanno in cima a ogni sezione;
 le date sono assolute (AAAA-MM-GG).
 
-## Stato attuale (aggiornato 2026-12-10)
+## Stato attuale (aggiornato 2026-12-11)
+
+- **2026-12-11: 14 punti di `TODO.md`**. Verificato con Chrome headless (puppeteer-core,
+  `admin` + `admtest` nella stanza «E2E nuove funzioni», build web di sviluppo, backend
+  `:8090`): presenza (pallini online/inattivo, «N online» in Membri), digitazione veloce
+  intatta, invio senza ricreare le righe (18 righe tenute + 1 nuova), menu contestuale
+  sugli utenti e scheda profilo con bio markdown, orari in ora locale, ricerca (risultati
+  evidenziati, salto al messaggio), link d'invito (24 h, dialogo all'apertura, URL ripulito),
+  soundboard (suono ricevuto dall'altro, «Silenzia» rispettato, MP3 da 12 s rifiutato, MP3
+  da 3 s caricato e suonato), silenzia per me (volume 0 sull'elemento audio), «Silenzia per
+  tutti» (microfono dell'altro spento via LiveKit). Clippy 0 warning su nativo, desktop e
+  wasm; test server 27 e app 33 verdi.
+  **Non verificati**: Android (cartella dati `/data/data/<pkg>/files` e tema DayNight, vedi
+  decisioni), chiamata sul desktop Linux nativo (silenzia per me con
+  `set_enabled(false)`, soundboard via messaggi dati del crate `livekit`), percentuale di
+  upload con file grandi su rete lenta, bio salvata dalle Impostazioni (il campo esteso è
+  stato provato solo con curl), mark-as-read, idle dopo 5 min.
+
+- **2026-12-10: guida di hardening della VPS** in `deploy/HARDENING.md` (UFW, fail2ban,
+  unattended-upgrades con riavvio alle 04:00 UTC, SSH solo con chiave). **Non applicata**:
+  la applica l'utente a mano. Stato rilevato su `medium-eu` (Ubuntu 26.04): UFW inattivo,
+  fail2ban assente (~650 login SSH falliti/24 h), password e root login SSH attivi,
+  riavvio in sospeso.
 
 - **2026-12-10: effetti della webcam anche sul desktop Linux nativo** (`rtc/effects.rs`):
   sfondo sfocato e immagine di sfondo, con anteprima in Impostazioni. Verificato: test del
@@ -657,8 +679,62 @@ le date sono assolute (AAAA-MM-GG).
   `LIVEKIT_URL` con `ws`→`http`). Se LiveKit non risponde, la lista è vuota.
 - **2026-12-03 — Storage S3: RustFS** (`rustfs/rustfs`), perché `minio/minio` e
   `quay.io/minio/minio` non sono più scaricabili.
+- **2026-12-10 — Tuning Continuwuity** (da continuwuity.org/guides/performance), in tutti i
+  compose: presence federata spenta (`ALLOW_INCOMING/OUTGOING_PRESENCE=false`; quella locale
+  riattivata il 2026-12-11, vedi sotto); `CACHE_CAPACITY_MODIFIER` via env (default
+  1.0; <1.0 con poca RAM rispetto ai core, 2.0+ con RAM abbondante); `443/udp` aperto anche
+  in `docker-compose.yml` per HTTP/3 di Caddy. Non verificato su un server in esecuzione che
+  i nomi env vengano letti. Compressione RocksDB non toccata: va scelta prima del primo avvio.
+
+- **2026-12-11 — Presenza Matrix locale riattivata** (`ALLOW_LOCAL_PRESENCE=true`, idle
+  300 s, offline 120 s in tutti i compose; serve ricreare il container Continuwuity). Il
+  client imposta `set_presence` nella sync: `Unavailable` dopo 5 min senza input
+  (`matrix::IDLE`, `store::watch_idle`). Filtro di sync rinominato `fax-machine-sync-v2`.
+- **2026-12-11 — Profilo**: bio nel campo di profilo esteso `it.faxmachine.bio` (spec
+  v1.16, max 1000 caratteri, markdown), fuso orario in `m.tz` (sincronizzato all'avvio da
+  `Intl`). Nessun backend coinvolto.
+- **2026-12-11 — Link d'invito stateless**: JWT firmato con `JWT_SECRET` (claim
+  `inv`/`by`/`exp`, leeway 0), durate in `shared::INVITE_TTLS` (1 h predefinita, 24 h,
+  1 settimana, 1 mese). All'accettazione il bot invita l'utente se chi ha creato il link è
+  ancora membro. Non revocabili singolarmente (solo cambiando `JWT_SECRET`).
+- **2026-12-11 — Ricerca**: messaggi via `/search` del server (Continuwuity non indicizza
+  i tipi custom); post e commenti della bacheca filtrati lato client su quanto caricato.
+- **2026-12-11 — Soundboard**: suoni predefiniti in `crates/app/assets/soundboard/<id>/`
+  (`<id>.mp3` + `info.json` col titolo, elenco in `ui/soundboard.rs`); quelli della stanza
+  in `__soundboard/` dello storage (MP3 ≤ 10 s e ≤ 1 MB, controllati nel client). Un suono
+  è un messaggio dati LiveKit `topic: "soundboard"` (`{t:"sb", id}` o `{t:"sb", url}`
+  presigned): ognuno lo suona da sé, con `soundboardMuted`/`soundboardVolume` nelle prefs;
+  stop a 10 s anche per i predefiniti più lunghi; cooldown 1,5 s.
+- **2026-12-11 — Audio per persona**: solo per sé, in `localStorage`
+  (`fax-call-user-audio`); sul nativo solo silenzia (`RemoteAudioTrack::rtc_track().set_enabled`).
+  «Silenzia per tutti»: `POST /api/rooms/{id}/call/mute` → LiveKit `MutePublishedTrack`
+  sul microfono; serve power ≥ 50 e strettamente maggiore del bersaglio.
+- **2026-12-11 — Android**: dati in `/data/data/<pkg>/files` (pacchetto da
+  `/proc/self/cmdline`; la cwd è `/`, sola lettura); `scripts/build.sh` passa il tema a
+  `Theme.AppCompat.DayNight.NoActionBar` perché la WebView prende `prefers-color-scheme`
+  dal tema dell'Activity.
 
 ## Lezioni apprese / insidie
+- **2026-12-11 — Stanze v12: i creatori non sono in `m.room.power_levels.users`** (potere
+  illimitato, MSC4289). Il server li ricava da `m.room.create?format=event` (mittente +
+  `additional_creators`), vedi `homeserver::power_level`; senza, il creatore risultava 0.
+- **2026-12-11 — Lista Dioxus senza chiave**: la chiave era sull'elemento dentro un
+  `if let`, non sulla radice del `for`, quindi ogni invio ricreava (e animava) tutte le
+  righe. Ora `MessageRow` con `key` alla radice; il composer è una textarea non
+  controllata (senza `value`) in un componente separato, così la digitazione non
+  ri-renderizza la chat.
+- **2026-12-11 — CSS multicolonna con altezza fissa scorre in orizzontale**: le GIF stanno
+  in `.gif-cols` dentro un contenitore `.gif-grid` con `overflow-y: auto`.
+- **2026-12-10 — Android, «Duplicate resources» su `ic_launcher`**: dx 0.7 non ripulisce il
+  progetto Gradle in `target/dx/.../android/app`. Le nostre `ic_launcher.png`, rimaste da una
+  build precedente, finivano accanto alle `.webp` che dx riscrive, e il `gradle` lanciato da
+  `dx build` falliva. Ora `scripts/build.sh` (`drop_icons`) toglie le icone prima di ogni
+  `dx build` e le rimette alla fine. Verificato: build riuscita sul progetto con le .png rimaste, APK con arm64-v8a+x86_64
+  e icona adattiva.
+- **2026-12-10 — Docker scavalca UFW**: le porte in `ports:` dei compose sono aperte da
+  regole iptables di Docker valutate prima di UFW. Per non esporre un servizio non
+  pubblicarne la porta; un ban di fail2ban con `banaction = ufw` non vale per le porte dei
+  container (servirebbe la catena `DOCKER-USER`).
 
 - **2026-12-10 — `tract-tflite` non accetta operatori custom** né permette di registrarne
   (il `Registry` è privato): per i modelli MediaPipe togliere gli operatori finali dal
@@ -889,6 +965,12 @@ le date sono assolute (AAAA-MM-GG).
   perché termina la shell. Usare `kill $(pgrep -x fax-server)`.
 
 ## Da fare
+- [ ] Provare su Android (2026-12-11): login (cartella dati) e tema scuro di sistema.
+- [ ] Provare sul desktop Linux nativo (2026-12-11): soundboard (invio/ricezione via
+      `livekit`), silenzia per me, «Silenzia per tutti».
+- [ ] Ricerca nei post della bacheca lato server (ora solo su quanto già caricato).
+- [ ] Eliminare/rinominare i suoni della stanza direttamente dalla soundboard (ora da File).
+- [ ] Applicare `deploy/HARDENING.md` su `medium-eu` e aggiornare qui lo stato (2026-12-10).
 - [ ] Provare sul desktop Linux nativo con una chiamata vera (2026-12-09): CPU di
       WebKitWebProcess con la camera accesa prima/dopo, nitidezza della webcam ricevuta, tacche
       e ping, bordo di chi parla, flussi fermi quando si esce dalla vista della chiamata.

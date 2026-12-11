@@ -1,5 +1,9 @@
 //! Integrazione con matrix-rust-sdk: login, sync, timeline e gestione stanze.
-use std::{future::IntoFuture, time::Duration};
+use std::{
+    future::IntoFuture,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use futures::channel::mpsc::UnboundedSender;
 use matrix_sdk::{
@@ -9,7 +13,7 @@ use matrix_sdk::{
     ruma::{
         OwnedDeviceId, OwnedUserId, TransactionId, UserId,
         api::client::{
-            filter::{Filter, FilterDefinition, RoomEventFilter},
+            filter::{FilterDefinition, RoomEventFilter},
             room::{
                 Visibility, create_room::v3::Request as CreateRoomRequest,
                 create_room::v3::RoomPreset,
@@ -25,6 +29,7 @@ use matrix_sdk::{
                 power_levels::UserPowerLevel,
             },
         },
+        presence::PresenceState,
         serde::Raw,
     },
     send_queue::{LocalEcho, LocalEchoContent, RoomSendQueueUpdate},
@@ -330,6 +335,8 @@ fn parse_call_notify(room_id: &str, v: &Value) -> Option<CallNotify> {
 /// Eventi che i task Matrix inviano alla UI.
 pub enum AppEvent {
     RoomsChanged,
+    /// Stato online/assente/offline di un utente (evento `m.presence`).
+    Presence(Presence),
     /// La sync è tornata a rispondere (`true`) o non riesce a raggiungere il server.
     Online(bool),
     /// La sync ha saltato eventi della stanza: la cronologia in cache ha un buco.
@@ -687,14 +694,243 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Margine oltre il long-poll: oltre questo la richiesta è considerata appesa (su wasm
 /// matrix-sdk non applica timeout, e una connessione mobile morta non chiude mai il fetch).
 const SYNC_GRACE: Duration = Duration::from_secs(25);
+/// Nessun input dall'utente da qualche minuto: la presenza diventa «assente». Lo scrive la
+/// UI (che vede tastiera e mouse), lo legge la sync.
+pub static IDLE: AtomicBool = AtomicBool::new(false);
+
+/// Stato di presenza di un utente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PresenceKind {
+    Online,
+    Idle,
+    #[default]
+    Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Presence {
+    pub user_id: String,
+    pub kind: PresenceKind,
+    /// Ultima attività nota (ms dall'epoca), per «visto 5 min fa».
+    pub last_active: Option<u64>,
+    /// Stato scritto dall'utente.
+    pub status: Option<String>,
+}
+
+impl Presence {
+    fn from_event(ev: &matrix_sdk::ruma::events::presence::PresenceEvent) -> Self {
+        let c = &ev.content;
+        Self::build(
+            ev.sender.to_string(),
+            &c.presence,
+            c.currently_active,
+            c.last_active_ago.map(u64::from),
+            c.status_msg.clone(),
+        )
+    }
+
+    fn build(
+        user_id: String,
+        state: &PresenceState,
+        currently_active: Option<bool>,
+        last_active_ago: Option<u64>,
+        status: Option<String>,
+    ) -> Self {
+        let kind = match state {
+            PresenceState::Online if currently_active == Some(false) => PresenceKind::Idle,
+            PresenceState::Online => PresenceKind::Online,
+            PresenceState::Unavailable => PresenceKind::Idle,
+            _ => PresenceKind::Offline,
+        };
+        Self {
+            user_id,
+            kind,
+            last_active: last_active_ago.map(|ago| crate::net::now_ms().saturating_sub(ago)),
+            status: status.filter(|s| !s.trim().is_empty()),
+        }
+    }
+}
+
+/// Presenza di un utente chiesta al server (profilo aperto prima che la sync la porti).
+pub async fn presence_of(client: &Client, user_id: &str) -> anyhow::Result<Presence> {
+    use matrix_sdk::ruma::api::client::presence::get_presence;
+    let uid = UserId::parse(user_id)?;
+    let res = client
+        .send(get_presence::v3::Request::new(uid))
+        .await
+        .mx()?;
+    Ok(Presence::build(
+        user_id.to_string(),
+        &res.presence,
+        res.currently_active,
+        res.last_active_ago.map(|d| d.as_millis() as u64),
+        res.status_msg,
+    ))
+}
+
+/// Campo personalizzato del profilo con la descrizione (markdown), letto da tutti.
+pub const BIO_FIELD: &str = "it.faxmachine.bio";
+/// Lunghezza massima della descrizione.
+pub const BIO_MAX: usize = 1000;
+
+/// Profilo pubblico di un utente (profili estesi, Matrix 1.16).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct UserProfile {
+    pub name: Option<String>,
+    pub bio: Option<String>,
+    /// Fuso orario IANA dichiarato (`m.tz`), per mostrare l'ora locale della persona.
+    pub tz: Option<String>,
+}
+
+pub async fn user_profile(client: &Client, user_id: &str) -> anyhow::Result<UserProfile> {
+    let uid = UserId::parse(user_id)?;
+    let res = client.account().fetch_user_profile_of(&uid).await.mx()?;
+    let text = |k: &str| {
+        res.data
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
+    };
+    Ok(UserProfile {
+        name: text("displayname"),
+        bio: text(BIO_FIELD),
+        tz: text("m.tz"),
+    })
+}
+
+/// Imposta (o toglie, se vuota) la descrizione del proprio profilo.
+pub async fn set_bio(client: &Client, bio: &str) -> anyhow::Result<()> {
+    use matrix_sdk::ruma::profile::ProfileFieldValue;
+    let bio = bio.trim();
+    anyhow::ensure!(
+        bio.chars().count() <= BIO_MAX,
+        "la descrizione supera i {BIO_MAX} caratteri"
+    );
+    let account = client.account();
+    if bio.is_empty() {
+        account.delete_profile_field(BIO_FIELD.into()).await.mx()?;
+    } else {
+        account
+            .set_profile_field(ProfileFieldValue::new(BIO_FIELD, json!(bio))?)
+            .await
+            .mx()?;
+    }
+    Ok(())
+}
+
+/// Una pagina di risultati della ricerca dei messaggi.
+pub struct SearchPage {
+    pub items: Vec<TimelineItem>,
+    pub count: Option<u64>,
+    pub next: Option<String>,
+}
+
+/// Ricerca full-text dei messaggi sul server (`/search`), dai più recenti. Con `room`
+/// solo in quella stanza. Le stanze cifrate il server non le può cercare.
+pub async fn search_messages(
+    client: &Client,
+    term: &str,
+    room: Option<&str>,
+    next: Option<String>,
+) -> anyhow::Result<SearchPage> {
+    use matrix_sdk::ruma::{
+        OwnedRoomId, UInt,
+        api::client::search::search_events::v3::{Categories, Criteria, OrderBy, Request},
+    };
+    let mut criteria = Criteria::new(term.trim().to_string());
+    criteria.order_by = Some(OrderBy::Recent);
+    criteria.event_context.before_limit = UInt::MIN;
+    criteria.event_context.after_limit = UInt::MIN;
+    criteria.filter.types = Some(vec!["m.room.message".into()]);
+    criteria.filter.limit = Some(UInt::from(30u32));
+    if let Some(r) = room {
+        criteria.filter.rooms = Some(vec![OwnedRoomId::try_from(r)?]);
+    }
+    let mut cats = Categories::new();
+    cats.room_events = Some(criteria);
+    let mut req = Request::new(cats);
+    req.next_batch = next;
+    let res = client.send(req).await.mx()?;
+    let ev = res.search_categories.room_events;
+    let items = ev
+        .results
+        .into_iter()
+        .filter_map(|r| {
+            let raw = r.result?;
+            let v: Value = raw.deserialize_as().ok()?;
+            let rid = v["room_id"].as_str()?.to_string();
+            parse_event(&rid, &raw.cast())
+        })
+        .filter(|i| matches!(i.kind, ItemKind::Message { .. }))
+        .collect();
+    Ok(SearchPage {
+        items,
+        count: ev.count.map(u64::from),
+        next: ev.next_batch,
+    })
+}
+
+/// Pubblica il fuso orario del dispositivo (`m.tz`) se è cambiato: gli altri vedono la
+/// tua ora locale nel profilo.
+pub async fn sync_timezone(client: &Client, tz: &str) -> anyhow::Result<()> {
+    use matrix_sdk::ruma::profile::ProfileFieldValue;
+    let Some(me) = client.user_id().map(|u| u.to_string()) else {
+        return Ok(());
+    };
+    if tz.is_empty() || user_profile(client, &me).await?.tz.as_deref() == Some(tz) {
+        return Ok(());
+    }
+    client
+        .account()
+        .set_profile_field(ProfileFieldValue::new("m.tz", json!(tz))?)
+        .await
+        .mx()?;
+    Ok(())
+}
+
+/// Segna come letta la stanza fino all'ultimo messaggio (ricevuta di lettura privata e
+/// marcatore `m.fully_read`), così vale anche sugli altri dispositivi.
+pub async fn mark_read(room: &Room) -> anyhow::Result<()> {
+    use matrix_sdk::ruma::{
+        api::client::receipt::create_receipt::v3::ReceiptType, events::receipt::ReceiptThread,
+    };
+    let mut opts = MessagesOptions::backward();
+    opts.limit = 1u32.into();
+    let page = room.messages(opts).await.mx()?;
+    let Some(event_id) = page
+        .chunk
+        .first()
+        .and_then(|e| e.event_id())
+        .map(|e| e.to_owned())
+    else {
+        return Ok(());
+    };
+    room.send_single_receipt(
+        ReceiptType::FullyRead,
+        ReceiptThread::Unthreaded,
+        event_id.clone(),
+    )
+    .await
+    .mx()?;
+    room.send_single_receipt(
+        ReceiptType::ReadPrivate,
+        ReceiptThread::Unthreaded,
+        event_id,
+    )
+    .await
+    .mx()?;
+    Ok(())
+}
+
 /// Attesa massima tra due tentativi quando la rete non risponde.
 const MAX_BACKOFF: Duration = Duration::from_secs(20);
 
-/// Filtro di sync: niente presenza né eventi effimeri (digitazione, ricevute di lettura),
-/// che l'app non mostra ma che sveglierebbero la sync a ogni cambiamento.
+/// Filtro di sync: presenza sì (pallino online accanto agli utenti), niente eventi
+/// effimeri (digitazione, ricevute di lettura), che l'app non mostra ma che
+/// sveglierebbero la sync a ogni cambiamento.
 fn sync_filter() -> FilterDefinition {
     let mut f = FilterDefinition::default();
-    f.presence = Filter::ignore_all();
     f.room.ephemeral = RoomEventFilter::ignore_all();
     f.room.timeline.limit = Some(SYNC_TIMELINE_LIMIT.into());
     f
@@ -717,6 +953,15 @@ pub async fn run_sync(client: Client, tx: UnboundedSender<AppEvent>) {
                     user_id: ev.sender.to_string(),
                     flow_id: ev.content.transaction_id.to_string(),
                 });
+            }
+        },
+    );
+    let tx_pr = tx.clone();
+    client.add_event_handler(
+        move |ev: matrix_sdk::ruma::events::presence::PresenceEvent| {
+            let tx = tx_pr.clone();
+            async move {
+                let _ = tx.unbounded_send(AppEvent::Presence(Presence::from_event(&ev)));
             }
         },
     );
@@ -757,7 +1002,7 @@ pub async fn run_sync(client: Client, tx: UnboundedSender<AppEvent>) {
         // Il filtro si carica una volta sola: nelle richieste viaggia solo il suo id.
         if filter_id.is_none() {
             match client
-                .get_or_upload_filter("fax-machine-sync-v1", sync_filter())
+                .get_or_upload_filter("fax-machine-sync-v2", sync_filter())
                 .await
             {
                 Ok(id) => filter_id = Some(id),
@@ -768,7 +1013,15 @@ pub async fn run_sync(client: Client, tx: UnboundedSender<AppEvent>) {
                 Err(e) => tracing::warn!("filtro di sync non caricato: {e}"),
             }
         }
-        let mut settings = SyncSettings::default().timeout(SYNC_TIMEOUT);
+        // La sync stessa dice al server se si è attivi o assenti (nessun input da un po').
+        let state = if IDLE.load(Ordering::Relaxed) {
+            PresenceState::Unavailable
+        } else {
+            PresenceState::Online
+        };
+        let mut settings = SyncSettings::default()
+            .timeout(SYNC_TIMEOUT)
+            .set_presence(state);
         if let Some(id) = &filter_id {
             settings = settings.filter(SyncFilter::FilterId(id.clone()));
         }

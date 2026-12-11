@@ -137,7 +137,7 @@ pub fn Files(room_id: String) -> Element {
     let mut new_folder = use_signal(String::new);
     let mut show_new_folder = use_signal(|| false);
     let mut uploading = use_signal(|| 0usize);
-    // Avanzamento del file in caricamento (percentuale), solo per i file grandi.
+    // Avanzamento del file in caricamento (percentuale).
     let mut percent = use_signal(|| None::<u8>);
     let mut confirm_delete = use_signal(|| None::<String>);
 
@@ -188,9 +188,12 @@ pub fn Files(room_id: String) -> Element {
                     Ok(bytes) => {
                         let big = bytes.len() > crate::api::MULTIPART_THRESHOLD;
                         let on_progress = move |sent: u64, total: u64| {
-                            if big && total > 0 {
+                            if let Some(pct) = (sent * 100).checked_div(total) {
                                 let mut p = percent;
-                                p.set(Some((sent * 100 / total) as u8));
+                                let v = Some(pct as u8);
+                                if *p.peek() != v {
+                                    p.set(v);
+                                }
                             }
                         };
                         let res = store
@@ -257,6 +260,9 @@ pub fn Files(room_id: String) -> Element {
                         if uploading() > 0 {
                             Icon { name: "loader", class: "spin" } "Caricamento ({uploading})"
                             if let Some(p) = percent() { " · {p}%" }
+                            if let Some(p) = percent() {
+                                span { class: "btn-progress", style: "width: {p}%" }
+                            }
                         } else {
                             Icon { name: "upload" } "Carica"
                         }

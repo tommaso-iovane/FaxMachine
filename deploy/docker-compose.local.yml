@@ -18,6 +18,15 @@ services:
       CONTINUWUITY_PORT: 8008
       CONTINUWUITY_ALLOW_REGISTRATION: "false"
       CONTINUWUITY_MAX_REQUEST_SIZE: 104857600
+      # Presenza solo tra utenti locali (pallino online nell'app); niente federazione.
+      # Offline dopo 2 minuti senza sync (app chiusa), «assente» dopo 5 minuti.
+      CONTINUWUITY_ALLOW_LOCAL_PRESENCE: "true"
+      CONTINUWUITY_PRESENCE_IDLE_TIMEOUT_S: 300
+      CONTINUWUITY_PRESENCE_OFFLINE_TIMEOUT_S: 120
+      CONTINUWUITY_ALLOW_INCOMING_PRESENCE: "false"
+      CONTINUWUITY_ALLOW_OUTGOING_PRESENCE: "false"
+      # Cache scalate sui core CPU: <1.0 con poca RAM, 2.0+ con RAM abbondante.
+      CONTINUWUITY_CACHE_CAPACITY_MODIFIER: ${CACHE_CAPACITY_MODIFIER:-1.0}
       # Bootstrap: account di servizio + admin di test (errori ignorati ai riavvii).
       CONTINUWUITY_ADMIN_EXECUTE: '["users create fax-bot localbotpassword1", "users make-user-admin @fax-bot:localhost", "users create admin adminpassword1", "users make-user-admin @admin:localhost"]'
       CONTINUWUITY_ADMIN_EXECUTE_ERRORS_IGNORE: "true"

@@ -5,8 +5,10 @@ use crate::{
     matrix::Mx,
     store::Store,
     ui::{
-        icons::{Avatar, Icon},
+        icons::Icon,
+        invite::InviteLinkCard,
         short_name,
+        user::{UserAvatar, presence_label},
     },
 };
 
@@ -51,6 +53,25 @@ pub fn Members(room_id: String) -> Element {
         .and_then(|m| m.as_ref().map(|l| l.len()))
         .unwrap_or(0);
 
+    let presence = store.presence.read().clone();
+    // Prima chi è online, poi chi è assente, poi gli altri (come su Discord).
+    let rank = |uid: &str| match presence.get(uid).map(|p| p.kind) {
+        Some(matrix::PresenceKind::Online) => 0,
+        Some(matrix::PresenceKind::Idle) => 1,
+        _ => 2,
+    };
+    let sorted: Option<Vec<matrix::MemberInfo>> = members.read().clone().flatten().map(|mut l| {
+        l.sort_by_key(|m| (m.user_id == bot, rank(&m.user_id)));
+        l
+    });
+    let online = sorted
+        .as_ref()
+        .map(|l| {
+            l.iter()
+                .filter(|m| m.user_id != bot && rank(&m.user_id) < 2)
+                .count()
+        })
+        .unwrap_or(0);
     let invite_rid = room_id.clone();
     let leave_rid = room_id.clone();
 
@@ -59,6 +80,7 @@ pub fn Members(room_id: String) -> Element {
             div { class: "page-head",
                 div {
                     h2 { "Membri" span { class: "pill", "{count}" } }
+                    if online > 0 { span { class: "pill success", "{online} online" } }
                     p { class: "muted", "Chi fa parte della stanza e con quale ruolo." }
                 }
             }
@@ -81,17 +103,26 @@ pub fn Members(room_id: String) -> Element {
                 button { r#type: "submit", class: "btn primary", disabled: invitee().trim().is_empty(), "Invita" }
             }
             div { class: "list-card",
-                match members.read().as_ref() {
-                    Some(Some(list)) => rsx! {
-                        for m in list.clone() {
+                match sorted {
+                    Some(list) => rsx! {
+                        for m in list {
                             div { key: "{m.user_id}", class: "list-item",
-                                Avatar { seed: m.user_id.clone(), label: m.name.clone() }
+                                UserAvatar { user_id: m.user_id.clone(), label: m.name.clone(), show_offline: m.user_id != bot }
                                 div { class: "list-meta",
+                                    oncontextmenu: {
+                                        let uid = m.user_id.clone();
+                                        move |e: MouseEvent| crate::ui::user::open_menu(store, &uid, &e)
+                                    },
                                     strong {
                                         "{m.name}"
                                         if m.user_id == me { span { class: "muted", " (tu)" } }
                                     }
-                                    span { "{m.user_id}" }
+                                    span {
+                                        if m.user_id != bot {
+                                            "{presence_label(presence.get(&m.user_id))} · "
+                                        }
+                                        "{m.user_id}"
+                                    }
                                 }
                                 if m.user_id == bot { span { class: "pill", "Servizio" } }
                                 else if m.power >= 100 { span { class: "pill primary", "Admin" } }
@@ -127,6 +158,7 @@ pub fn Members(room_id: String) -> Element {
                     },
                 }
             }
+            InviteLinkCard { room_id: room_id.clone() }
             div { class: "callout danger",
                 span { class: "callout-icon", Icon { name: "logout" } }
                 div { class: "callout-body",

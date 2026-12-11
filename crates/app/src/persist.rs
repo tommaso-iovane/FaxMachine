@@ -15,10 +15,31 @@ pub struct SavedSession {
 mod imp {
     use std::path::PathBuf;
 
+    #[cfg(not(target_os = "android"))]
     fn dirs() -> Option<directories::ProjectDirs> {
         directories::ProjectDirs::from("it", "faxmachine", "fax-machine")
     }
 
+    /// Android: `directories` ricava i percorsi da `$HOME`, che per un'app vale `/` (file
+    /// system in sola lettura: «failed to create the database's parent directory»). La
+    /// cartella privata dell'app è `/data/data/<pacchetto>/files`, col nome del pacchetto
+    /// letto da `/proc/self/cmdline` (il processo di un'app si chiama come il pacchetto).
+    #[cfg(target_os = "android")]
+    pub fn data_dir() -> PathBuf {
+        let cmdline = std::fs::read("/proc/self/cmdline").unwrap_or_default();
+        let package = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().unwrap_or(&[]))
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if package.is_empty() || package.contains('/') {
+            return std::env::temp_dir().join("fax-machine");
+        }
+        PathBuf::from(format!("/data/data/{package}/files"))
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn data_dir() -> PathBuf {
         dirs()
             .map(|d| d.data_dir().to_path_buf())

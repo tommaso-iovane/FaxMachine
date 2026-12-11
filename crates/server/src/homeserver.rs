@@ -229,6 +229,72 @@ impl Homeserver {
         }
     }
 
+    /// Livello di potere dell'utente nella stanza (`m.room.power_levels`). Nelle stanze
+    /// v12+ i creatori hanno potere illimitato (`i64::MAX`) e non compaiono in `users`.
+    pub async fn power_level(&self, room_id: &str, user_id: &str) -> ApiResult<i64> {
+        let state = |kind: &str| format!("/_matrix/client/v3/rooms/{}/state/{kind}/", enc(room_id));
+        // Evento completo, non solo il contenuto: serve anche il mittente (il creatore).
+        let create = self
+            .bot_json(
+                reqwest::Method::GET,
+                &format!("{}?format=event", state("m.room.create")),
+                None,
+            )
+            .await?;
+        if is_creator(&create["content"], create["sender"].as_str(), user_id) {
+            return Ok(i64::MAX);
+        }
+        let levels = self
+            .bot_json(reqwest::Method::GET, &state("m.room.power_levels"), None)
+            .await?;
+        Ok(power_of(&levels, user_id))
+    }
+
+    /// Nome della stanza (`m.room.name`), se il bot lo può leggere.
+    pub async fn room_name(&self, room_id: &str) -> Option<String> {
+        let v = self
+            .bot_json(
+                reqwest::Method::GET,
+                &format!(
+                    "/_matrix/client/v3/rooms/{}/state/m.room.name/",
+                    enc(room_id)
+                ),
+                None,
+            )
+            .await
+            .ok()?;
+        v["name"]
+            .as_str()
+            .map(str::to_string)
+            .filter(|n| !n.trim().is_empty())
+    }
+
+    /// Il bot invita l'utente nella stanza. Un invito già presente non è un errore.
+    pub async fn invite(&self, room_id: &str, user_id: &str) -> ApiResult<()> {
+        let res = self
+            .bot_request(
+                reqwest::Method::POST,
+                &format!("/_matrix/client/v3/rooms/{}/invite", enc(room_id)),
+                Some(&json!({ "user_id": user_id })),
+            )
+            .await?;
+        if res.status().is_success() {
+            return Ok(());
+        }
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        if body.contains("already invited") || body.contains("already in the room") {
+            return Ok(());
+        }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return Err(ApiError::BadRequest(format!(
+                "il servizio {} non può invitare in questa stanza: {body}",
+                self.bot_user_id
+            )));
+        }
+        Err(ApiError::Upstream(format!("invite: {status} {body}")))
+    }
+
     async fn admin_room(&self) -> ApiResult<String> {
         if let Some(id) = self.admin_room_id.read().await.clone() {
             return Ok(id);
@@ -521,5 +587,59 @@ impl Homeserver {
                 }
             }
         }
+    }
+}
+
+/// Livello di un utente dal contenuto di `m.room.power_levels` (`users`, poi
+/// `users_default`, che vale 0 se manca). I valori possono essere stringhe nelle stanze
+/// vecchie.
+fn power_of(levels: &Value, user_id: &str) -> i64 {
+    let num = |v: &Value| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    };
+    levels["users"]
+        .get(user_id)
+        .and_then(num)
+        .or_else(|| num(&levels["users_default"]))
+        .unwrap_or(0)
+}
+
+/// Nelle stanze v12+ (MSC4289) il creatore e gli `additional_creators` hanno potere
+/// illimitato.
+fn is_creator(create: &Value, sender: Option<&str>, user_id: &str) -> bool {
+    let version = create["room_version"].as_str().unwrap_or("1");
+    let v12 = version.parse::<u32>().is_ok_and(|v| v >= 12) || version.contains("hydra");
+    v12 && (sender == Some(user_id)
+        || create["additional_creators"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c.as_str() == Some(user_id))))
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::{is_creator, power_of};
+    use serde_json::json;
+
+    #[test]
+    fn livelli_di_potere() {
+        let pl = json!({ "users": { "@a:x": 100, "@b:x": "50" }, "users_default": 0 });
+        assert_eq!(power_of(&pl, "@a:x"), 100);
+        assert_eq!(power_of(&pl, "@b:x"), 50);
+        assert_eq!(power_of(&pl, "@c:x"), 0);
+        assert_eq!(power_of(&json!({}), "@c:x"), 0);
+    }
+
+    #[test]
+    fn creatori_v12() {
+        let v12 = json!({ "room_version": "12", "additional_creators": ["@b:x"] });
+        assert!(is_creator(&v12, Some("@a:x"), "@a:x"));
+        assert!(is_creator(&v12, Some("@a:x"), "@b:x"));
+        assert!(!is_creator(&v12, Some("@a:x"), "@c:x"));
+        assert!(!is_creator(
+            &json!({ "room_version": "11" }),
+            Some("@a:x"),
+            "@a:x"
+        ));
     }
 }

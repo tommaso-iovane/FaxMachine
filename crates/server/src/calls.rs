@@ -179,6 +179,111 @@ pub async fn call_participants(
     }))
 }
 
+/// Livello di potere minimo per spegnere il microfono degli altri (moderatore).
+const MODERATOR_POWER: i64 = 50;
+
+#[derive(Deserialize)]
+struct LkTrack {
+    #[serde(default)]
+    sid: String,
+    #[serde(default)]
+    source: serde_json::Value,
+    #[serde(default)]
+    muted: bool,
+}
+
+#[derive(Deserialize)]
+struct LkParticipantInfo {
+    #[serde(default)]
+    tracks: Vec<LkTrack>,
+}
+
+/// Il microfono nell'enum `TrackSource` di LiveKit (JSON: nome o numero).
+fn is_microphone(source: &serde_json::Value) -> bool {
+    source.as_str() == Some("MICROPHONE") || source.as_i64() == Some(2)
+}
+
+/// `POST /rooms/{room_id}/call/mute`: un moderatore della stanza spegne il microfono di
+/// un partecipante per tutti (`RoomService/MutePublishedTrack`). Come in Discord o Meet,
+/// l'interessato può riaccenderlo.
+pub async fn mute_participant(
+    State(st): State<SharedState>,
+    user: AuthUser,
+    Path(room_id): Path<String>,
+    Json(req): Json<shared::MuteParticipantRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_member(&st, &room_id).await?;
+    if st.hs.power_level(&room_id, &user.user_id).await? < MODERATOR_POWER {
+        return Err(ApiError::Forbidden);
+    }
+    let target = req.identity.split('|').next().unwrap_or_default();
+    if target == user.user_id {
+        return Err(ApiError::BadRequest("per te usa il tuo microfono".into()));
+    }
+    // Un moderatore non silenzia chi ha un livello pari o superiore.
+    if st.hs.power_level(&room_id, target).await?
+        >= st.hs.power_level(&room_id, &user.user_id).await?
+    {
+        return Err(ApiError::Forbidden);
+    }
+    let token = sign(
+        &st.cfg,
+        "fax-server".into(),
+        String::new(),
+        60,
+        VideoGrant {
+            room: room_id.clone(),
+            room_admin: true,
+            ..Default::default()
+        },
+    )?;
+    let api = |method: &str| {
+        format!(
+            "{}/twirp/livekit.RoomService/{method}",
+            st.cfg.livekit_api_url
+        )
+    };
+    let res = http()
+        .post(api("GetParticipant"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "room": room_id, "identity": req.identity }))
+        .send()
+        .await?;
+    if !res.status().is_success() {
+        return Err(ApiError::BadRequest(
+            "partecipante non più in chiamata".into(),
+        ));
+    }
+    let info: LkParticipantInfo = res.json().await?;
+    let mut muted = 0;
+    for t in info
+        .tracks
+        .iter()
+        .filter(|t| is_microphone(&t.source) && !t.muted)
+    {
+        let r = http()
+            .post(api("MutePublishedTrack"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "room": room_id,
+                "identity": req.identity,
+                "track_sid": t.sid,
+                "muted": true,
+            }))
+            .send()
+            .await?;
+        if !r.status().is_success() {
+            return Err(ApiError::Upstream(format!(
+                "LiveKit MutePublishedTrack: HTTP {}",
+                r.status()
+            )));
+        }
+        muted += 1;
+    }
+    tracing::info!(room = %room_id, by = %user.user_id, target = %req.identity, muted, "microfono spento da un moderatore");
+    Ok(Json(serde_json::json!({ "muted": muted })))
+}
+
 /// Ricava gli MXID distinti dalle identità LiveKit `mxid|nanos`.
 fn users_from_identities(ids: impl Iterator<Item = String>) -> Vec<String> {
     let mut users: Vec<String> = Vec::new();

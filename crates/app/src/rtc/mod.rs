@@ -108,6 +108,10 @@ enum Cmd {
     ScreenEnded(u64),
     /// Rilevamento locale della voce di un partecipante remoto (identità, parla).
     Speaking(String, bool),
+    /// Riapplica il silenziamento locale degli utenti ([`set_user_muted`]).
+    UserAudio,
+    /// Messaggio dati per tutti i partecipanti (argomento, contenuto).
+    SendData(String, Vec<u8>),
     /// Anteprima della camera fuori chiamata (`Some(dispositivo)`) o spegnimento.
     Preview(
         Option<String>,
@@ -208,6 +212,45 @@ pub async fn toggle(what: Toggle) -> Result<bool, String> {
         .unwrap_or_else(|| Err("non sei in chiamata".into()))
 }
 
+/// Utenti (MXID) silenziati solo per sé: il loro audio non si riproduce.
+fn muted_users() -> &'static std::sync::Mutex<HashSet<String>> {
+    static M: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Silenzia (o riattiva) l'audio di un utente solo per sé. Sul nativo il volume non è
+/// regolabile per traccia: si può solo spegnerla.
+pub fn set_user_muted(user: &str, muted: bool) {
+    if let Ok(mut m) = muted_users().lock() {
+        if muted {
+            m.insert(user.to_string());
+        } else {
+            m.remove(user);
+        }
+    }
+    let _ = engine().tx.send(Cmd::UserAudio);
+}
+
+/// Argomento dei messaggi della soundboard.
+pub const SOUNDBOARD_TOPIC: &str = "soundboard";
+
+fn sounds_tx() -> &'static tokio::sync::broadcast::Sender<String> {
+    static S: OnceLock<tokio::sync::broadcast::Sender<String>> = OnceLock::new();
+    S.get_or_init(|| tokio::sync::broadcast::channel(16).0)
+}
+
+/// Suoni della soundboard arrivati dagli altri partecipanti (JSON, vedi `call.js`).
+pub fn sounds() -> tokio::sync::broadcast::Receiver<String> {
+    sounds_tx().subscribe()
+}
+
+/// Manda un suono della soundboard agli altri partecipanti.
+pub fn send_sound(json: String) {
+    let _ = engine()
+        .tx
+        .send(Cmd::SendData(SOUNDBOARD_TOPIC.into(), json.into_bytes()));
+}
+
 pub fn set_prefs(p: Prefs) {
     effects::set(&p.bg_effect, &p.bg_image);
     let _ = engine().tx.send(Cmd::Prefs(p));
@@ -275,6 +318,8 @@ struct Call {
     meters: HashMap<TrackSid, (String, tokio::task::JoinHandle<()>)>,
     /// Chi parla secondo la misura locale (risponde subito, come Discord).
     heard: HashSet<String>,
+    /// Tracce audio remote (identità, traccia), per silenziarle solo per sé.
+    audio_tracks: HashMap<TrackSid, (String, RemoteAudioTrack)>,
     /// Qualità della propria connessione secondo il server.
     quality: Option<ConnectionQuality>,
     prefs: Prefs,
@@ -366,6 +411,24 @@ impl Actor {
             Cmd::Prefs(p) => {
                 if let Some(c) = self.call.as_mut() {
                     c.apply_prefs(p);
+                }
+            }
+            Cmd::UserAudio => {
+                if let Some(c) = self.call.as_ref() {
+                    c.apply_user_audio();
+                }
+            }
+            Cmd::SendData(topic, payload) => {
+                if let Some(c) = self.call.as_ref() {
+                    let packet = livekit::DataPacket {
+                        payload,
+                        topic: Some(topic),
+                        reliable: true,
+                        ..Default::default()
+                    };
+                    if let Err(e) = c.room.local_participant().publish_data(packet).await {
+                        tracing::warn!("dati non inviati: {e}");
+                    }
                 }
             }
             Cmd::Devices(reply) => {
@@ -470,6 +533,7 @@ impl Actor {
             speaking: HashSet::new(),
             meters: HashMap::new(),
             heard: HashSet::new(),
+            audio_tracks: HashMap::new(),
             quality: None,
             prefs: Prefs::default(),
             status: "connected",
@@ -574,11 +638,26 @@ impl Actor {
                 }
                 c.quality = Some(quality);
             }
-            RoomEvent::DataReceived { .. } | RoomEvent::ChatMessage { .. } => return,
+            RoomEvent::DataReceived { payload, topic, .. } => {
+                if topic.as_deref() == Some(SOUNDBOARD_TOPIC)
+                    && let Ok(json) = String::from_utf8(payload.to_vec())
+                {
+                    let _ = sounds_tx().send(json);
+                }
+                return;
+            }
+            RoomEvent::ChatMessage { .. } => return,
             _ => {}
         }
         self.emit();
     }
+}
+
+/// Spegne la riproduzione della traccia se il suo utente è silenziato per sé.
+fn apply_user_mute(identity: &str, track: &RemoteAudioTrack) {
+    let user = identity.split('|').next().unwrap_or(identity);
+    let muted = muted_users().lock().is_ok_and(|m| m.contains(user));
+    track.rtc_track().set_enabled(!muted);
 }
 
 fn mxid(name: &str, identity: &str) -> String {
@@ -696,11 +775,21 @@ impl Call {
         me: mpsc::UnboundedSender<Cmd>,
     ) {
         self.remove_meter(&sid);
+        apply_user_mute(&identity, &track);
+        self.audio_tracks
+            .insert(sid.clone(), (identity.clone(), track.clone()));
         let task = tokio::spawn(meter(track, identity.clone(), me));
         self.meters.insert(sid, (identity, task));
     }
 
+    fn apply_user_audio(&self) {
+        for (identity, track) in self.audio_tracks.values() {
+            apply_user_mute(identity, track);
+        }
+    }
+
     fn remove_meter(&mut self, sid: &TrackSid) {
+        self.audio_tracks.remove(sid);
         if let Some((who, task)) = self.meters.remove(sid) {
             task.abort();
             if !self.meters.values().any(|(w, _)| *w == who) {

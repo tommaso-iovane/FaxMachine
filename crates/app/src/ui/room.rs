@@ -49,6 +49,16 @@ pub fn RoomView(room_id: String) -> Element {
             store.call_focus.set(false);
         }
     });
+    // Un risultato della ricerca apre la scheda giusta.
+    let jump_rid = room_id.clone();
+    use_effect(move || {
+        if let Some(j) = store.jump.read().as_ref().filter(|j| j.room_id == jump_rid) {
+            tab.set(match j.kind {
+                crate::store::History::Chat => Tab::Chat,
+                crate::store::History::Board => Tab::Board,
+            });
+        }
+    });
     let in_call = store.call.read().is_in(&room_id);
     let mut busy = use_signal(|| false);
     let info = store
@@ -137,6 +147,14 @@ pub fn RoomView(room_id: String) -> Element {
                         if let Some(t) = subtitle { p { "{t}" } }
                     }
                 }
+                div { class: "room-head-actions",
+                button { r#type: "button", class: "icon-btn ghost", title: "Cerca messaggi e post",
+                    onclick: {
+                        let rid = room_id.clone();
+                        move |_| store.search.set(Some(crate::ui::search::SearchOpen { room_id: Some(rid.clone()) }))
+                    },
+                    Icon { name: "search" }
+                }
                 nav { class: "segmented", role: "tablist",
                     for &(t, icon, label) in tabs {
                         button {
@@ -150,6 +168,7 @@ pub fn RoomView(room_id: String) -> Element {
                             if t == Tab::Call && in_call { span { class: "dot", title: "Sei in questa chiamata" } }
                         }
                     }
+                }
                 }
             }
             div { class: if current == Tab::Chat || current == Tab::Call { "room-body flush" } else { "room-body" },
