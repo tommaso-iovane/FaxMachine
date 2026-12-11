@@ -1,7 +1,8 @@
 //! Soundboard delle chiamate (come su Discord): suoni inclusi nell'app più quelli della
 //! stanza, caricati dagli utenti nella cartella `__soundboard` (MP3, al massimo 10 s).
-//! Un clic manda il suono a tutti i partecipanti; ognuno lo sente col proprio volume e
-//! può silenziare la soundboard.
+//! Un clic manda il suono a tutti i partecipanti (e lo suona subito anche qui); ognuno lo
+//! sente col proprio volume e può silenziare la soundboard. Un secondo clic sullo stesso
+//! suono mentre suona lo ferma per tutti.
 use dioxus::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -95,21 +96,31 @@ fn title_of(name: &str) -> String {
         .replace(['_', '-'], " ")
 }
 
-/// Manda il suono a tutti e lo suona anche qui.
-async fn send(msg: serde_json::Value) -> Result<(), String> {
+/// Manda il suono a tutti e lo suona anche qui, oppure lo ferma se stava già suonando.
+/// `true` se ora suona.
+async fn send(msg: serde_json::Value) -> Result<bool, String> {
     #[cfg(all(feature = "desktop", target_os = "linux"))]
     {
-        crate::rtc::send_sound(msg.to_string());
-        js(&format!("return window.faxCall.playSound({msg});"))
-            .await
-            .map(|_| ())
+        // Prima la parte locale (suono o stop), poi lo stesso messaggio agli altri.
+        let out = js(&format!("return window.faxCall.localSound({msg});")).await?;
+        crate::rtc::send_sound(out.to_string());
+        Ok(out["t"] == "sb")
     }
     #[cfg(not(all(feature = "desktop", target_os = "linux")))]
     {
         js(&format!("return await window.faxCall.sendSound({msg});"))
             .await
-            .map(|_| ())
+            .map(|v| v == "playing")
     }
+}
+
+/// Aspetta che il proprio suono `key` finisca (o venga fermato).
+async fn ended(from: &str, key: &str) {
+    let (from, key) = (json!(from), json!(key));
+    let _ = js(&format!(
+        "return await window.faxCall.soundEnded({from}, {key});"
+    ))
+    .await;
 }
 
 /// Chiamate native: i suoni degli altri arrivano dal motore e si suonano nella pagina.
@@ -130,6 +141,11 @@ pub async fn forward_native(store: Store, room_id: String) {
             Err(_) => break,
         }
     }
+}
+
+/// Icona di un pulsante della soundboard: stop se il suono sta suonando.
+fn icon_for(playing: bool) -> &'static str {
+    if playing { "square" } else { "volume" }
 }
 
 /// Durata in secondi di un MP3, decodificato dalla pagina (`None` se non è audio).
@@ -160,6 +176,8 @@ pub fn Soundboard(room_id: String, on_close: EventHandler<()>) -> Element {
     let mut volume = use_signal(|| 80u32);
     let mut uploading = use_signal(|| false);
     let mut last_sent = use_signal(|| 0u64);
+    // Il proprio suono in corso (chiave), per mostrarlo attivo e fermarlo al secondo clic.
+    let mut playing = use_signal(|| None::<String>);
     // Preferenze della soundboard (salvate con quelle delle chiamate).
     use_hook(move || {
         spawn(async move {
@@ -194,14 +212,28 @@ pub fn Soundboard(room_id: String, on_close: EventHandler<()>) -> Element {
         });
     };
     let mut play = move |msg: serde_json::Value| {
+        let key = msg["key"].as_str().unwrap_or_default().to_string();
+        let from = msg["from"].as_str().unwrap_or_default().to_string();
+        // Fermare il proprio suono non ha pausa minima: solo farne partire uno nuovo.
+        let stopping = playing.peek().as_deref() == Some(key.as_str());
         let now = crate::net::now_ms();
-        if now.saturating_sub(*last_sent.peek()) < COOLDOWN_MS {
-            return;
+        if !stopping {
+            if now.saturating_sub(*last_sent.peek()) < COOLDOWN_MS {
+                return;
+            }
+            last_sent.set(now);
         }
-        last_sent.set(now);
         spawn(async move {
-            if let Err(e) = send(msg).await {
-                store.set_error(format!("Suono non inviato: {e}"));
+            match send(msg).await {
+                Ok(true) => {
+                    playing.set(Some(key.clone()));
+                    ended(&from, &key).await;
+                    if playing.peek().as_deref() == Some(key.as_str()) {
+                        playing.set(None);
+                    }
+                }
+                Ok(false) => playing.set(None),
+                Err(e) => store.set_error(format!("Suono non inviato: {e}")),
             }
         });
     };
@@ -295,12 +327,14 @@ pub fn Soundboard(room_id: String, on_close: EventHandler<()>) -> Element {
                 div { class: "nav-label", span { "Predefiniti" } }
                 div { class: "sound-grid",
                     for (id , title) in builtins {
-                        button { key: "{id}", r#type: "button", class: "sound-btn", title: "Suona «{title}» per tutti",
+                        button { key: "{id}", r#type: "button",
+                            class: if playing().as_deref() == Some(id) { "sound-btn playing" } else { "sound-btn" },
+                            title: if playing().as_deref() == Some(id) { format!("Ferma «{title}»") } else { format!("Suona «{title}» per tutti") },
                             onclick: {
                                 let (me, title) = (me.clone(), title.clone());
-                                move |_| play(json!({ "t": "sb", "id": id, "name": title, "from": me }))
+                                move |_| play(json!({ "t": "sb", "id": id, "key": id, "name": title, "from": me }))
                             },
-                            Icon { name: "volume" }
+                            Icon { name: icon_for(playing().as_deref() == Some(id)) }
                             span { "{title}" }
                         }
                     }
@@ -308,21 +342,28 @@ pub fn Soundboard(room_id: String, on_close: EventHandler<()>) -> Element {
                 div { class: "nav-label", span { "Della stanza" } }
                 div { class: "sound-grid",
                     for (path , name) in room_sounds.clone() {
-                        button { key: "{path}", r#type: "button", class: "sound-btn custom", title: "Suona «{title_of(&name)}» per tutti",
+                        button { key: "{path}", r#type: "button",
+                            class: if playing().as_deref() == Some(path.as_str()) { "sound-btn custom playing" } else { "sound-btn custom" },
+                            title: if playing().as_deref() == Some(path.as_str()) { format!("Ferma «{}»", title_of(&name)) } else { format!("Suona «{}» per tutti", title_of(&name)) },
                             onclick: {
                                 let (rid, me) = (room_id.clone(), me.clone());
                                 let (path, name) = (path.clone(), title_of(&name));
                                 move |_| {
                                     let (rid, path, name, me) = (rid.clone(), path.clone(), name.clone(), me.clone());
+                                    // Lo stop non ha bisogno dell'URL (la chiave è il percorso).
+                                    if playing.peek().as_deref() == Some(path.as_str()) {
+                                        play(json!({ "t": "sb", "key": path, "name": name, "from": me }));
+                                        return;
+                                    }
                                     spawn(async move {
                                         match store.media_url(&rid, &path, false).await {
-                                            Some(url) => play(json!({ "t": "sb", "url": url, "name": name, "from": me })),
+                                            Some(url) => play(json!({ "t": "sb", "url": url, "key": path, "name": name, "from": me })),
                                             None => store.set_error("Suono non disponibile"),
                                         }
                                     });
                                 }
                             },
-                            Icon { name: "volume" }
+                            Icon { name: icon_for(playing().as_deref() == Some(path.as_str())) }
                             span { "{title_of(&name)}" }
                         }
                     }

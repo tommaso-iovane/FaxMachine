@@ -1,0 +1,210 @@
+# Rilascio dei client: quando la versione in Cargo.toml ([workspace.package]) cambia e non
+# esiste ancora il tag `v<versione>`, compila l'app per tutte le piattaforme con
+# `scripts/build.sh` e pubblica una release GitHub con i pacchetti allegati.
+#
+# Se una piattaforma fallisce la release non si crea (né il tag): sistemato il problema, si
+# rilancia a mano da Actions → Release → «Run workflow».
+# iOS non c'è: senza un certificato Apple di firma non si può produrre un .ipa installabile.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+      dx: ${{ steps.v.outputs.dx }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Versione e tag
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [[ -n $version ]] || { echo "::error::versione non trovata in Cargo.toml"; exit 1; }
+          # dx deve coincidere con la versione di dioxus nel Cargo.lock (vedi scripts/build.sh).
+          dx="$(grep -A1 '^name = "dioxus"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "dx=$dx" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "Il tag v$version esiste già: niente release."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Nuova versione: v$version (dx $dx)"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    name: build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04: glibc più vecchia, così .deb e AppImage girano anche su distro meno recenti.
+          - { platform: linux, os: ubuntu-22.04 }
+          - { platform: windows, os: windows-latest }
+          - { platform: mac, os: macos-latest }
+          - { platform: android, os: ubuntu-latest }
+          - { platform: web, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dipendenze di sistema (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev clang file libfuse2 \
+            libdrm-dev libgbm-dev libx11-dev libxext-dev libxfixes-dev libxdamage-dev \
+            libxrandr-dev libxcomposite-dev libpulse-dev libasound2-dev
+
+      # scripts/build.sh usa `mapfile` e gli array associativi: serve bash ≥ 4 (macOS ha la 3.2).
+      - name: Bash recente (macOS)
+        if: matrix.platform == 'mac'
+        run: brew install bash
+
+      - name: JDK (Android)
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Android SDK e NDK
+        if: matrix.platform == 'android'
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools ndk;27.2.12479018
+      - name: Percorso dell'NDK
+        if: matrix.platform == 'android'
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: >-
+            ${{ matrix.platform == 'android' && 'aarch64-linux-android,x86_64-linux-android'
+            || matrix.platform == 'web' && 'wasm32-unknown-unknown' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
+      - uses: cargo-bins/cargo-binstall@main
+      - name: dioxus-cli ${{ needs.version.outputs.dx }}
+        run: cargo binstall -y --force dioxus-cli@${{ needs.version.outputs.dx }}
+
+      - name: Build
+        run: |
+          bash="bash"
+          [[ ${{ matrix.platform }} == mac ]] && bash="$(brew --prefix)/bin/bash"
+          # Uscita 1 anche per un build parziale (es. l'AppImage fallisce ma il .deb c'è):
+          # cosa pubblicare lo decide il passo successivo.
+          "$bash" scripts/build.sh ${{ matrix.platform }} || echo "::warning::scripts/build.sh ${{ matrix.platform }} non è riuscito del tutto"
+
+      - name: Raccolta dei pacchetti
+        run: |
+          mkdir -p release
+          d="dist/${{ matrix.platform }}"
+          case "${{ matrix.platform }}" in
+            web)
+              site="$d/public"; [[ -f $site/index.html ]] || site="$d"
+              [[ -f $site/index.html ]] && tar -czf "release/fax-machine-$VERSION-web.tar.gz" -C "$site" .
+              ;;
+            mac)
+              find "$d" -maxdepth 3 -name '*.dmg' -exec cp {} release/ \;
+              # Il bundle .app è una cartella: la si allega come zip.
+              while IFS= read -r app; do
+                ditto -c -k --keepParent "$app" "release/fax-machine-$VERSION-macos.app.zip"
+              done < <(find "$d" -maxdepth 3 -name '*.app' -type d | head -1)
+              ;;
+            *)
+              find "$d" -maxdepth 3 -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.exe' \
+                -o -name '*.msi' -o -name '*.apk' \) -exec cp {} release/ \;
+              ;;
+          esac
+          # GitHub cambia gli spazi dei nomi degli allegati: meglio nomi senza spazi.
+          for f in release/*; do n="${f// /-}"; [[ $f == "$n" ]] || mv "$f" "$n"; done
+          ls -la release
+          [[ -n "$(ls -A release)" ]] || { echo "::error::nessun pacchetto per ${{ matrix.platform }}"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.platform }}
+          path: release/*
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: release
+          merge-multiple: true
+
+      - name: Note della release
+        run: |
+          base="https://github.com/${{ github.repository }}/releases/download/v$VERSION"
+          # Una riga della tabella con i link ai file che corrispondono ai modelli dati.
+          row() {
+            local name="$1" links="" f; shift
+            for p in "$@"; do
+              for f in release/$p; do
+                [[ -e $f ]] || continue
+                f="$(basename "$f")"
+                links+="[$f]($base/$f) "
+              done
+            done
+            [[ -n $links ]] && echo "| $name | ${links% } |"
+            return 0
+          }
+          {
+            echo "## Fax Machine $VERSION"
+            echo
+            echo "| Piattaforma | Pacchetti |"
+            echo "|---|---|"
+            row "Linux" "*.deb" "*.AppImage"
+            row "Windows" "*.exe" "*.msi"
+            row "macOS" "*.dmg" "*.app.zip"
+            row "Android" "*.apk"
+            row "Web" "*-web.tar.gz"
+            echo
+            echo "Note:"
+            echo "- Android: APK firmato con la chiave di debug, da installare a mano (non dal Play Store)."
+            echo "- macOS: app non firmata; al primo avvio clic destro → Apri."
+            echo "- Web: sito statico da servire con Caddy (vedi \`deploy/\`)."
+          } > notes.md
+          cat notes.md
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          name: Fax Machine ${{ env.VERSION }}
+          body_path: notes.md
+          generate_release_notes: true
+          files: release/*
+          fail_on_unmatched_files: true

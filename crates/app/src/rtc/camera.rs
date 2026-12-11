@@ -1,7 +1,7 @@
 //! Camera via V4L2 per le chiamate native (desktop Linux).
 //!
-//! Si preferisce MJPEG a 1280×720 (le webcam USB danno 30 fps solo così); in
-//! alternativa YUYV a 640×480. I fotogrammi vanno al `NativeVideoSource` della
+//! Si preferisce MJPEG a 1280×720, o 1920×1080 in alta qualità se la camera lo offre
+//! (le webcam USB danno 30 fps solo così); in alternativa YUYV a 640×480. I fotogrammi vanno al `NativeVideoSource` della
 //! traccia e, per l'anteprima locale, allo slot video: con MJPEG il JPEG della
 //! camera si passa così com'è, senza ricodificarlo. Con un effetto attivo
 //! ([`effects`](super::effects)) l'anteprima si ricodifica sempre, così mostra lo
@@ -72,6 +72,21 @@ pub fn list() -> Vec<CameraInfo> {
     out
 }
 
+/// La camera offre questa misura nel formato `fourcc`?
+fn offers(dev: &Device, fourcc: &[u8; 4], w: u32, h: u32) -> bool {
+    use v4l::framesize::FrameSizeEnum;
+    dev.enum_framesizes(FourCC::new(fourcc))
+        .unwrap_or_default()
+        .into_iter()
+        .any(|f| match f.size {
+            FrameSizeEnum::Discrete(d) => d.width == w && d.height == h,
+            FrameSizeEnum::Stepwise(s) => {
+                (s.min_width..=s.max_width).contains(&w)
+                    && (s.min_height..=s.max_height).contains(&h)
+            }
+        })
+}
+
 pub struct Camera {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -79,8 +94,9 @@ pub struct Camera {
 
 impl Camera {
     /// Apre la camera (`id` = percorso del dispositivo; vuoto = la prima) e
-    /// restituisce la risoluzione con cui creare la sorgente.
-    pub fn open(id: &str) -> Result<(Device, u32, u32, [u8; 4]), String> {
+    /// restituisce la risoluzione con cui creare la sorgente. Con `hd` chiede 1080p,
+    /// se la camera lo offre in MJPEG.
+    pub fn open(id: &str, hd: bool) -> Result<(Device, u32, u32, [u8; 4]), String> {
         let cams = list();
         let path = if !id.is_empty() && cams.iter().any(|c| c.id == id) {
             id.to_string()
@@ -94,9 +110,14 @@ impl Camera {
         let has = |c: &[u8; 4]| formats.iter().any(|f| &f.fourcc.repr == c);
         let mut fmt = dev.format().map_err(|e| e.to_string())?;
         if has(MJPG) {
+            let (w, h) = if hd && offers(&dev, MJPG, 1920, 1080) {
+                (1920, 1080)
+            } else {
+                (1280, 720)
+            };
             fmt.fourcc = FourCC::new(MJPG);
-            fmt.width = 1280;
-            fmt.height = 720;
+            fmt.width = w;
+            fmt.height = h;
         } else {
             fmt.fourcc = FourCC::new(YUYV);
             fmt.width = 640;

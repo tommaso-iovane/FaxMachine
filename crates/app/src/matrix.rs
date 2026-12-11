@@ -385,6 +385,11 @@ async fn build_client(homeserver: &str, store_id: &str) -> anyhow::Result<Client
     let builder = Client::builder().homeserver_url(homeserver);
     #[cfg(not(target_arch = "wasm32"))]
     let builder = builder.sqlite_store(persist::data_dir().join("store").join(store_id), None);
+    // Android: CA di sistema lette dai file, senza il verificatore di piattaforma (vedi tls.rs).
+    #[cfg(target_os = "android")]
+    let builder = builder
+        .disable_built_in_root_certificates()
+        .add_root_certificates(crate::tls::roots());
     #[cfg(target_arch = "wasm32")]
     let builder = builder.indexeddb_store(&format!("fax-machine-{store_id}"), None);
     builder.build().await.mx()

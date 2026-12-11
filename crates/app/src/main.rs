@@ -10,6 +10,8 @@ mod rtc;
 mod shortcuts;
 mod store;
 mod thumb;
+#[cfg(target_os = "android")]
+mod tls;
 mod ui;
 mod verify;
 #[cfg(all(feature = "desktop", target_os = "linux"))]

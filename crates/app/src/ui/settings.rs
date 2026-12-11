@@ -520,7 +520,7 @@ fn CallSettingsCard() -> Element {
         spawn(async move {
             let json = serde_json::to_string(&p).unwrap_or_default();
             if let Err(e) = crate::ui::call::backend::set_prefs(&json).await {
-                store.set_error(format!("Impostazioni chiamate non salvate: {e}"));
+                store.set_error(format!("Impostazioni chiamate: {e}"));
             }
         });
     };
@@ -827,13 +827,31 @@ fn NotificationsCard() -> Element {
 
 /// Desktop Linux: la camera la cattura il motore nativo (`rtc`), che applica anche gli
 /// effetti; altrove li applica `assets/effects.js` nella pagina.
-const NATIVE_FX: bool = cfg!(all(feature = "desktop", target_os = "linux"));
+pub(crate) const NATIVE_FX: bool = cfg!(all(feature = "desktop", target_os = "linux"));
 
 fn fx_preview_stop() {
     #[cfg(all(feature = "desktop", target_os = "linux"))]
     crate::rtc::preview_off();
     #[cfg(not(all(feature = "desktop", target_os = "linux")))]
     document::eval("window.__faxFxStop && (window.__faxFxStop(), window.__faxFxStop = null)");
+}
+
+/// Legge un'immagine scelta dall'utente e la riduce (`faxEffects.shrinkImage`) a un data
+/// URL JPEG da usare come sfondo della webcam.
+pub(crate) async fn background_image(f: dioxus::html::FileData) -> Result<String, String> {
+    use base64::Engine;
+    let mime = f.content_type().unwrap_or_else(|| "image/jpeg".into());
+    let bytes = f.read_bytes().await.map_err(|e| e.to_string())?;
+    let src = format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    );
+    let code = format!(
+        "return await window.faxEffects.shrinkImage({})",
+        serde_json::to_string(&src).unwrap_or_default()
+    );
+    let v = crate::ui::call::js(&code).await?;
+    Ok(v.as_str().unwrap_or_default().to_string())
 }
 
 /// Effetti della webcam (sfondo sfocato o immagine) con anteprima dal vivo.
@@ -964,16 +982,8 @@ fn WebcamEffects(
                             let dev = dev_for_upload.clone();
                             spawn(async move {
                                 let Some(f) = files.into_iter().next() else { return };
-                                let mime = f.content_type().unwrap_or_else(|| "image/jpeg".into());
-                                let Ok(bytes) = f.read_bytes().await else { return };
-                                use base64::Engine;
-                                let src = format!("data:{mime};base64,{}",
-                                    base64::engine::general_purpose::STANDARD.encode(&bytes));
-                                let code = format!("return await window.faxEffects.shrinkImage({})",
-                                    serde_json::to_string(&src).unwrap_or_default());
-                                match crate::ui::call::js(&code).await {
-                                    Ok(v) => {
-                                        let small = v.as_str().unwrap_or_default().to_string();
+                                match background_image(f).await {
+                                    Ok(small) => {
                                         onchange.call(("image".into(), small.clone()));
                                         if previewing() { start("image".into(), small, dev); }
                                     }

@@ -8,7 +8,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::JoinHandle,
@@ -29,6 +29,29 @@ use super::video::{self, Slot};
 pub struct Screen {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Fotogrammi al secondo inviati: si cambiano a cattura avviata (alta qualità).
+    fps: Arc<AtomicU64>,
+}
+
+impl Screen {
+    pub fn set_fps(&self, fps: u64) {
+        self.fps.store(fps, Ordering::Relaxed);
+    }
+}
+
+/// Misura massima inviata: uno schermo 4K o un ultrawide si riduce a stare in 1920×1080
+/// (stesse proporzioni, lati pari come vuole l'I420).
+const MAX_W: u32 = 1920;
+const MAX_H: u32 = 1080;
+
+pub fn fit(w: u32, h: u32) -> (u32, u32) {
+    if w <= MAX_W && h <= MAX_H {
+        return (w & !1, h & !1);
+    }
+    let k = f64::min(MAX_W as f64 / w as f64, MAX_H as f64 / h as f64);
+    let fw = ((w as f64 * k).round() as u32).max(2);
+    let fh = ((h as f64 * k).round() as u32).max(2);
+    (fw & !1, fh & !1)
 }
 
 impl Drop for Screen {
@@ -40,7 +63,8 @@ impl Drop for Screen {
     }
 }
 
-/// Esito dell'avvio: la risoluzione del primo fotogramma, oppure l'errore.
+/// Esito dell'avvio: la risoluzione inviata (quella del primo fotogramma ridotta con
+/// [`fit`]), oppure l'errore.
 pub type Started = Result<(u32, u32), String>;
 
 /// Avvia la cattura. `ready` riceve la risoluzione al primo fotogramma (dopo la
@@ -54,19 +78,21 @@ pub fn start(
     on_end: impl FnOnce() + Send + 'static,
 ) -> (Screen, oneshot::Receiver<Started>, SourceSetter) {
     let stop = Arc::new(AtomicBool::new(false));
+    let fps = Arc::new(AtomicU64::new(fps));
     let (ready_tx, ready_rx) = oneshot::channel();
     let (src_tx, src_rx) = mpsc::channel::<NativeVideoSource>();
     let s = stop.clone();
+    let f = fps.clone();
     let thread = std::thread::Builder::new()
         .name("fax-screen".into())
         .spawn(move || {
-            run(s.clone(), fps, ready_tx, src_rx, preview);
+            run(s.clone(), f, ready_tx, src_rx, preview);
             if !s.load(Ordering::Relaxed) {
                 on_end();
             }
         })
         .ok();
-    (Screen { stop, thread }, ready_rx, SourceSetter(src_tx))
+    (Screen { stop, thread, fps }, ready_rx, SourceSetter(src_tx))
 }
 
 pub struct SourceSetter(mpsc::Sender<NativeVideoSource>);
@@ -79,7 +105,7 @@ impl SourceSetter {
 
 fn run(
     stop: Arc<AtomicBool>,
-    fps: u64,
+    fps: Arc<AtomicU64>,
     ready: oneshot::Sender<Started>,
     src_rx: mpsc::Receiver<NativeVideoSource>,
     preview: Arc<Slot>,
@@ -122,17 +148,17 @@ fn run(
     let started = Instant::now();
     let mut rtc: Option<NativeVideoSource> = None;
     let mut last_preview = Instant::now() - Duration::from_secs(10);
-    // Fotogrammi al secondo inviati (preferenza «Condivisione schermo»); l'anteprima
-    // locale ne usa molti meno.
-    let period = Duration::from_millis(1000 / fps.clamp(1, 60));
     while !stop.load(Ordering::Relaxed) {
         let t0 = Instant::now();
+        // Fotogrammi al secondo inviati (preferenza «Condivisione schermo», raddoppiati in
+        // alta qualità); l'anteprima locale ne usa molti meno.
+        let period = Duration::from_millis(1000 / fps.load(Ordering::Relaxed).clamp(1, 60));
         cap.capture_frame();
         while let Ok(msg) = frame_rx.try_recv() {
             match msg {
                 Ok((data, stride, w, h)) if w > 1 && h > 1 => {
                     if let Some(r) = ready.take() {
-                        let _ = r.send(Ok((w, h)));
+                        let _ = r.send(Ok(fit(w, h)));
                     }
                     if rtc.is_none() {
                         rtc = src_rx.try_recv().ok();
@@ -140,6 +166,10 @@ fn run(
                     // Dimensioni pari: lo richiede l'I420.
                     let (w, h) = (w & !1, h & !1);
                     let mut i420 = video::bgra_to_i420(&data, stride, w, h);
+                    let (fw, fh) = fit(w, h);
+                    if (fw, fh) != (w, h) {
+                        i420 = i420.scale(fw as i32, fh as i32);
+                    }
                     if preview.wanted() && last_preview.elapsed() >= Duration::from_millis(500) {
                         last_preview = Instant::now();
                         if let Some(j) = video::encode_i420(&mut i420, preview.width(1280)) {

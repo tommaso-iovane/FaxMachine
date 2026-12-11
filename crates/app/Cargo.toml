@@ -36,7 +36,6 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 matrix-sdk = { version = "0.20", features = ["bundled-sqlite", "markdown"] }
-directories = "6"
 open = "5"
 # Avanzamento degli upload: corpo della richiesta a pezzi.
 reqwest = { workspace = true, features = ["stream"] }
@@ -59,6 +58,10 @@ jpeg-encoder = { version = "0.7", features = ["simd"], optional = true }
 # Effetti della webcam nelle chiamate native: il modello di segmentazione di MediaPipe
 # (`assets/vendor/mediapipe/selfie_segmenter.tflite`) eseguito in Rust.
 tract-tflite = { version = "0.23", optional = true }
+
+# Cartella dei dati su desktop (su Android la si ricava dal pacchetto, vedi persist.rs).
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
+directories = "6"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 matrix-sdk = { version = "0.20", default-features = false, features = ["indexeddb", "js", "e2e-encryption", "markdown"] }

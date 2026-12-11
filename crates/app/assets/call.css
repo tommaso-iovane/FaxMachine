@@ -4,7 +4,7 @@
    Usa i token di main.css; sovrascrive le regole base .call-stage / .tile.
    ========================================================================== */
 
-:root { --call-bg: #0b0b0c; --call-tile: #1c1c1f; --call-ok: #16a34a; --call-warn: #d97706; --hand: #f59e0b; }
+:root { --call-bg: #0b0b0c; --call-tile: #1c1c1f; --call-ok: #16a34a; --call-warn: #d97706; --hand: #f59e0b; --sb: #a855f7; }
 
 /* --- Lobby ------------------------------------------------------------- */
 .call-lobby { height: 100%; overflow-y: auto; display: grid; place-items: center; padding: 1.5rem; }
@@ -77,11 +77,12 @@
 
 /* Griglia gestita da call.js: .call-stage > .stage-grid | (.stage-main + .stage-strip) */
 .call-stage { position: absolute; inset: 0; display: flex; flex-direction: column; gap: .5rem; grid-template-columns: none; }
+/* --tile-h lo calcola call.js; --ar è sul riquadro solo se il video è in verticale. */
 .stage-grid {
-  --tile-w: 320px;
+  --tile-h: 180px;
   flex: 1; min-height: 0; display: flex; flex-wrap: wrap; align-content: center; justify-content: center; gap: 8px;
 }
-.stage-grid > .tile { width: var(--tile-w); height: calc(var(--tile-w) * 9 / 16); }
+.stage-grid > .tile { width: calc(var(--tile-h) * var(--ar, 16 / 9)); height: var(--tile-h); }
 .stage-main, .stage-strip { display: none; }
 .call-stage.focus .stage-grid { display: none; }
 .call-stage.focus .stage-main { display: flex; flex: 1; min-height: 0; }
@@ -91,7 +92,7 @@
 .call-stage.focus .stage-main[data-n="3"], .call-stage.focus .stage-main[data-n="4"] { grid-template-rows: repeat(2, minmax(0, 1fr)); }
 .call-stage.focus .stage-main:not([data-n="1"]) > .tile { min-width: 0; min-height: 0; }
 .call-stage.focus .stage-strip { display: flex; gap: 8px; overflow-x: auto; flex: none; padding-bottom: 2px; }
-.stage-strip > .tile { flex: none; height: 6.5rem; width: calc(6.5rem * 16 / 9); }
+.stage-strip > .tile { flex: none; height: 6.5rem; width: calc(6.5rem * var(--ar, 16 / 9)); }
 .stage-strip:empty { display: none !important; }
 
 .call-stage .tile {
@@ -113,6 +114,11 @@
 /* Chi parla: bordo verde ben visibile, anche sopra il video (come Discord e Meet). */
 .call-stage .tile.speaking::after { box-shadow: inset 0 0 0 3px #22c55e, inset 0 0 22px rgb(34 197 94 / .35); transition-duration: .08s; }
 .call-stage .tile.speaking { outline-color: #22c55e; }
+/* Chi sta suonando la soundboard (dopo «speaking»: a parità vince questo). */
+.call-stage .tile.sb::after { box-shadow: inset 0 0 0 3px var(--sb), inset 0 0 26px rgb(168 85 247 / .45); transition-duration: .08s; }
+.call-stage .tile.sb { outline-color: var(--sb); }
+.tile.sb .tile-initials { box-shadow: 0 0 0 4px var(--sb); animation: sb-pulse 1s var(--ease) infinite; }
+@keyframes sb-pulse { 50% { box-shadow: 0 0 0 9px rgb(168 85 247 / .35); } }
 .tile-badges, .tile-actions, .call-stage .tile-label { z-index: 2; }
 
 .tile-avatar { position: absolute; inset: 0; display: grid; place-items: center; --h: 220; }
@@ -139,6 +145,19 @@
   animation: wave 1.2s var(--ease) 2;
 }
 .tile.hand .tile-hand { display: inline-flex; }
+.tile-hd {
+  display: none; align-items: center; height: 1.4rem; padding: 0 .4rem; border-radius: var(--radius); font-size: .6875rem; font-weight: 700;
+  letter-spacing: .04em; color: #fff; background: rgb(0 0 0 / .6); backdrop-filter: blur(6px);
+}
+.tile.hd .tile-hd { display: inline-flex; }
+.tile-sb {
+  display: none; align-items: center; gap: .3rem; height: 1.4rem; max-width: 12rem; padding: 0 .5rem; border-radius: 999px;
+  font-size: .6875rem; font-weight: 600; color: #fff; background: var(--sb); overflow: hidden; white-space: nowrap;
+  animation: fade-in .2s var(--ease) both;
+}
+.tile-sb svg { flex: none; width: .85rem; height: .85rem; }
+.tile-sb-name { overflow: hidden; text-overflow: ellipsis; }
+.tile.sb .tile-sb { display: inline-flex; }
 .tile-actions { position: absolute; top: .5rem; right: .5rem; display: flex; gap: .3rem; opacity: 0; transition: opacity .15s var(--ease); }
 .tile:hover .tile-actions, .tile:focus-within .tile-actions { opacity: 1; }
 .tile-btn {
@@ -150,6 +169,12 @@
 .stage-strip .tile-actions, .stage-strip .tile-badges .tile-hand { transform: scale(.85); transform-origin: top left; }
 .tile:fullscreen { border-radius: 0; outline: none; }
 .tile:fullscreen video, .tile:fullscreen .tile-img { object-fit: contain; }
+/* Ripiego senza Fullscreen API (es. WebView di Android): tutta la finestra. */
+.call-stage .tile.maximized {
+  position: fixed; inset: 0; z-index: 1000; width: auto !important; height: auto !important; border-radius: 0; outline: none;
+}
+.call-stage .tile.maximized video, .call-stage .tile.maximized .tile-img { object-fit: contain; }
+.call-stage .tile.maximized .tile-actions { opacity: 1; top: calc(.5rem + env(safe-area-inset-top)); }
 
 /* --- Barra dei controlli ----------------------------------------------- */
 .call-controls {
@@ -166,6 +191,7 @@
   background: rgb(255 255 255 / .1); color: #fff; transition: background .15s var(--ease), transform .1s var(--ease);
 }
 .ctl-icon .icon { width: 1.25rem; height: 1.25rem; }
+.ctl-hd { padding: .05rem .3rem; border: 2px solid currentColor; border-radius: .35rem; font-size: .75rem; font-weight: 800; letter-spacing: .03em; line-height: 1.1; }
 .ctl:hover .ctl-icon { background: rgb(255 255 255 / .18); }
 .ctl:active .ctl-icon { transform: scale(.94); }
 .ctl.off .ctl-icon { background: #3f1d1d; color: #f87171; }
@@ -252,7 +278,7 @@
 @keyframes side-in { from { opacity: 0; transform: translateX(1rem); } }
 @keyframes wave { 0%, 100% { transform: rotate(0); } 25% { transform: rotate(-14deg); } 75% { transform: rotate(14deg); } }
 @media (prefers-reduced-motion: reduce) {
-  .lobby-icon.live, .tile-hand, .call-pill .status-dot, .status-dot { animation: none !important; }
+  .lobby-icon.live, .tile-hand, .call-pill .status-dot, .status-dot, .tile.sb .tile-initials { animation: none !important; }
 }
 
 /* --- Mobile ------------------------------------------------------------ */
@@ -290,3 +316,8 @@
 .signal.unknown { color: var(--muted); }
 .signal-ping { color: var(--muted); font-variant-numeric: tabular-nums; }
 .call-topbar .signal { margin-left: .25rem; }
+
+/* Qualità HD (pannello sopra i controlli) */
+.call-hd { width: min(22rem, calc(100vw - 1.5rem)); }
+.call-hd .soundboard-scroll { padding-top: .75rem; }
+.call-hd .soundboard-head .spin { width: 1rem; height: 1rem; color: var(--muted); }
