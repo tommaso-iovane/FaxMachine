@@ -34,6 +34,8 @@ const EFFECTS_JS: Asset = asset!("/assets/effects.js");
 // Segmentazione per gli effetti della webcam (MediaPipe): cartella copiata così com'è e
 // caricata da effects.js solo quando si attiva un effetto (~9 MB di wasm).
 const MEDIAPIPE: Asset = asset!("/assets/vendor/mediapipe", AssetOptions::folder());
+// Suoni predefiniti della soundboard delle chiamate (`ui/soundboard.rs`).
+const SOUNDBOARD: Asset = asset!("/assets/soundboard", AssetOptions::folder());
 // livekit-client incluso nell'app con versione fissa (vedi assets/vendor/README.md), non da
 // un CDN: niente dipendenza da terzi e nessun cambio di versione a sorpresa. È già
 // minificato, e `call.js` lo carica solo quando serve (prima chiamata o Impostazioni).
@@ -121,6 +123,10 @@ fn App() -> Element {
     #[cfg(all(debug_assertions, feature = "desktop"))]
     use_hook(dev_script);
 
+    // Link d'invito nell'indirizzo (web): resta in attesa fino all'accesso.
+    use_hook(move || {
+        spawn(ui::invite::read_from_location(store));
+    });
     // Al primo avvio prova a ripristinare la sessione salvata.
     use_hook(move || {
         if let Some(saved) = persist::load() {
@@ -137,9 +143,10 @@ fn App() -> Element {
     });
 
     let lk_init = format!(
-        "window.FAX_LIVEKIT_SRC = {:?}; window.FAX_MEDIAPIPE_BASE = {:?};",
+        "window.FAX_LIVEKIT_SRC = {:?}; window.FAX_MEDIAPIPE_BASE = {:?}; window.FAX_SOUNDBOARD_BASE = {:?};",
         LIVEKIT_JS.to_string(),
-        MEDIAPIPE.to_string()
+        MEDIAPIPE.to_string(),
+        SOUNDBOARD.to_string()
     );
     rsx! {
         if HEAD_IN_RSX {

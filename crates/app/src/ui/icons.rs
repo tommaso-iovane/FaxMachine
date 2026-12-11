@@ -201,7 +201,7 @@ pub fn Icon(name: &'static str, #[props(default)] class: String) -> Element {
 }
 
 /// Tinta stabile (0..360) derivata dal testo, per colorare gli avatar.
-fn hue(s: &str) -> u32 {
+pub fn hue(s: &str) -> u32 {
     s.bytes()
         .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
         % 360

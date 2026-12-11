@@ -102,6 +102,7 @@ version = "0.1.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "dioxus",
  "directories",
  "emojis",
@@ -126,6 +127,8 @@ dependencies = [
  "tract-tflite",
  "urlencoding",
  "v4l",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
  "webkit2gtk",
  "zune-jpeg",

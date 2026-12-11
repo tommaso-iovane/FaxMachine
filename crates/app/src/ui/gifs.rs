@@ -73,20 +73,33 @@ pub fn GifPicker(on_pick: EventHandler<Gif>, on_close: EventHandler<()>) -> Elem
             div { class: "emoji-section-title",
                 if query().trim().is_empty() { "Di tendenza" } else { "Risultati" }
             }
+            // Scorre in verticale: le colonne (masonry) stanno in un blocco interno senza
+            // altezza fissa, altrimenti il multi-colonna crea colonne nuove di lato.
             div { class: "gif-grid",
+                onscroll: move |e: ScrollEvent| {
+                    let d = e.data();
+                    let left = d.scroll_height() as f64 - d.client_height() as f64 - d.scroll_top();
+                    if left < 300.0 && !*loading.peek() && error.peek().is_none()
+                        && let Some(n) = *next.peek()
+                    {
+                        load(query.peek().trim().to_string(), n, false);
+                    }
+                },
                 if let Some(e) = error() {
                     div { class: "emoji-empty muted", "GIF non disponibili: {e}" }
                 } else if list.is_empty() && !loading() {
                     div { class: "emoji-empty muted", "Nessuna GIF trovata" }
                 }
-                for g in list {
-                    button { key: "{g.id}", r#type: "button", class: "gif-btn", title: "{g.title}",
-                        style: "aspect-ratio: {g.preview_width.max(1)} / {g.preview_height.max(1)}",
-                        onclick: {
-                            let g = g.clone();
-                            move |_| on_pick.call(g.clone())
-                        },
-                        img { src: "{g.preview}", alt: "{g.title}", loading: "lazy", referrerpolicy: "no-referrer" }
+                div { class: "gif-cols",
+                    for g in list {
+                        button { key: "{g.id}", r#type: "button", class: "gif-btn", title: "{g.title}",
+                            style: "aspect-ratio: {g.preview_width.max(1)} / {g.preview_height.max(1)}",
+                            onclick: {
+                                let g = g.clone();
+                                move |_| on_pick.call(g.clone())
+                            },
+                            img { src: "{g.preview}", alt: "{g.title}", loading: "lazy", referrerpolicy: "no-referrer" }
+                        }
                     }
                 }
             }

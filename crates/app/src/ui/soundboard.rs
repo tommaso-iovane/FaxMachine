@@ -1,0 +1,340 @@
+//! Soundboard delle chiamate (come su Discord): suoni inclusi nell'app più quelli della
+//! stanza, caricati dagli utenti nella cartella `__soundboard` (MP3, al massimo 10 s).
+//! Un clic manda il suono a tutti i partecipanti; ognuno lo sente col proprio volume e
+//! può silenziare la soundboard.
+use dioxus::prelude::*;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{
+    store::Store,
+    ui::{call::js, icons::Icon},
+};
+
+/// Cartella della stanza con i suoni caricati dagli utenti.
+pub const FOLDER: &str = "__soundboard";
+/// Durata massima di un suono caricato.
+const MAX_SECONDS: f64 = 10.0;
+/// Dimensione massima di un suono caricato.
+const MAX_BYTES: usize = 1 << 20;
+/// Pausa minima tra due suoni dello stesso utente (contro lo spam).
+const COOLDOWN_MS: u64 = 1500;
+
+/// Suoni inclusi nell'app: `assets/soundboard/<id>/<id>.mp3`, con il titolo in
+/// `info.json` accanto.
+const BUILTIN: &[(&str, &str)] = &[
+    ("ack", include_str!("../../assets/soundboard/ack/info.json")),
+    (
+        "among-us-role-reveal-sound",
+        include_str!("../../assets/soundboard/among-us-role-reveal-sound/info.json"),
+    ),
+    (
+        "bruh-sound-effect_WstdzdM",
+        include_str!("../../assets/soundboard/bruh-sound-effect_WstdzdM/info.json"),
+    ),
+    (
+        "dry-fart",
+        include_str!("../../assets/soundboard/dry-fart/info.json"),
+    ),
+    (
+        "fahhhhhhhhhhhhhh",
+        include_str!("../../assets/soundboard/fahhhhhhhhhhhhhh/info.json"),
+    ),
+    (
+        "get-out",
+        include_str!("../../assets/soundboard/get-out/info.json"),
+    ),
+    (
+        "giga-chad",
+        include_str!("../../assets/soundboard/giga-chad/info.json"),
+    ),
+    (
+        "goofy",
+        include_str!("../../assets/soundboard/goofy/info.json"),
+    ),
+    (
+        "hub-intro-sound",
+        include_str!("../../assets/soundboard/hub-intro-sound/info.json"),
+    ),
+    (
+        "metal-pipe-clang",
+        include_str!("../../assets/soundboard/metal-pipe-clang/info.json"),
+    ),
+    (
+        "sad-violin",
+        include_str!("../../assets/soundboard/sad-violin/info.json"),
+    ),
+    (
+        "samsung-bass-boosted-alarm",
+        include_str!("../../assets/soundboard/samsung-bass-boosted-alarm/info.json"),
+    ),
+];
+
+#[derive(Deserialize)]
+struct Info {
+    title: String,
+}
+
+/// (id, titolo) dei suoni inclusi.
+fn builtin() -> Vec<(&'static str, String)> {
+    BUILTIN
+        .iter()
+        .map(|(id, info)| {
+            let title = serde_json::from_str::<Info>(info)
+                .map(|i| i.title)
+                .unwrap_or_else(|_| id.to_string());
+            (*id, title)
+        })
+        .collect()
+}
+
+/// Nome leggibile di un file della stanza (`risata_forte.mp3` → `risata forte`).
+fn title_of(name: &str) -> String {
+    name.trim_end_matches(".mp3")
+        .trim_end_matches(".MP3")
+        .replace(['_', '-'], " ")
+}
+
+/// Manda il suono a tutti e lo suona anche qui.
+async fn send(msg: serde_json::Value) -> Result<(), String> {
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    {
+        crate::rtc::send_sound(msg.to_string());
+        js(&format!("return window.faxCall.playSound({msg});"))
+            .await
+            .map(|_| ())
+    }
+    #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+    {
+        js(&format!("return await window.faxCall.sendSound({msg});"))
+            .await
+            .map(|_| ())
+    }
+}
+
+/// Chiamate native: i suoni degli altri arrivano dal motore e si suonano nella pagina.
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+pub async fn forward_native(store: Store, room_id: String) {
+    let mut rx = crate::rtc::sounds();
+    loop {
+        match rx.recv().await {
+            Ok(msg) => {
+                if !store.call.peek().is_in(&room_id) {
+                    break;
+                }
+                if serde_json::from_str::<serde_json::Value>(&msg).is_ok() {
+                    let _ = js(&format!("return window.faxCall.playSound({msg});")).await;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Durata in secondi di un MP3, decodificato dalla pagina (`None` se non è audio).
+async fn duration_of(bytes: &[u8]) -> Option<f64> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let url = format!("data:audio/mpeg;base64,{}", STANDARD.encode(bytes));
+    js(&format!(
+        r#"return await new Promise((res) => {{
+  const a = new Audio();
+  a.preload = "metadata";
+  a.onloadedmetadata = () => res(isFinite(a.duration) ? a.duration : null);
+  a.onerror = () => res(null);
+  setTimeout(() => res(null), 5000);
+  a.src = {};
+}});"#,
+        serde_json::to_string(&url).ok()?
+    ))
+    .await
+    .ok()?
+    .as_f64()
+}
+
+/// Pannello della soundboard, sopra i controlli della chiamata.
+#[component]
+pub fn Soundboard(room_id: String, on_close: EventHandler<()>) -> Element {
+    let store = use_context::<Store>();
+    let mut muted = use_signal(|| false);
+    let mut volume = use_signal(|| 80u32);
+    let mut uploading = use_signal(|| false);
+    let mut last_sent = use_signal(|| 0u64);
+    // Preferenze della soundboard (salvate con quelle delle chiamate).
+    use_hook(move || {
+        spawn(async move {
+            if let Ok(p) = js("return window.faxCall ? window.faxCall.prefs() : null").await {
+                muted.set(p["soundboardMuted"].as_bool().unwrap_or(false));
+                volume.set(p["soundboardVolume"].as_u64().unwrap_or(80) as u32);
+            }
+        });
+    });
+    let rid = room_id.clone();
+    let mut custom = use_resource(move || {
+        let rid = rid.clone();
+        async move {
+            let list = store
+                .api()
+                .list_files(&rid, &format!("{FOLDER}/"))
+                .await
+                .ok()?;
+            Some(
+                list.entries
+                    .into_iter()
+                    .filter(|e| !e.is_dir && e.name.to_lowercase().ends_with(".mp3"))
+                    .map(|e| (e.path, e.name))
+                    .collect::<Vec<_>>(),
+            )
+        }
+    });
+
+    let set_pref = move |patch: serde_json::Value| {
+        spawn(async move {
+            let _ = crate::ui::call::backend::set_prefs(&patch.to_string()).await;
+        });
+    };
+    let mut play = move |msg: serde_json::Value| {
+        let now = crate::net::now_ms();
+        if now.saturating_sub(*last_sent.peek()) < COOLDOWN_MS {
+            return;
+        }
+        last_sent.set(now);
+        spawn(async move {
+            if let Err(e) = send(msg).await {
+                store.set_error(format!("Suono non inviato: {e}"));
+            }
+        });
+    };
+    let me = store
+        .client
+        .peek()
+        .as_ref()
+        .and_then(|c| c.user_id().map(|u| u.to_string()))
+        .unwrap_or_default();
+
+    let up_rid = room_id.clone();
+    let on_upload = move |evt: FormEvent| {
+        let Some(file) = evt.files().into_iter().next() else {
+            return;
+        };
+        let rid = up_rid.clone();
+        uploading.set(true);
+        spawn(async move {
+            let res: Result<(), String> = async {
+                let name = file.name();
+                if !name.to_lowercase().ends_with(".mp3") {
+                    return Err("serve un file MP3".into());
+                }
+                let bytes = file.read_bytes().await.map_err(|e| e.to_string())?;
+                if bytes.len() > MAX_BYTES {
+                    return Err("il file supera 1 MB".into());
+                }
+                match duration_of(&bytes).await {
+                    None => return Err("il file non è un audio MP3 valido".into()),
+                    Some(d) if d > MAX_SECONDS + 0.05 => {
+                        return Err(format!("il suono dura {d:.1} s, il massimo è 10 s"));
+                    }
+                    _ => {}
+                }
+                let api = store.api();
+                let taken: Vec<String> = api
+                    .list_files(&rid, &format!("{FOLDER}/"))
+                    .await
+                    .map(|l| l.entries.into_iter().map(|e| e.name).collect())
+                    .unwrap_or_default();
+                let name = crate::ui::chat::unique_name(&name, &taken);
+                api.upload_file(
+                    &rid,
+                    &format!("{FOLDER}/{name}"),
+                    Some("audio/mpeg".into()),
+                    bytes.to_vec(),
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))
+            }
+            .await;
+            if let Err(e) = res {
+                store.set_error(format!("Suono non caricato: {e}"));
+            }
+            uploading.set(false);
+            custom.restart();
+        });
+    };
+
+    let builtins = builtin();
+    let room_sounds = custom.read().clone().flatten().unwrap_or_default();
+    rsx! {
+        div { class: "popover-backdrop", onclick: move |_| on_close.call(()) }
+        div { class: "soundboard", role: "dialog", aria_label: "Soundboard",
+            onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { on_close.call(()) },
+            div { class: "soundboard-head",
+                strong { "Soundboard" }
+                label { class: "switch-inline", title: "Non sentire i suoni della soundboard",
+                    input { r#type: "checkbox", checked: muted(),
+                        onchange: move |e| {
+                            let v = e.checked();
+                            muted.set(v);
+                            set_pref(json!({ "soundboardMuted": v }));
+                        } }
+                    span { "Silenzia" }
+                }
+                button { r#type: "button", class: "icon-btn ghost sm", title: "Chiudi",
+                    onclick: move |_| on_close.call(()), Icon { name: "x" } }
+            }
+            label { class: "soundboard-volume",
+                Icon { name: "volume" }
+                input { r#type: "range", min: 0, max: 100, value: "{volume}", disabled: muted(),
+                    aria_label: "Volume della soundboard",
+                    oninput: move |e| { if let Ok(v) = e.value().parse() { volume.set(v); } },
+                    onchange: move |e| {
+                        if let Ok(v) = e.value().parse::<u32>() { set_pref(json!({ "soundboardVolume": v })); }
+                    } }
+                span { class: "muted small", "{volume}%" }
+            }
+            div { class: "soundboard-scroll",
+                div { class: "nav-label", span { "Predefiniti" } }
+                div { class: "sound-grid",
+                    for (id , title) in builtins {
+                        button { key: "{id}", r#type: "button", class: "sound-btn", title: "Suona «{title}» per tutti",
+                            onclick: {
+                                let (me, title) = (me.clone(), title.clone());
+                                move |_| play(json!({ "t": "sb", "id": id, "name": title, "from": me }))
+                            },
+                            Icon { name: "volume" }
+                            span { "{title}" }
+                        }
+                    }
+                }
+                div { class: "nav-label", span { "Della stanza" } }
+                div { class: "sound-grid",
+                    for (path , name) in room_sounds.clone() {
+                        button { key: "{path}", r#type: "button", class: "sound-btn custom", title: "Suona «{title_of(&name)}» per tutti",
+                            onclick: {
+                                let (rid, me) = (room_id.clone(), me.clone());
+                                let (path, name) = (path.clone(), title_of(&name));
+                                move |_| {
+                                    let (rid, path, name, me) = (rid.clone(), path.clone(), name.clone(), me.clone());
+                                    spawn(async move {
+                                        match store.media_url(&rid, &path, false).await {
+                                            Some(url) => play(json!({ "t": "sb", "url": url, "name": name, "from": me })),
+                                            None => store.set_error("Suono non disponibile"),
+                                        }
+                                    });
+                                }
+                            },
+                            Icon { name: "volume" }
+                            span { "{title_of(&name)}" }
+                        }
+                    }
+                    label { class: "sound-btn add", title: "Carica un MP3 di al massimo 10 secondi",
+                        if uploading() { Icon { name: "loader", class: "spin" } } else { Icon { name: "plus" } }
+                        span { "Aggiungi" }
+                        input { r#type: "file", accept: ".mp3,audio/mpeg", class: "sr-only",
+                            disabled: uploading(), onchange: on_upload }
+                    }
+                }
+                p { class: "hint", "MP3 fino a 10 secondi. I suoni della stanza stanno in File → {FOLDER}: da lì si rinominano o si eliminano." }
+            }
+        }
+    }
+}

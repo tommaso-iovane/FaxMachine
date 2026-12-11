@@ -194,5 +194,48 @@ pub struct CallParticipants {
     pub users: Vec<String>,
 }
 
+/// Richiesta di spegnere il microfono di un partecipante per tutti (moderatori).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MuteParticipantRequest {
+    /// Identità LiveKit del partecipante (`mxid|nanos`).
+    pub identity: String,
+}
+
 /// Tipo di evento Matrix custom usato per i post della bacheca.
 pub const BOARD_POST_EVENT_TYPE: &str = "it.faxmachine.board.post";
+
+// ---------- Link d'invito alle stanze ----------
+
+/// Durate ammesse per un link d'invito, in secondi: 1 ora (predefinita), 24 ore,
+/// 1 settimana, 1 mese.
+pub const INVITE_TTLS: [u64; 4] = [3600, 86_400, 7 * 86_400, 30 * 86_400];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateInviteRequest {
+    /// Validità in secondi, una di [`INVITE_TTLS`].
+    pub ttl: u64,
+}
+
+/// Link d'invito creato: il token firmato va nell'URL (`?invite=<token>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InviteLink {
+    pub token: String,
+    /// Scadenza, in secondi dall'epoca Unix.
+    pub expires_at: u64,
+}
+
+/// Cosa c'è dietro un link d'invito (anteprima prima di accettare).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InviteInfo {
+    pub room_id: String,
+    pub room_name: Option<String>,
+    pub inviter: String,
+    pub expires_at: u64,
+    /// Chi apre il link è già nella stanza.
+    pub already_member: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteAccepted {
+    pub room_id: String,
+}

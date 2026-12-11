@@ -64,6 +64,12 @@ fn transient(e: &reqwest::Error) -> bool {
     }
 }
 
+/// Esito fallito di un PUT: si riprova solo per gli errori di rete.
+enum PutError {
+    Transient(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
 fn http_client() -> reqwest::Client {
     let b = reqwest::Client::builder();
     #[cfg(not(target_arch = "wasm32"))]
@@ -324,40 +330,166 @@ impl Api {
                 },
             )
             .await?;
-        self.put_retry(&url.url, &bytes, content_type.as_deref())
-            .await?;
+        self.put_retry(&url.url, &bytes, content_type.as_deref(), &|n| {
+            progress(n.min(total), total)
+        })
+        .await?;
         progress(total, total);
         Ok(())
     }
 
     /// PUT su un URL presigned, ripetuto se la rete cade (è idempotente). Restituisce
-    /// l'ETag della risposta, senza virgolette.
+    /// l'ETag della risposta, senza virgolette. `on_sent` riceve i byte già inviati.
     async fn put_retry(
         &self,
         url: &str,
         body: &[u8],
         content_type: Option<&str>,
+        on_sent: &dyn Fn(u64),
     ) -> anyhow::Result<Option<String>> {
         let mut attempt = 1;
         loop {
-            let mut req = self.http.put(url).body(body.to_vec());
-            if let Some(ct) = content_type {
-                req = req.header(reqwest::header::CONTENT_TYPE, ct);
-            }
-            match req.send().await {
-                Ok(res) => {
-                    let res = res.error_for_status()?;
-                    return Ok(res
-                        .headers()
-                        .get(reqwest::header::ETAG)
-                        .and_then(|v| v.to_str().ok())
-                        .map(|v| v.trim_matches('"').to_string()));
-                }
-                Err(e) if transient(&e) && attempt < ATTEMPTS => {
+            match self.put_progress(url, body, content_type, on_sent).await {
+                Ok(etag) => return Ok(etag),
+                Err(PutError::Transient(_)) if attempt < ATTEMPTS => {
                     attempt += 1;
+                    on_sent(0);
                     matrix_sdk::sleep::sleep(Duration::from_secs(2 << attempt)).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(PutError::Transient(e) | PutError::Fatal(e)) => return Err(e),
+            }
+        }
+    }
+
+    /// Un PUT con l'avanzamento: il corpo passa a pezzi da 64 KiB e un contatore dice
+    /// quanti ne ha presi la connessione; lo si legge ogni 200 ms.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn put_progress(
+        &self,
+        url: &str,
+        body: &[u8],
+        content_type: Option<&str>,
+        on_sent: &dyn Fn(u64),
+    ) -> Result<Option<String>, PutError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use futures::future::{Either, select};
+
+        let counter = Arc::new(AtomicU64::new(0));
+        let c = counter.clone();
+        let chunks: Vec<Vec<u8>> = body.chunks(64 << 10).map(<[u8]>::to_vec).collect();
+        let stream = futures::stream::iter(chunks.into_iter().map(move |ch| {
+            c.fetch_add(ch.len() as u64, Ordering::Relaxed);
+            Ok::<_, std::io::Error>(ch)
+        }));
+        // S3 vuole la lunghezza (niente `chunked`): con l'intestazione esplicita hyper la usa.
+        let mut req = self
+            .http
+            .put(url)
+            .header(reqwest::header::CONTENT_LENGTH, body.len())
+            .body(reqwest::Body::wrap_stream(stream));
+        if let Some(ct) = content_type {
+            req = req.header(reqwest::header::CONTENT_TYPE, ct);
+        }
+        let send = req.send();
+        futures::pin_mut!(send);
+        let res = loop {
+            let tick = matrix_sdk::sleep::sleep(Duration::from_millis(200));
+            futures::pin_mut!(tick);
+            match select(send.as_mut(), tick).await {
+                Either::Left((res, _)) => break res,
+                Either::Right(_) => on_sent(counter.load(Ordering::Relaxed)),
+            }
+        };
+        let res = res.map_err(|e| {
+            if transient(&e) {
+                PutError::Transient(e.into())
+            } else {
+                PutError::Fatal(e.into())
+            }
+        })?;
+        let res = res
+            .error_for_status()
+            .map_err(|e| PutError::Fatal(e.into()))?;
+        on_sent(body.len() as u64);
+        Ok(res
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim_matches('"').to_string()))
+    }
+
+    /// Sul web `fetch` non dà l'avanzamento dell'invio: si usa `XMLHttpRequest`, che scrive
+    /// i byte inviati in un oggetto letto ogni 200 ms.
+    #[cfg(target_arch = "wasm32")]
+    async fn put_progress(
+        &self,
+        url: &str,
+        body: &[u8],
+        content_type: Option<&str>,
+        on_sent: &dyn Fn(u64),
+    ) -> Result<Option<String>, PutError> {
+        use futures::future::{Either, select};
+        use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
+
+        let put = Function::new_with_args(
+            "url, body, ct, state",
+            r#"return new Promise((resolve, reject) => {
+  const x = new XMLHttpRequest();
+  x.open("PUT", url);
+  if (ct) x.setRequestHeader("Content-Type", ct);
+  x.upload.onprogress = (e) => { state.loaded = e.loaded; };
+  x.onload = () => {
+    if (x.status >= 200 && x.status < 300) resolve(x.getResponseHeader("ETag") || "");
+    else reject("HTTP " + x.status);
+  };
+  x.onerror = () => reject("network");
+  x.ontimeout = () => reject("network");
+  x.send(body);
+});"#,
+        );
+        let state = Object::new();
+        let args = Array::new();
+        args.push(&url.into());
+        args.push(&Uint8Array::from(body).into());
+        args.push(&content_type.unwrap_or_default().into());
+        args.push(&state);
+        let promise: Promise = put
+            .apply(&wasm_bindgen::JsValue::NULL, &args)
+            .map_err(|e| PutError::Fatal(anyhow::anyhow!("{e:?}")))?
+            .into();
+        let done = wasm_bindgen_futures::JsFuture::from(promise);
+        futures::pin_mut!(done);
+        let res = loop {
+            let tick = matrix_sdk::sleep::sleep(Duration::from_millis(200));
+            futures::pin_mut!(tick);
+            match select(done.as_mut(), tick).await {
+                Either::Left((res, _)) => break res,
+                Either::Right(_) => {
+                    if let Some(n) = Reflect::get(&state, &"loaded".into())
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                    {
+                        on_sent(n as u64);
+                    }
+                }
+            }
+        };
+        match res {
+            Ok(etag) => {
+                on_sent(body.len() as u64);
+                Ok(etag
+                    .as_string()
+                    .filter(|e| !e.is_empty())
+                    .map(|e| e.trim_matches('"').to_string()))
+            }
+            Err(e) => {
+                let msg = e.as_string().unwrap_or_else(|| format!("{e:?}"));
+                if msg == "network" {
+                    Err(PutError::Transient(anyhow::anyhow!("errore di rete")))
+                } else {
+                    Err(PutError::Fatal(anyhow::anyhow!("upload fallito: {msg}")))
+                }
             }
         }
     }
@@ -417,7 +549,9 @@ impl Api {
                 .await?;
             for u in urls {
                 let chunk = chunks[(u.number - 1) as usize];
-                let etag = match self.put_retry(&u.url, chunk, None).await? {
+                let before = sent(&done);
+                let on_part = |n: u64| progress((before + n).min(total), total);
+                let etag = match self.put_retry(&u.url, chunk, None, &on_part).await? {
                     Some(e) => e,
                     // Senza ETag esposto (CORS dello storage) si usa l'MD5, che per una
                     // parte non cifrata coincide.
@@ -499,6 +633,41 @@ impl Api {
     pub async fn call_token(&self, room_id: &str) -> anyhow::Result<CallToken> {
         self.post(&format!("/rooms/{}/call-token", enc(room_id)), &())
             .await
+    }
+
+    /// Crea un link d'invito alla stanza valido `ttl` secondi.
+    pub async fn create_invite(&self, room_id: &str, ttl: u64) -> anyhow::Result<InviteLink> {
+        self.post(
+            &format!("/rooms/{}/invites", enc(room_id)),
+            &CreateInviteRequest { ttl },
+        )
+        .await
+    }
+
+    /// Anteprima di un link d'invito.
+    pub async fn invite_info(&self, token: &str) -> anyhow::Result<InviteInfo> {
+        self.get(&format!("/invites/{}", enc(token))).await
+    }
+
+    /// Accetta un link d'invito: il bot invita l'utente, che poi entra nella stanza.
+    pub async fn accept_invite(&self, token: &str) -> anyhow::Result<String> {
+        let r: InviteAccepted = self
+            .post(&format!("/invites/{}/accept", enc(token)), &())
+            .await?;
+        Ok(r.room_id)
+    }
+
+    /// Spegne per tutti il microfono di un partecipante (solo moderatori).
+    pub async fn mute_in_call(&self, room_id: &str, identity: &str) -> anyhow::Result<()> {
+        self.send(
+            Method::POST,
+            &format!("/rooms/{}/call/mute", enc(room_id)),
+            Some(&MuteParticipantRequest {
+                identity: identity.to_string(),
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     /// MXID di chi è collegato ora alla chiamata della stanza.

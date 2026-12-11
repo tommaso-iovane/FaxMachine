@@ -187,6 +187,22 @@ pub fn Board(room_id: String) -> Element {
     use_hook(move || {
         dioxus::core::spawn_forever(store.ensure_history(rid, crate::store::History::Board))
     });
+    let jump_rid = room_id.clone();
+    use_effect(move || {
+        use crate::store::History;
+        if store
+            .jump
+            .read()
+            .as_ref()
+            .is_some_and(|j| j.room_id == jump_rid && j.kind == History::Board)
+        {
+            dioxus::core::spawn_forever(crate::ui::search::perform_jump(
+                store,
+                jump_rid.clone(),
+                History::Board,
+            ));
+        }
+    });
     let loaded = store.is_loaded(&room_id, crate::store::History::Board);
 
     let items: Vec<TimelineItem> = store
@@ -582,11 +598,11 @@ fn Post(room_id: String, post: TimelineItem, comments: Vec<TimelineItem>) -> Ele
     });
 
     rsx! {
-        article { class: "card post reveal",
+        article { class: "card post reveal", "data-event": "{post.event_id}",
             header { class: "post-head",
-                Avatar { seed: post.sender.clone(), label: post.sender.clone() }
+                crate::ui::user::UserAvatar { user_id: post.sender.clone() }
                 div { class: "post-meta",
-                    strong { "{short_name(&post.sender)}" }
+                    crate::ui::user::UserName { user_id: post.sender.clone() }
                     span { "{format_day(post.ts)} · {format_ts(post.ts)}" }
                 }
             }

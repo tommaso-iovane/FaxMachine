@@ -68,6 +68,23 @@ fn ProfileCard() -> Element {
         }
     });
 
+    // Descrizione (markdown), letta dal profilo pubblico.
+    let mut bio = use_signal(String::new);
+    let mut bio_saved = use_signal(String::new);
+    let mut bio_preview = use_signal(|| false);
+    let bio_me = me.clone();
+    use_hook(move || {
+        spawn(async move {
+            if let Ok(p) = matrix::user_profile(&store.client(), &bio_me).await {
+                let b = p.bio.unwrap_or_default();
+                if bio.peek().is_empty() {
+                    bio.set(b.clone());
+                }
+                bio_saved.set(b);
+            }
+        });
+    });
+
     // Foto profilo: ritagliata a quadrato e ridotta nella webview, poi caricata su Matrix.
     let mut photo_busy = use_signal(|| false);
     let has_photo = store.avatar(&me).is_some();
@@ -112,7 +129,10 @@ fn ProfileCard() -> Element {
         });
     };
 
-    let changed = name().trim() != current.trim();
+    let name_changed = name().trim() != current.trim();
+    let bio_changed = bio().trim() != bio_saved().trim();
+    let bio_len = bio().trim().chars().count();
+    let changed = (name_changed || bio_changed) && bio_len <= matrix::BIO_MAX;
     let preview = if name().trim().is_empty() {
         short_name(&me)
     } else {
@@ -126,14 +146,24 @@ fn ProfileCard() -> Element {
         spawn(async move {
             let new = name().trim().to_string();
             let client = store.client();
-            if store
-                .report(matrix::set_display_name(&client, &new).await)
-                .is_some()
-            {
-                store.display_name.set(Some(new).filter(|s| !s.is_empty()));
-                touched.set(false);
-                saved.set(true);
+            let mut ok = true;
+            if name_changed {
+                ok = store
+                    .report(matrix::set_display_name(&client, &new).await)
+                    .is_some();
+                if ok {
+                    store.display_name.set(Some(new).filter(|s| !s.is_empty()));
+                    touched.set(false);
+                }
             }
+            if ok && bio_changed {
+                let b = bio().trim().to_string();
+                ok = store.report(matrix::set_bio(&client, &b).await).is_some();
+                if ok {
+                    bio_saved.set(b);
+                }
+            }
+            saved.set(ok);
             busy.set(false);
         });
     };
@@ -173,6 +203,33 @@ fn ProfileCard() -> Element {
                     placeholder: short_name(&me),
                     oninput: move |e| { name.set(e.value()); touched.set(true); saved.set(false); } }
                 span { class: "hint", "Lascialo vuoto per usare il nome utente." }
+            }
+            div { class: "field",
+                div { class: "field-head",
+                    label { r#for: "sbio", "Su di me" }
+                    div { class: "segmented sm",
+                        button { r#type: "button", class: if !bio_preview() { "seg active" } else { "seg" },
+                            onclick: move |_| bio_preview.set(false), "Scrivi" }
+                        button { r#type: "button", class: if bio_preview() { "seg active" } else { "seg" },
+                            onclick: move |_| bio_preview.set(true), "Anteprima" }
+                    }
+                }
+                if bio_preview() {
+                    div { class: "md bio-preview",
+                        if bio().trim().is_empty() {
+                            span { class: "muted", "Niente da mostrare." }
+                        } else {
+                            div { dangerous_inner_html: crate::markdown::render(bio().trim(), &[]) }
+                        }
+                    }
+                } else {
+                    textarea { id: "sbio", class: "input", rows: 4, value: "{bio}",
+                        placeholder: "Qualcosa su di te: ruolo, interessi, come contattarti… (markdown)",
+                        oninput: move |e| { bio.set(e.value()); saved.set(false); } }
+                }
+                span { class: if bio_len > matrix::BIO_MAX { "hint danger" } else { "hint" },
+                    "Markdown supportato: **grassetto**, _corsivo_, [link](https://…), `codice`. {bio_len}/{matrix::BIO_MAX}"
+                }
             }
             div { class: "field",
                 label { r#for: "sm", "ID Matrix" }

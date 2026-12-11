@@ -103,6 +103,18 @@ pub struct Store {
     pub previews: Signal<HashMap<String, Option<shared::LinkPreview>>>,
     /// Immagine aperta a tutto schermo.
     pub viewer: Signal<Option<crate::ui::chat::Viewer>>,
+    /// Presenza degli utenti per MXID (dagli eventi `m.presence` della sync).
+    pub presence: Signal<HashMap<String, matrix::Presence>>,
+    /// Pannello di ricerca aperto.
+    pub search: Signal<Option<crate::ui::search::SearchOpen>>,
+    /// Evento a cui portare la vista (risultato della ricerca).
+    pub jump: Signal<Option<crate::ui::search::Jump>>,
+    /// Link d'invito aperto o incollato, in attesa di conferma (token).
+    pub pending_invite: Signal<Option<String>>,
+    /// Profilo utente aperto (MXID).
+    pub profile: Signal<Option<String>>,
+    /// Menu contestuale di un utente aperto (clic destro su avatar o nome).
+    pub user_menu: Signal<Option<crate::ui::user::UserMenuAt>>,
     preview_inflight: Signal<HashSet<String>>,
     tasks: Signal<Vec<Task>>,
 }
@@ -135,6 +147,12 @@ impl Store {
             avatar_inflight: Signal::new(HashSet::new()),
             previews: Signal::new(HashMap::new()),
             viewer: Signal::new(None),
+            presence: Signal::new(HashMap::new()),
+            search: Signal::new(None),
+            jump: Signal::new(None),
+            pending_invite: Signal::new(None),
+            profile: Signal::new(None),
+            user_menu: Signal::new(None),
             preview_inflight: Signal::new(HashSet::new()),
             tasks: Signal::new(Vec::new()),
         }
@@ -345,6 +363,14 @@ impl Store {
             .is_some_and(Option::is_some)
     }
 
+    /// Come [`Self::has_older`], senza sottoscrivere il componente.
+    pub fn has_older_peek(&self, room_id: &str, kind: History) -> bool {
+        self.older
+            .peek()
+            .get(&(room_id.to_string(), kind))
+            .is_some_and(Option::is_some)
+    }
+
     /// Carica la pagina di cronologia precedente a quella già in cache (scorrimento
     /// infinito verso l'alto). Una sola richiesta per volta per stanza.
     pub async fn load_older(mut self, room_id: String, kind: History) {
@@ -416,6 +442,15 @@ impl Store {
         spawn_forever(async move {
             if let Ok(name) = matrix::display_name(&profile_client).await {
                 self.display_name.set(name);
+            }
+            let tz =
+                document::eval("return Intl.DateTimeFormat().resolvedOptions().timeZone || '';")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
+            if let Err(e) = matrix::sync_timezone(&profile_client, &tz).await {
+                tracing::debug!("fuso orario non pubblicato: {e:#}");
             }
         });
 
@@ -505,6 +540,11 @@ impl Store {
                     }
                     AppEvent::CallNotify(n) => crate::notify::on_call(self, n),
                     AppEvent::Profile(uid) => self.forget_avatar(&uid),
+                    AppEvent::Presence(p) => {
+                        if self.presence.peek().get(&p.user_id) != Some(&p) {
+                            self.presence.write().insert(p.user_id.clone(), p);
+                        }
+                    }
                     AppEvent::Online(v) => {
                         self.online.set(v);
                         // Tornata la rete: riparte la coda di invio (si ferma sugli errori
@@ -545,7 +585,8 @@ impl Store {
                 }
             }
         });
-        self.tasks.set(vec![sync, recv, prefetch, send_queue]);
+        let idle = spawn_forever(watch_idle());
+        self.tasks.set(vec![sync, recv, prefetch, send_queue, idle]);
     }
 
     /// Aggiorna le eco locali con lo stato della coda di invio.
@@ -614,6 +655,11 @@ impl Store {
         self.avatars.set(HashMap::new());
         self.previews.set(HashMap::new());
         self.viewer.set(None);
+        self.presence.set(HashMap::new());
+        self.profile.set(None);
+        self.user_menu.set(None);
+        self.search.set(None);
+        self.jump.set(None);
         self.online.set(true);
         self.selected.set(None);
         self.display_name.set(None);
@@ -653,5 +699,33 @@ impl Store {
         for list in tl.values_mut() {
             list.sort_by_key(|i| i.ts);
         }
+    }
+}
+
+/// Senza tastiera, mouse o tocchi per questo tempo si risulta «assente».
+const IDLE_AFTER_MS: u64 = 5 * 60 * 1000;
+
+/// Segue l'attività dell'utente nella pagina e aggiorna [`matrix::IDLE`], che la sync
+/// manda al server come presenza.
+async fn watch_idle() {
+    let _ = document::eval(
+        r#"if (!window.__faxActivity) {
+  window.__faxActivity = Date.now();
+  const bump = () => { window.__faxActivity = Date.now(); };
+  for (const ev of ["keydown", "pointerdown", "pointermove", "wheel", "touchstart", "focus"])
+    window.addEventListener(ev, bump, { passive: true, capture: true });
+}"#,
+    );
+    loop {
+        if let Ok(v) =
+            document::eval("return Date.now() - (window.__faxActivity || Date.now());").await
+            && let Some(ms) = v.as_f64()
+        {
+            matrix::IDLE.store(
+                ms as u64 > IDLE_AFTER_MS,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        matrix_sdk::sleep::sleep(std::time::Duration::from_secs(30)).await;
     }
 }

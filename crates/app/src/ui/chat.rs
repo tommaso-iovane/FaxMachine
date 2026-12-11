@@ -16,6 +16,7 @@ use crate::{
         gifs::GifPicker,
         icons::{Avatar, Icon},
         short_name,
+        user::{UserAvatar, UserName},
     },
 };
 
@@ -113,7 +114,7 @@ fn reply_snippet(kind: &ItemKind) -> String {
 }
 
 /// Scorre fino al messaggio citato e lo evidenzia per un attimo.
-fn jump_to(event_id: &str) {
+pub(crate) fn jump_to(event_id: &str) {
     let id = serde_json::to_string(event_id).unwrap_or_default();
     document::eval(&format!(
         r#"const el = document.querySelector('[data-event="' + CSS.escape({id}) + '"]');
@@ -229,9 +230,12 @@ async fn upload_files(
                 let mut cf = ChatFile::new(path.clone(), name.clone(), ct.clone(), &bytes);
                 let big = bytes.len() > crate::api::MULTIPART_THRESHOLD;
                 let on_progress = move |sent: u64, total: u64| {
-                    if big && total > 0 {
+                    if let Some(pct) = (sent * 100).checked_div(total) {
                         let mut p = percent;
-                        p.set(Some((sent * 100 / total) as u8));
+                        let v = Some(pct as u8);
+                        if *p.peek() != v {
+                            p.set(v);
+                        }
                     }
                 };
                 let res = api
@@ -283,25 +287,102 @@ enum Popover {
     React(String),
 }
 
+/// Sostituisce il testo del composer. La textarea non è controllata (niente `value`):
+/// con un attributo `value` legato alla bozza, scrivendo veloce un render in ritardo
+/// riscriveva il campo con un valore vecchio e i caratteri saltavano. Il DOM si tocca
+/// solo per i cambi fatti dal codice (invio, menzione, emoji).
+fn set_draft(mut draft: Signal<String>, text: String) {
+    document::eval(&format!(
+        r#"const t = document.getElementById("{INPUT_ID}");
+if (t) {{ t.value = {}; t.selectionStart = t.selectionEnd = t.value.length; }}"#,
+        serde_json::to_string(&text).unwrap_or_default()
+    ));
+    draft.set(text);
+}
+
 #[component]
 pub fn Chat(room_id: String) -> Element {
     let store = use_context::<Store>();
-    let mut draft = use_signal(String::new);
-    let mut sel = use_signal(|| 0usize);
-    let mut closed = use_signal(|| false);
     let uploading = use_signal(|| 0usize);
     let percent = use_signal(|| None::<u8>);
     let mut dragging = use_signal(|| false);
-    let mut popover = use_signal(|| Popover::None);
-    let mut viewer = store.viewer;
+    let popover = use_signal(|| Popover::None);
     // Messaggio a cui si sta rispondendo.
-    let mut reply = use_signal(|| None::<TimelineItem>);
+    let reply = use_signal(|| None::<TimelineItem>);
+    let me = store
+        .client
+        .read()
+        .as_ref()
+        .and_then(|c| c.user_id().map(|u| u.to_string()))
+        .unwrap_or_default();
 
+    let drop_rid = room_id.clone();
+    let on_drop = move |evt: DragEvent| {
+        evt.prevent_default();
+        dragging.set(false);
+        spawn(upload_files(
+            store,
+            drop_rid.clone(),
+            evt.files(),
+            uploading,
+            percent,
+        ));
+    };
+
+    rsx! {
+        div {
+            class: if dragging() { "chat dragging" } else { "chat" },
+            ondragover: move |evt: DragEvent| {
+                evt.prevent_default();
+                if !dragging() {
+                    dragging.set(true);
+                }
+            },
+            ondragleave: move |_| dragging.set(false),
+            ondrop: on_drop,
+            if dragging() {
+                div { class: "drop-overlay",
+                    Icon { name: "upload" }
+                    strong { "Rilascia per condividere" }
+                    span { "I file finiscono nella cartella File → __chat" }
+                }
+            }
+            MessageList { room_id: room_id.clone(), me: me.clone(), popover, reply }
+            Composer { room_id: room_id.clone(), me, popover, reply, uploading, percent }
+        }
+    }
+}
+
+/// Elenco dei messaggi. Componente a parte: scrivere nel composer non lo ridisegna.
+#[component]
+fn MessageList(
+    room_id: String,
+    me: String,
+    popover: Signal<Popover>,
+    reply: Signal<Option<TimelineItem>>,
+) -> Element {
+    let store = use_context::<Store>();
     // Cronologia: se è già in cache (precaricata) si vede subito; si scarica solo se manca
     // o se la sync ha saltato eventi. `spawn_forever`: cambiare stanza a metà non deve
     // lasciare il caricamento segnato come in corso.
     let rid = room_id.clone();
     use_hook(move || dioxus::core::spawn_forever(store.ensure_history(rid, History::Chat)));
+    // Risultato della ricerca da raggiungere in questa stanza.
+    let jump_rid = room_id.clone();
+    use_effect(move || {
+        if store
+            .jump
+            .read()
+            .as_ref()
+            .is_some_and(|j| j.room_id == jump_rid && j.kind == History::Chat)
+        {
+            dioxus::core::spawn_forever(crate::ui::search::perform_jump(
+                store,
+                jump_rid.clone(),
+                History::Chat,
+            ));
+        }
+    });
     let loaded = store.is_loaded(&room_id, History::Chat);
     let has_older = store.has_older(&room_id, History::Chat);
     let paginating = store
@@ -318,6 +399,291 @@ pub fn Chat(room_id: String) -> Element {
             dioxus::core::spawn_forever(store.load_older(older_rid.clone(), History::Chat));
         }
     };
+
+    let (messages, reactions) = {
+        let tl = store.timelines.read();
+        let all = tl.get(&room_id).map(Vec::as_slice).unwrap_or_default();
+        let messages: Vec<TimelineItem> = all
+            .iter()
+            .filter(|i| matches!(i.kind, ItemKind::Message { .. }))
+            .cloned()
+            .collect();
+        (messages, group_reactions(all, &me))
+    };
+
+    // Messaggi citati dalle risposte, cercati tra quelli caricati.
+    let by_id: HashMap<&str, &TimelineItem> =
+        messages.iter().map(|m| (m.event_id.as_str(), m)).collect();
+    // Righe in ordine cronologico: (messaggio, intestazione, separatore del giorno, citato).
+    let mut rows = Vec::with_capacity(messages.len());
+    let mut prev: Option<&TimelineItem> = None;
+    for m in &messages {
+        let new_day = prev.is_none_or(|p| day_of(p.ts) != day_of(m.ts));
+        let head = new_day
+            || prev.is_none_or(|p| p.sender != m.sender || m.ts.saturating_sub(p.ts) > GROUP_MS);
+        let quoted = match &m.kind {
+            ItemKind::Message {
+                reply_to: Some(r), ..
+            } => by_id.get(r.as_str()).map(|q| (*q).clone()),
+            _ => None,
+        };
+        rows.push((m.clone(), head, new_day.then(|| format_day(m.ts)), quoted));
+        prev = Some(m);
+    }
+    let rows_empty = rows.is_empty();
+
+    rsx! {
+        div { class: "messages", onscroll: on_scroll,
+            if !loaded {
+                ChatSkeleton {}
+            } else if rows_empty {
+                EmptyState {
+                    icon: "chat",
+                    title: "Ancora nessun messaggio",
+                    text: "Rompi il ghiaccio: scrivi il primo messaggio della stanza.",
+                }
+            }
+            // La chiave sta sulla radice di ogni iterazione: così un messaggio nuovo
+            // aggiunge una riga (con la sua animazione) invece di ricreare tutte le altre.
+            // Il transaction id resta uguale tra eco locale ed evento vero: la riga non si
+            // ricrea quando il messaggio viene confermato.
+            for (m , head , day , quoted) in rows.into_iter().rev() {
+                MessageRow {
+                    key: "{m.txn.as_deref().unwrap_or(&m.event_id)}",
+                    room_id: room_id.clone(),
+                    reactions: reactions.get(&m.event_id).cloned(),
+                    item: m,
+                    head,
+                    day,
+                    quoted,
+                    me: me.clone(),
+                    popover,
+                    reply,
+                }
+            }
+            // In cima alla lista (che è `column-reverse`): stato della cronologia vecchia.
+            if loaded && !rows_empty {
+                div { class: "history-head",
+                    if paginating {
+                        Icon { name: "loader", class: "spin" }
+                        span { "Caricamento dei messaggi precedenti…" }
+                    } else if has_older {
+                        button { r#type: "button", class: "btn ghost sm",
+                            onclick: {
+                                let rid = room_id.clone();
+                                move |_| { dioxus::core::spawn_forever(store.load_older(rid.clone(), History::Chat)); }
+                            },
+                            "Carica messaggi precedenti"
+                        }
+                    } else {
+                        span { "Inizio della conversazione" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Una riga della chat. Le props si confrontano: le righe che non cambiano non si
+/// ridisegnano (né si rifà il markdown) quando arriva un messaggio nuovo.
+#[component]
+fn MessageRow(
+    room_id: String,
+    item: TimelineItem,
+    head: bool,
+    day: Option<String>,
+    /// Messaggio citato, se è una risposta a un messaggio caricato.
+    quoted: Option<TimelineItem>,
+    reactions: Option<Vec<ReactionGroup>>,
+    me: String,
+    popover: Signal<Popover>,
+    reply: Signal<Option<TimelineItem>>,
+) -> Element {
+    let store = use_context::<Store>();
+    let mut viewer = store.viewer;
+    let m = item;
+    let ItemKind::Message {
+        body,
+        mentions,
+        room_mention,
+        file,
+        gif,
+        reply_to,
+    } = &m.kind
+    else {
+        return rsx! {};
+    };
+    let md = (file.is_none() && gif.is_none()).then(|| {
+        markdown::render(
+            body,
+            &mentions
+                .iter()
+                .map(|u| Highlight {
+                    localpart: short_name(u),
+                    is_me: *u == me,
+                })
+                .chain(room_mention.then(|| Highlight {
+                    localpart: matrix::ROOM_MENTION.into(),
+                    is_me: true,
+                }))
+                .collect::<Vec<_>>(),
+        )
+    });
+    rsx! {
+        div {
+            class: if head { "msg-row head" } else { "msg-row" },
+            "data-event": "{m.event_id}",
+            if let Some(d) = day {
+                div { class: "day-divider",
+                    span { "{d}" }
+                }
+            }
+            div {
+                class: format!(
+                    "msg{}{}{}",
+                    if m.sender == me { " mine" } else { "" },
+                    match m.delivery {
+                        matrix::Delivery::Sent => "",
+                        matrix::Delivery::Sending => " sending",
+                        matrix::Delivery::Failed { .. } => " failed",
+                    },
+                    if m.sender != me && (*room_mention || mentions.contains(&me)) { " mentioned" } else { "" },
+                ),
+                div { class: "msg-gutter",
+                    if head && m.sender != me {
+                        UserAvatar { user_id: m.sender.clone(), size: "sm" }
+                    }
+                }
+                div { class: "msg-main",
+                    if head {
+                        div { class: "msg-head",
+                            if m.sender != me {
+                                UserName { user_id: m.sender.clone() }
+                            }
+                            span { "{format_ts(m.ts)}" }
+                        }
+                    }
+                    if let Some(rid) = reply_to {
+                        if let Some(orig) = &quoted {
+                            button { r#type: "button", class: "reply-quote", title: "Vai al messaggio",
+                                onclick: {
+                                    let rid = rid.clone();
+                                    move |_| jump_to(&rid)
+                                },
+                                Icon { name: "reply" }
+                                strong { "{short_name(&orig.sender)}" }
+                                span { "{reply_snippet(&orig.kind)}" }
+                            }
+                        } else {
+                            div { class: "reply-quote missing",
+                                Icon { name: "reply" }
+                                span { "Risposta a un messaggio non caricato" }
+                            }
+                        }
+                    }
+                    if let Some(f) = file {
+                        div { class: "bubble attachment-bubble", title: "{format_ts(m.ts)}",
+                            Attachment { room_id: room_id.clone(), file: f.clone() }
+                        }
+                    } else if let Some(g) = gif {
+                        button {
+                            r#type: "button",
+                            class: "gif-msg",
+                            title: if g.title.is_empty() { "GIF".to_string() } else { g.title.clone() },
+                            style: if g.w > 0 && g.h > 0 { format!("--ar: {} / {}; --fit-w: min({}px, calc(var(--frame-max-h) * {} / {}));", g.w, g.h, g.w, g.w, g.h) } else { String::new() },
+                            onclick: {
+                                let g = g.clone();
+                                move |_| viewer.set(Some(Viewer {
+                                    src: g.url.clone(),
+                                    name: if g.title.is_empty() { "GIF".into() } else { g.title.clone() },
+                                    original: Some(g.url.clone()),
+                                    file: None,
+                                }))
+                            },
+                            img { src: "{g.url}", alt: "{g.title}", loading: "lazy", referrerpolicy: "no-referrer" }
+                            span { class: "gif-badge", "GIF" }
+                        }
+                    } else {
+                        div {
+                            class: if emoji::only_emoji(body) { "bubble jumbo" } else { "bubble" },
+                            title: "{format_ts(m.ts)}",
+                            div { class: "md", dangerous_inner_html: md.unwrap_or_default() }
+                        }
+                        if let Some(url) = first_link(body) {
+                            LinkPreviewCard { url }
+                        }
+                    }
+                    if let Some(groups) = reactions.clone() {
+                        Reactions {
+                            room_id: room_id.clone(),
+                            target: m.event_id.clone(),
+                            groups,
+                            on_more: {
+                                let id = m.event_id.clone();
+                                move |_| popover.set(Popover::React(id.clone()))
+                            },
+                        }
+                    }
+                    if m.delivery != matrix::Delivery::Sent {
+                        DeliveryStatus { item: m.clone() }
+                    }
+                }
+                // Barra al passaggio del mouse: reazioni rapide e selettore.
+                if m.delivery == matrix::Delivery::Sent && !m.event_id.starts_with('~') {
+                    div { class: "msg-actions",
+                        button { r#type: "button", class: "msg-action", title: "Rispondi",
+                            onclick: {
+                                let m = m.clone();
+                                move |_| {
+                                    reply.set(Some(m.clone()));
+                                    document::eval(&format!("document.getElementById('{INPUT_ID}')?.focus()"));
+                                }
+                            },
+                            Icon { name: "reply" }
+                        }
+                        for q in QUICK_REACTIONS {
+                            button { key: "{q}", r#type: "button", class: "msg-action emoji", title: "Reagisci con {q}",
+                                onclick: {
+                                    let (rid, target) = (room_id.clone(), m.event_id.clone());
+                                    let mine = reactions
+                                        .as_ref()
+                                        .and_then(|gs| gs.iter().find(|g| g.key == q))
+                                        .and_then(|g| g.mine.clone());
+                                    move |_| toggle_reaction(store, rid.clone(), target.clone(), q.to_string(), mine.clone())
+                                },
+                                "{q}"
+                            }
+                        }
+                        button { r#type: "button", class: "msg-action", title: "Aggiungi reazione",
+                            onclick: {
+                                let id = m.event_id.clone();
+                                move |_| popover.set(Popover::React(id.clone()))
+                            },
+                            Icon { name: "smile-plus" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Composer della chat con autocompletamento, emoji, GIF e allegati.
+#[component]
+fn Composer(
+    room_id: String,
+    me: String,
+    popover: Signal<Popover>,
+    reply: Signal<Option<TimelineItem>>,
+    uploading: Signal<usize>,
+    percent: Signal<Option<u8>>,
+) -> Element {
+    let store = use_context::<Store>();
+    let mut draft = use_signal(String::new);
+    let mut sel = use_signal(|| 0usize);
+    let mut closed = use_signal(|| false);
+    let mut popover = popover;
+    let mut reply = reply;
 
     // Membri della stanza, per l'autocompletamento delle menzioni.
     let rid = room_id.clone();
@@ -345,23 +711,6 @@ pub fn Chat(room_id: String) -> Element {
         .and_then(|a| a.service_user_id())
         .unwrap_or_default();
     let gifs_enabled = store.api.read().as_ref().is_some_and(|a| a.gifs_enabled());
-    let me = store
-        .client
-        .read()
-        .as_ref()
-        .and_then(|c| c.user_id().map(|u| u.to_string()))
-        .unwrap_or_default();
-
-    let (messages, reactions) = {
-        let tl = store.timelines.read();
-        let all = tl.get(&room_id).map(Vec::as_slice).unwrap_or_default();
-        let messages: Vec<TimelineItem> = all
-            .iter()
-            .filter(|i| matches!(i.kind, ItemKind::Message { .. }))
-            .cloned()
-            .collect();
-        (messages, group_reactions(all, &me))
-    };
 
     let suggestions: Vec<MemberInfo> = match mention_query(&draft()) {
         Some(q) if !closed() => {
@@ -409,7 +758,7 @@ pub fn Chat(room_id: String) -> Element {
         if text.is_empty() {
             return;
         }
-        draft.set(String::new());
+        set_draft(draft, String::new());
         let rid = send_rid.clone();
         let list = members.read().clone().flatten().unwrap_or_default();
         let to = reply.take();
@@ -422,7 +771,7 @@ pub fn Chat(room_id: String) -> Element {
                     store.report(matrix::send_text(&room, &text, &list, can_room, target).await);
                 // Invio fallito (rete assente): testo e risposta tornano nel composer.
                 if sent.is_none() && draft.peek().trim().is_empty() {
-                    draft.set(text);
+                    set_draft(draft, text);
                     if reply.peek().is_none() {
                         reply.set(to);
                     }
@@ -436,18 +785,6 @@ pub fn Chat(room_id: String) -> Element {
         spawn(upload_files(
             store,
             up_rid.clone(),
-            evt.files(),
-            uploading,
-            percent,
-        ));
-    };
-    let drop_rid = room_id.clone();
-    let on_drop = move |evt: DragEvent| {
-        evt.prevent_default();
-        dragging.set(false);
-        spawn(upload_files(
-            store,
-            drop_rid.clone(),
             evt.files(),
             uploading,
             percent,
@@ -472,6 +809,25 @@ pub fn Chat(room_id: String) -> Element {
         });
     };
 
+    // Reazione scelta dal selettore: se c'è già la propria, la si ritira (come su Discord).
+    let react_rid = room_id.clone();
+    let react_me = me.clone();
+    let on_react = move |key: String| {
+        let Popover::React(target) = popover() else {
+            return;
+        };
+        popover.set(Popover::None);
+        let mine = {
+            let tl = store.timelines.peek();
+            let all = tl.get(&react_rid).map(Vec::as_slice).unwrap_or_default();
+            group_reactions(all, &react_me)
+                .get(&target)
+                .and_then(|gs| gs.iter().find(|g| g.key == key))
+                .and_then(|g| g.mine.clone())
+        };
+        toggle_reaction(store, react_rid.clone(), target, key, mine);
+    };
+
     let key_sugg = suggestions.clone();
     let key_emoji = emoji_sugg.clone();
     let on_key = move |e: KeyboardEvent| {
@@ -488,14 +844,14 @@ pub fn Chat(room_id: String) -> Element {
             Key::Enter | Key::Tab if !key_sugg.is_empty() => {
                 e.prevent_default();
                 let lp = short_name(&key_sugg[sel_idx].user_id);
-                draft.set(apply_mention(&draft(), &lp));
+                set_draft(draft, apply_mention(&draft(), &lp));
                 sel.set(0);
             }
             Key::Enter | Key::Tab if !key_emoji.is_empty() => {
                 e.prevent_default();
                 let em = &key_emoji[sel_idx].0;
                 emoji::remember(em);
-                draft.set(emoji::apply_shortcode(&draft(), em));
+                set_draft(draft, emoji::apply_shortcode(&draft(), em));
                 sel.set(0);
             }
             Key::Escape if n > 0 => closed.set(true),
@@ -508,401 +864,164 @@ pub fn Chat(room_id: String) -> Element {
         }
     };
 
-    // Righe in ordine cronologico: (messaggio, intestazione, separatore del giorno).
-    let mut rows = Vec::with_capacity(messages.len());
-    let mut prev: Option<&TimelineItem> = None;
-    for m in &messages {
-        let new_day = prev.is_none_or(|p| day_of(p.ts) != day_of(m.ts));
-        let head = new_day
-            || prev.is_none_or(|p| p.sender != m.sender || m.ts.saturating_sub(p.ts) > GROUP_MS);
-        rows.push((m.clone(), head, new_day.then(|| format_day(m.ts))));
-        prev = Some(m);
-    }
-
-    // Reazione scelta dal selettore: se c'è già la propria, la si ritira (come su Discord).
-    let react_rid = room_id.clone();
-    let react_groups = reactions.clone();
-    let on_react = move |key: String| {
-        let Popover::React(target) = popover() else {
-            return;
-        };
-        popover.set(Popover::None);
-        let mine = react_groups
-            .get(&target)
-            .and_then(|gs| gs.iter().find(|g| g.key == key))
-            .and_then(|g| g.mine.clone());
-        toggle_reaction(store, react_rid.clone(), target, key, mine);
-    };
-
-    // Messaggi citati dalle risposte, cercati tra quelli caricati.
-    let by_id: HashMap<String, TimelineItem> = messages
-        .iter()
-        .map(|m| (m.event_id.clone(), m.clone()))
-        .collect();
-    let rows_empty = rows.is_empty();
     let pop = popover();
     rsx! {
-        div {
-            class: if dragging() { "chat dragging" } else { "chat" },
-            ondragover: move |evt: DragEvent| {
-                evt.prevent_default();
-                if !dragging() {
-                    dragging.set(true);
-                }
-            },
-            ondragleave: move |_| dragging.set(false),
-            ondrop: on_drop,
-            if dragging() {
-                div { class: "drop-overlay",
-                    Icon { name: "upload" }
-                    strong { "Rilascia per condividere" }
-                    span { "I file finiscono nella cartella File → __chat" }
-                }
-            }
-            div { class: "messages", onscroll: on_scroll,
-                if !loaded {
-                    ChatSkeleton {}
-                } else if rows.is_empty() {
-                    EmptyState {
-                        icon: "chat",
-                        title: "Ancora nessun messaggio",
-                        text: "Rompi il ghiaccio: scrivi il primo messaggio della stanza.",
-                    }
-                }
-                for (m , head , day) in rows.into_iter().rev() {
-                    if let ItemKind::Message { body, mentions, room_mention, file, gif, reply_to } = &m.kind {
-                        div {
-                            // Il transaction id resta uguale tra eco locale ed evento vero:
-                            // la riga non si ricrea quando il messaggio viene confermato.
-                            key: "{m.txn.as_deref().unwrap_or(&m.event_id)}",
-                            class: if head { "msg-row head" } else { "msg-row" },
-                            "data-event": "{m.event_id}",
-                            if let Some(d) = day {
-                                div { class: "day-divider",
-                                    span { "{d}" }
-                                }
-                            }
-                            div {
-                                class: format!(
-                                    "msg{}{}{}",
-                                    if m.sender == me { " mine" } else { "" },
-                                    match m.delivery {
-                                        matrix::Delivery::Sent => "",
-                                        matrix::Delivery::Sending => " sending",
-                                        matrix::Delivery::Failed { .. } => " failed",
-                                    },
-                                    if m.sender != me && (*room_mention || mentions.contains(&me)) { " mentioned" } else { "" },
-                                ),
-                                div { class: "msg-gutter",
-                                    if head && m.sender != me {
-                                        Avatar {
-                                            seed: m.sender.clone(),
-                                            label: m.sender.clone(),
-                                            size: "sm",
-                                        }
-                                    }
-                                }
-                                div { class: "msg-main",
-                                    if head {
-                                        div { class: "msg-head",
-                                            if m.sender != me {
-                                                strong { "{short_name(&m.sender)}" }
-                                            }
-                                            span { "{format_ts(m.ts)}" }
-                                        }
-                                    }
-                                    if let Some(rid) = reply_to {
-                                        if let Some(orig) = by_id.get(rid) {
-                                            button { r#type: "button", class: "reply-quote", title: "Vai al messaggio",
-                                                onclick: {
-                                                    let rid = rid.clone();
-                                                    move |_| jump_to(&rid)
-                                                },
-                                                Icon { name: "reply" }
-                                                strong { "{short_name(&orig.sender)}" }
-                                                span { "{reply_snippet(&orig.kind)}" }
-                                            }
-                                        } else {
-                                            div { class: "reply-quote missing",
-                                                Icon { name: "reply" }
-                                                span { "Risposta a un messaggio non caricato" }
-                                            }
-                                        }
-                                    }
-                                    if let Some(f) = file {
-                                        div { class: "bubble attachment-bubble", title: "{format_ts(m.ts)}",
-                                            Attachment { room_id: room_id.clone(), file: f.clone() }
-                                        }
-                                    } else if let Some(g) = gif {
-                                        button {
-                                            r#type: "button",
-                                            class: "gif-msg",
-                                            title: if g.title.is_empty() { "GIF".to_string() } else { g.title.clone() },
-                                            style: if g.w > 0 && g.h > 0 { format!("--ar: {} / {}; --fit-w: min({}px, calc(var(--frame-max-h) * {} / {}));", g.w, g.h, g.w, g.w, g.h) } else { String::new() },
-                                            onclick: {
-                                                let g = g.clone();
-                                                move |_| viewer.set(Some(Viewer {
-                                                    src: g.url.clone(),
-                                                    name: if g.title.is_empty() { "GIF".into() } else { g.title.clone() },
-                                                    original: Some(g.url.clone()),
-                                                    file: None,
-                                                }))
-                                            },
-                                            img { src: "{g.url}", alt: "{g.title}", loading: "lazy", referrerpolicy: "no-referrer" }
-                                            span { class: "gif-badge", "GIF" }
-                                        }
-                                    } else {
-                                        div {
-                                            class: if emoji::only_emoji(body) { "bubble jumbo" } else { "bubble" },
-                                            title: "{format_ts(m.ts)}",
-                                            div {
-                                                class: "md",
-                                                dangerous_inner_html: markdown::render(
-                                                    body,
-                                                    &mentions
-                                                        .iter()
-                                                        .map(|u| Highlight {
-                                                            localpart: short_name(u),
-                                                            is_me: *u == me,
-                                                        })
-                                                        .chain(room_mention.then(|| Highlight {
-                                                            localpart: matrix::ROOM_MENTION.into(),
-                                                            is_me: true,
-                                                        }))
-                                                        .collect::<Vec<_>>(),
-                                                ),
-                                            }
-                                        }
-                                        if let Some(url) = first_link(body) {
-                                            LinkPreviewCard { url }
-                                        }
-                                    }
-                                    if let Some(groups) = reactions.get(&m.event_id) {
-                                        Reactions {
-                                            room_id: room_id.clone(),
-                                            target: m.event_id.clone(),
-                                            groups: groups.clone(),
-                                            on_more: {
-                                                let id = m.event_id.clone();
-                                                move |_| popover.set(Popover::React(id.clone()))
-                                            },
-                                        }
-                                    }
-                                    if m.delivery != matrix::Delivery::Sent {
-                                        DeliveryStatus { item: m.clone() }
-                                    }
-                                }
-                                // Barra al passaggio del mouse: reazioni rapide e selettore.
-                                if m.delivery == matrix::Delivery::Sent && !m.event_id.starts_with('~') {
-                                    div { class: "msg-actions",
-                                        button { r#type: "button", class: "msg-action", title: "Rispondi",
-                                            onclick: {
-                                                let m = m.clone();
-                                                move |_| {
-                                                    reply.set(Some(m.clone()));
-                                                    document::eval(&format!("document.getElementById('{INPUT_ID}')?.focus()"));
-                                                }
-                                            },
-                                            Icon { name: "reply" }
-                                        }
-                                        for q in QUICK_REACTIONS {
-                                            button { key: "{q}", r#type: "button", class: "msg-action emoji", title: "Reagisci con {q}",
-                                                onclick: {
-                                                    let (rid, target) = (room_id.clone(), m.event_id.clone());
-                                                    let mine = reactions
-                                                        .get(&m.event_id)
-                                                        .and_then(|gs| gs.iter().find(|g| g.key == q))
-                                                        .and_then(|g| g.mine.clone());
-                                                    move |_| toggle_reaction(store, rid.clone(), target.clone(), q.to_string(), mine.clone())
-                                                },
-                                                "{q}"
-                                            }
-                                        }
-                                        button { r#type: "button", class: "msg-action", title: "Aggiungi reazione",
-                                            onclick: {
-                                                let id = m.event_id.clone();
-                                                move |_| popover.set(Popover::React(id.clone()))
-                                            },
-                                            Icon { name: "smile-plus" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // In cima alla lista (che è `column-reverse`): stato della cronologia vecchia.
-                if loaded && !rows_empty {
-                    div { class: "history-head",
-                        if paginating {
-                            Icon { name: "loader", class: "spin" }
-                            span { "Caricamento dei messaggi precedenti…" }
-                        } else if has_older {
-                            button { r#type: "button", class: "btn ghost sm",
-                                onclick: {
-                                    let rid = room_id.clone();
-                                    move |_| { dioxus::core::spawn_forever(store.load_older(rid.clone(), History::Chat)); }
+        div { class: "composer-wrap",
+            if pop != Popover::None {
+                div { class: "popover-backdrop", onclick: move |_| popover.set(Popover::None) }
+                div { class: "chat-popover",
+                    match pop.clone() {
+                        Popover::Emoji => rsx! {
+                            EmojiPicker {
+                                on_pick: move |e: String| {
+                                    popover.set(Popover::None);
+                                    insert_at_cursor(&e);
                                 },
-                                "Carica messaggi precedenti"
+                                on_close: move |_| popover.set(Popover::None),
                             }
-                        } else {
-                            span { "Inizio della conversazione" }
-                        }
-                    }
-                }
-            }
-            div { class: "composer-wrap",
-                if pop != Popover::None {
-                    div { class: "popover-backdrop", onclick: move |_| popover.set(Popover::None) }
-                    div { class: "chat-popover",
-                        match pop.clone() {
-                            Popover::Emoji => rsx! {
-                                EmojiPicker {
-                                    on_pick: move |e: String| {
-                                        popover.set(Popover::None);
-                                        insert_at_cursor(&e);
-                                    },
-                                    on_close: move |_| popover.set(Popover::None),
-                                }
-                            },
-                            Popover::React(_) => rsx! {
-                                EmojiPicker {
-                                    title: "Reagisci",
-                                    on_pick: on_react.clone(),
-                                    on_close: move |_| popover.set(Popover::None),
-                                }
-                            },
-                            Popover::Gif => rsx! {
-                                GifPicker { on_pick: on_gif.clone(), on_close: move |_| popover.set(Popover::None) }
-                            },
-                            Popover::None => rsx! {},
-                        }
-                    }
-                }
-                if !suggestions.is_empty() {
-                    ul { class: "mention-list", role: "listbox",
-                        for (i , s) in suggestions.into_iter().enumerate() {
-                            li {
-                                key: "{s.user_id}",
-                                class: if i == sel_idx { "active" } else { "" },
-                                onmousedown: {
-                                    let lp = short_name(&s.user_id);
-                                    move |e: MouseEvent| {
-                                        e.prevent_default();
-                                        draft.set(apply_mention(&draft(), &lp));
-                                        sel.set(0);
-                                    }
-                                },
-                                Avatar {
-                                    seed: s.user_id.clone(),
-                                    label: s.name.clone(),
-                                    size: "xs",
-                                }
-                                strong { "{s.name}" }
-                                span { class: "muted small", "@{short_name(&s.user_id)}" }
-                            }
-                        }
-                    }
-                } else if !emoji_sugg.is_empty() {
-                    ul { class: "mention-list", role: "listbox",
-                        for (i , (em , code)) in emoji_sugg.into_iter().enumerate() {
-                            li {
-                                key: "{code}",
-                                class: if i == sel_idx { "active" } else { "" },
-                                onmousedown: {
-                                    let em = em.clone();
-                                    move |e: MouseEvent| {
-                                        e.prevent_default();
-                                        emoji::remember(&em);
-                                        draft.set(emoji::apply_shortcode(&draft(), &em));
-                                        sel.set(0);
-                                    }
-                                },
-                                span { class: "sugg-emoji", "{em}" }
-                                strong { ":{code}:" }
-                            }
-                        }
-                    }
-                }
-                if let Some(r) = reply() {
-                    div { class: "reply-bar",
-                        Icon { name: "reply" }
-                        span { class: "reply-bar-text",
-                            "Rispondi a "
-                            strong { if r.sender == me { "te stesso" } else { "{short_name(&r.sender)}" } }
-                            span { class: "muted", " · {reply_snippet(&r.kind)}" }
-                        }
-                        button { r#type: "button", class: "icon-btn ghost sm", title: "Annulla risposta (Esc)",
-                            onclick: move |_| reply.set(None),
-                            Icon { name: "x" }
-                        }
-                    }
-                }
-                form {
-                    class: "composer",
-                    onsubmit: move |evt: FormEvent| {
-                        evt.prevent_default();
-                        send.call(());
-                    },
-                    label {
-                        class: "icon-btn ghost",
-                        title: "Condividi file (o trascinali nella chat; finiscono in File → __chat)",
-                        if uploading() > 0 {
-                            Icon { name: "loader", class: "spin" }
-                        } else {
-                            Icon { name: "upload" }
-                        }
-                        input {
-                            r#type: "file",
-                            multiple: true,
-                            class: "sr-only",
-                            onchange: on_attach,
-                        }
-                    }
-                    textarea {
-                        id: INPUT_ID,
-                        class: "composer-input",
-                        rows: 1,
-                        value: "{draft}",
-                        placeholder: "Scrivi un messaggio…",
-                        oninput: move |e| {
-                            draft.set(e.value());
-                            closed.set(false);
                         },
-                        onkeydown: on_key,
+                        Popover::React(_) => rsx! {
+                            EmojiPicker {
+                                title: "Reagisci",
+                                on_pick: on_react.clone(),
+                                on_close: move |_| popover.set(Popover::None),
+                            }
+                        },
+                        Popover::Gif => rsx! {
+                            GifPicker { on_pick: on_gif.clone(), on_close: move |_| popover.set(Popover::None) }
+                        },
+                        Popover::None => rsx! {},
                     }
-                    if gifs_enabled {
-                        button {
-                            r#type: "button",
-                            class: if pop == Popover::Gif { "icon-btn ghost gif-toggle active" } else { "icon-btn ghost gif-toggle" },
-                            title: "GIF",
-                            onclick: move |_| popover.set(if popover() == Popover::Gif { Popover::None } else { Popover::Gif }),
-                            "GIF"
+                }
+            }
+            if !suggestions.is_empty() {
+                ul { class: "mention-list", role: "listbox",
+                    for (i , s) in suggestions.into_iter().enumerate() {
+                        li {
+                            key: "{s.user_id}",
+                            class: if i == sel_idx { "active" } else { "" },
+                            onmousedown: {
+                                let lp = short_name(&s.user_id);
+                                move |e: MouseEvent| {
+                                    e.prevent_default();
+                                    set_draft(draft, apply_mention(&draft(), &lp));
+                                    sel.set(0);
+                                }
+                            },
+                            Avatar {
+                                seed: s.user_id.clone(),
+                                label: s.name.clone(),
+                                size: "xs",
+                            }
+                            strong { "{s.name}" }
+                            span { class: "muted small", "@{short_name(&s.user_id)}" }
                         }
                     }
+                }
+            } else if !emoji_sugg.is_empty() {
+                ul { class: "mention-list", role: "listbox",
+                    for (i , (em , code)) in emoji_sugg.into_iter().enumerate() {
+                        li {
+                            key: "{code}",
+                            class: if i == sel_idx { "active" } else { "" },
+                            onmousedown: {
+                                let em = em.clone();
+                                move |e: MouseEvent| {
+                                    e.prevent_default();
+                                    emoji::remember(&em);
+                                    set_draft(draft, emoji::apply_shortcode(&draft(), &em));
+                                    sel.set(0);
+                                }
+                            },
+                            span { class: "sugg-emoji", "{em}" }
+                            strong { ":{code}:" }
+                        }
+                    }
+                }
+            }
+            if let Some(r) = reply() {
+                div { class: "reply-bar",
+                    Icon { name: "reply" }
+                    span { class: "reply-bar-text",
+                        "Rispondi a "
+                        strong { if r.sender == me { "te stesso" } else { "{short_name(&r.sender)}" } }
+                        span { class: "muted", " · {reply_snippet(&r.kind)}" }
+                    }
+                    button { r#type: "button", class: "icon-btn ghost sm", title: "Annulla risposta (Esc)",
+                        onclick: move |_| reply.set(None),
+                        Icon { name: "x" }
+                    }
+                }
+            }
+            if let Some(p) = percent() {
+                div { class: "upload-progress", role: "progressbar", aria_valuenow: "{p}",
+                    div { class: "upload-progress-bar", style: "width: {p}%" }
+                    span { "Caricamento di {uploading} file… {p}%" }
+                }
+            }
+            form {
+                class: "composer",
+                onsubmit: move |evt: FormEvent| {
+                    evt.prevent_default();
+                    send.call(());
+                },
+                label {
+                    class: "icon-btn ghost",
+                    title: "Condividi file (o trascinali nella chat; finiscono in File → __chat)",
+                    if uploading() > 0 {
+                        Icon { name: "loader", class: "spin" }
+                    } else {
+                        Icon { name: "upload" }
+                    }
+                    input {
+                        r#type: "file",
+                        multiple: true,
+                        class: "sr-only",
+                        onchange: on_attach,
+                    }
+                }
+                textarea {
+                    id: INPUT_ID,
+                    class: "composer-input",
+                    rows: 1,
+                    placeholder: "Scrivi un messaggio…",
+                    oninput: move |e| {
+                        draft.set(e.value());
+                        if *closed.peek() {
+                            closed.set(false);
+                        }
+                    },
+                    onkeydown: on_key,
+                }
+                if gifs_enabled {
                     button {
                         r#type: "button",
-                        class: if pop == Popover::Emoji { "icon-btn ghost active" } else { "icon-btn ghost" },
-                        title: "Emoji",
-                        onclick: move |_| popover.set(if popover() == Popover::Emoji { Popover::None } else { Popover::Emoji }),
-                        Icon { name: "smile" }
-                    }
-                    button {
-                        r#type: "submit",
-                        class: "icon-btn primary",
-                        title: "Invia (Invio)",
-                        disabled: draft().trim().is_empty(),
-                        Icon { name: "send" }
+                        class: if pop == Popover::Gif { "icon-btn ghost gif-toggle active" } else { "icon-btn ghost gif-toggle" },
+                        title: "GIF",
+                        onclick: move |_| popover.set(if popover() == Popover::Gif { Popover::None } else { Popover::Gif }),
+                        "GIF"
                     }
                 }
-                div { class: "composer-hint",
-                    if uploading() > 0 {
-                        "Caricamento di {uploading} file…"
-                        if let Some(p) = percent() { " {p}%" }
-                        " · "
-                    }
-                    "Invio per inviare · Maiusc+Invio per andare a capo · markdown e `codice` · @ per menzionare · :emoji:"
+                button {
+                    r#type: "button",
+                    class: if pop == Popover::Emoji { "icon-btn ghost active" } else { "icon-btn ghost" },
+                    title: "Emoji",
+                    onclick: move |_| popover.set(if popover() == Popover::Emoji { Popover::None } else { Popover::Emoji }),
+                    Icon { name: "smile" }
                 }
+                button {
+                    r#type: "submit",
+                    class: "icon-btn primary",
+                    title: "Invia (Invio)",
+                    disabled: draft().trim().is_empty(),
+                    Icon { name: "send" }
+                }
+            }
+            div { class: "composer-hint",
+                if uploading() > 0 && percent().is_none() {
+                    "Caricamento di {uploading} file… · "
+                }
+                "Invio per inviare · Maiusc+Invio per andare a capo · markdown e `codice` · @ per menzionare · :emoji:"
             }
         }
     }

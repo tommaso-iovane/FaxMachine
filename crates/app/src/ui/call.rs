@@ -267,6 +267,10 @@ async fn connect(mut store: Store, room_id: String, t: shared::CallToken, mic: b
                 c.connecting = false;
                 c.started_ms = now_ms();
             }
+            #[cfg(all(feature = "desktop", target_os = "linux"))]
+            if let Some(rid) = store.call.peek().room_id.clone() {
+                spawn_forever(crate::ui::soundboard::forward_native(store, rid));
+            }
             listen(store, generation).await;
         }
     }
@@ -840,6 +844,7 @@ fn CallView(room_id: String) -> Element {
     let count = m.participants.len();
     let hands = m.participants.iter().filter(|p| p.hand > 0.0).count();
     let ready = !call.connecting;
+    let mut sb_open = use_signal(|| false);
     let mut set_panel = move |p: Panel| {
         let mut c = store.call.write();
         c.panel = if c.panel == p { Panel::None } else { p };
@@ -902,6 +907,15 @@ fn CallView(room_id: String) -> Element {
                             onclick: move |_| { spawn(toggle(store, "toggleHand")); },
                             CallIcon { name: "hand" }
                         }
+                        div { class: "ctl-anchor",
+                            Ctl { label: "Soundboard", state: pick(sb_open(), "on", ""), disabled: !ready,
+                                onclick: move |_| sb_open.toggle(),
+                                Icon { name: "volume" }
+                            }
+                            if sb_open() {
+                                crate::ui::soundboard::Soundboard { room_id: room_id.clone(), on_close: move |_| sb_open.set(false) }
+                            }
+                        }
                     }
                     div { class: "ctl-group",
                         Ctl { label: "Partecipanti", state: pick(call.panel == Panel::People, "on", ""),
@@ -951,6 +965,46 @@ fn CallView(room_id: String) -> Element {
     }
 }
 
+/// Media della chiamata nel motore nativo (desktop Linux): lì il volume per persona non
+/// si regola, si può solo silenziare.
+const NATIVE_MEDIA: bool = cfg!(all(feature = "desktop", target_os = "linux"));
+
+/// Volume e silenziamento di una persona, solo per sé.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+struct UserAudio {
+    volume: u32,
+    muted: bool,
+}
+
+impl Default for UserAudio {
+    fn default() -> Self {
+        Self {
+            volume: 100,
+            muted: false,
+        }
+    }
+}
+
+fn set_user_audio(
+    mut audio: Signal<std::collections::HashMap<String, UserAudio>>,
+    user: String,
+    ua: UserAudio,
+) {
+    let json = serde_json::to_string(&ua).unwrap_or_default();
+    document::eval(&format!(
+        "window.faxCall && window.faxCall.setUserAudio({}, {json})",
+        serde_json::to_string(&user).unwrap_or_default()
+    ));
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    crate::rtc::set_user_muted(&user, ua.muted);
+    if ua == UserAudio::default() {
+        audio.write().remove(&user);
+    } else {
+        audio.write().insert(user, ua);
+    }
+}
+
 /// Partecipanti, con chi ha la mano alzata in cima (in ordine di richiesta), e in fondo
 /// i membri della stanza non in chiamata, da invitare (squilla solo a loro).
 #[component]
@@ -980,8 +1034,9 @@ fn PeopleList(room_id: String, participants: Vec<Participant>) -> Element {
         .into_iter()
         .filter(|m| m.user_id != bot && !participants.iter().any(|p| p.user == m.user_id))
         .collect();
+    let invite_rid = room_id.clone();
     let invite = move |uid: String| {
-        let rid = room_id.clone();
+        let rid = invite_rid.clone();
         ringing.write().insert(uid.clone());
         spawn(async move {
             let res = match crate::matrix::room(&store.client(), &rid) {
@@ -1009,15 +1064,67 @@ fn PeopleList(room_id: String, participants: Vec<Participant>) -> Element {
         .cloned()
         .collect();
 
+    // Volume e silenziamento per persona, solo per sé (salvati da `call.js`).
+    let mut audio = use_signal(std::collections::HashMap::<String, UserAudio>::new);
+    use_hook(move || {
+        spawn(async move {
+            if let Ok(v) = js("return window.faxCall ? window.faxCall.userAudio() : {}").await
+                && let Ok(map) = serde_json::from_value(v)
+            {
+                audio.set(map);
+            }
+        });
+    });
+    let me = store
+        .client
+        .read()
+        .as_ref()
+        .and_then(|c| c.user_id().map(|u| u.to_string()))
+        .unwrap_or_default();
+    // Moderatori della stanza (livello ≥ 50): possono silenziare gli altri per tutti.
+    let can_moderate = members
+        .read()
+        .clone()
+        .flatten()
+        .unwrap_or_default()
+        .iter()
+        .any(|m| m.user_id == me && m.power >= 50);
+    let mut open_audio = use_signal(|| None::<String>);
+    let mute_rid = room_id.clone();
+
     let row = move |p: Participant, pos: Option<usize>| {
+        let ua = audio.read().get(&p.user).cloned().unwrap_or_default();
+        let expanded = open_audio.read().as_deref() == Some(p.id.as_str());
+        let mute_rid = mute_rid.clone();
         rsx! {
             li { key: "{p.id}", class: if p.speaking && p.mic { "person speaking" } else { "person" },
+                oncontextmenu: {
+                    let (id, local) = (p.id.clone(), p.local);
+                    move |e: MouseEvent| {
+                        if !local {
+                            e.prevent_default();
+                            open_audio.set(Some(id.clone()));
+                        }
+                    }
+                },
                 Avatar { seed: p.user.clone(), label: p.user.clone(), size: "sm" }
                 div { class: "person-name",
                     strong { "{p.name}" if p.local { span { class: "muted", " (tu)" } } }
                     if let Some(i) = pos { span { class: "muted small", "Mano alzata · {i}º in coda" } }
+                    else if ua.muted { span { class: "muted small", "Silenziato per te" } }
+                    else if ua.volume != 100 { span { class: "muted small", "Volume {ua.volume}%" } }
                 }
                 div { class: "person-icons",
+                    if !p.local {
+                        button { r#type: "button", class: if ua.muted { "icon-btn ghost sm off" } else { "icon-btn ghost sm" },
+                            title: "Volume di {p.name} (solo per te)", aria_expanded: "{expanded}",
+                            onclick: {
+                                let id = p.id.clone();
+                                move |_| open_audio.set(if expanded { None } else { Some(id.clone()) })
+                            },
+                            Icon { name: "volume" }
+                        }
+                    }
                     if p.screen { span { title: "Condivide lo schermo", Icon { name: "screen" } } }
                     if p.cam { span { title: "Camera accesa", Icon { name: "video" } } }
                     if !p.mic { span { class: "off", title: "Microfono spento", Icon { name: "mic-off" } } }
@@ -1028,6 +1135,54 @@ fn PeopleList(room_id: String, participants: Vec<Participant>) -> Element {
                             }
                         } else {
                             span { class: "hand", title: "Mano alzata", CallIcon { name: "hand" } }
+                        }
+                    }
+                }
+                if expanded && !p.local {
+                    div { class: "person-audio",
+                        if !NATIVE_MEDIA {
+                            label { class: "person-volume",
+                                span { class: "muted small", "Volume (solo per te)" }
+                                input { r#type: "range", min: 0, max: 100, value: "{ua.volume}", disabled: ua.muted,
+                                    oninput: {
+                                        let user = p.user.clone();
+                                        move |e: FormEvent| {
+                                            if let Ok(v) = e.value().parse::<u32>() {
+                                                let cur = audio.peek().get(&user).cloned().unwrap_or_default();
+                                                set_user_audio(audio, user.clone(), UserAudio { volume: v, ..cur });
+                                            }
+                                        }
+                                    } }
+                                span { class: "muted small", "{ua.volume}%" }
+                            }
+                        }
+                        label { class: "switch-inline",
+                            input { r#type: "checkbox", checked: ua.muted,
+                                onchange: {
+                                    let user = p.user.clone();
+                                    move |e: FormEvent| {
+                                        let cur = audio.peek().get(&user).cloned().unwrap_or_default();
+                                        set_user_audio(audio, user.clone(), UserAudio { muted: e.checked(), ..cur });
+                                    }
+                                } }
+                            span { "Silenzia per me" }
+                        }
+                        if can_moderate && p.mic {
+                            button { r#type: "button", class: "btn sm danger-outline",
+                                title: "Spegne il microfono di {p.name} per tutti (potrà riaccenderlo)",
+                                onclick: {
+                                    let (rid, id, name) = (mute_rid.clone(), p.id.clone(), p.name.clone());
+                                    move |_| {
+                                        let (rid, id, name) = (rid.clone(), id.clone(), name.clone());
+                                        spawn(async move {
+                                            if store.report(store.api().mute_in_call(&rid, &id).await).is_some() {
+                                                notify(store, format!("Hai silenziato {name} per tutti"));
+                                            }
+                                        });
+                                    }
+                                },
+                                Icon { name: "mic-off" } "Silenzia per tutti"
+                            }
                         }
                     }
                 }

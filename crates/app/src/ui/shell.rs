@@ -267,6 +267,10 @@ pub fn Shell() -> Element {
             }
             IncomingCallBanner {}
             crate::ui::chat::ImageViewer {}
+            crate::ui::user::UserMenu {}
+            crate::ui::user::ProfileDialog {}
+            crate::ui::invite::PendingInviteDialog {}
+            crate::ui::search::SearchPanel {}
             crate::ui::verify::VerificationDialog {}
             if creating() {
                 CreateRoomDialog { on_close: move |_| creating.set(false) }
@@ -332,13 +336,17 @@ fn RoomItem(
             button {
                 class,
                 title: room.dm.clone().unwrap_or_default(),
+                oncontextmenu: {
+                    let dm = room.dm.clone();
+                    move |e: MouseEvent| if let Some(d) = &dm { crate::ui::user::open_menu(store, d, &e) }
+                },
                 onclick: move |_| {
                     store.selected.set(Some(id.clone()));
                     store.view.set(View::Rooms);
                     on_select.call(());
                 },
                 if let Some(partner) = &room.dm {
-                    Avatar { seed: partner.clone(), label: room.name.clone(), size: "sm" }
+                    crate::ui::user::UserAvatar { user_id: partner.clone(), label: room.name.clone(), size: "sm", interactive: false, show_offline: true }
                 } else {
                     Avatar { seed: room.room_id.clone(), label: room.name.clone(), size: "sm", square: true }
                 }
@@ -382,6 +390,7 @@ fn CreateRoomDialog(on_close: EventHandler<()>) -> Element {
     let mut name = use_signal(String::new);
     let mut topic = use_signal(String::new);
     let mut invites = use_signal(String::new);
+    let mut invite_link = use_signal(String::new);
     let mut encrypted = use_signal(|| false);
     let mut busy = use_signal(|| false);
 
@@ -431,6 +440,22 @@ fn CreateRoomDialog(on_close: EventHandler<()>) -> Element {
                         label { r#for: "rt", "Descrizione ", span { class: "muted", "(facoltativa)" } }
                         input { id: "rt", class: "input", value: "{topic}", placeholder: "Di cosa si parla qui?",
                             oninput: move |e| topic.set(e.value()) }
+                    }
+                    div { class: "field",
+                        label { r#for: "rl", "Hai un link d'invito?" }
+                        div { class: "input-with-btn",
+                            input { id: "rl", class: "input", value: "{invite_link}", placeholder: "Incolla il link per entrare in una stanza esistente",
+                                oninput: move |e| invite_link.set(e.value()) }
+                            button { r#type: "button", class: "btn", disabled: crate::ui::invite::token_from(&invite_link()).is_none(),
+                                onclick: move |_| {
+                                    if let Some(t) = crate::ui::invite::token_from(&invite_link()) {
+                                        store.pending_invite.set(Some(t));
+                                        on_close.call(());
+                                    }
+                                },
+                                "Apri"
+                            }
+                        }
                     }
                     div { class: "field",
                         label { r#for: "ri", "Invita" }

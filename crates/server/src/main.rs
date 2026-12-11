@@ -7,6 +7,7 @@ mod error;
 mod files;
 mod gifs;
 mod homeserver;
+mod invites;
 mod preview;
 
 use std::sync::Arc;
@@ -93,6 +94,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/rooms/{room_id}/folders", post(files::create_folder))
         .route("/rooms/{room_id}/call-token", post(calls::call_token))
+        .route("/rooms/{room_id}/call/mute", post(calls::mute_participant))
+        .route("/rooms/{room_id}/invites", post(invites::create))
+        .route("/invites/{token}", get(invites::info))
+        .route("/invites/{token}/accept", post(invites::accept))
         .route(
             "/rooms/{room_id}/call-participants",
             get(calls::call_participants),

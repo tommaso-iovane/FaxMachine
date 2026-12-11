@@ -6,13 +6,17 @@ pub mod emoji;
 pub mod files;
 pub mod gifs;
 pub mod icons;
+pub mod invite;
 pub mod login;
 pub mod members;
 pub mod room;
+pub mod search;
 pub mod settings;
 pub mod shell;
+pub mod soundboard;
 #[cfg(feature = "desktop")]
 pub mod titlebar;
+pub mod user;
 pub mod verify;
 
 use dioxus::prelude::*;
@@ -142,27 +146,28 @@ fn now_ms() -> u64 {
     }
 }
 
-/// Timestamp spostato sull'ora locale (sul web) o lasciato in UTC (nativo).
+/// Timestamp spostato sul fuso orario locale, con l'ora legale in vigore in quel momento.
 fn local_ms(ts: u64) -> i64 {
     #[cfg(target_arch = "wasm32")]
     {
-        let offset_min = js_sys::Date::new_0().get_timezone_offset();
-        ts as i64 - (offset_min * 60_000.0) as i64
+        let date = js_sys::Date::new(&js_sys::Number::from(ts as f64).into());
+        ts as i64 - (date.get_timezone_offset() * 60_000.0) as i64
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        ts as i64
+        use chrono::{Local, Offset, TimeZone};
+        let offset_s = Local
+            .timestamp_millis_opt(ts as i64)
+            .single()
+            .map_or(0, |d| d.offset().fix().local_minus_utc());
+        ts as i64 + i64::from(offset_s) * 1000
     }
 }
 
 pub fn format_ts(ts: u64) -> String {
     let secs = local_ms(ts).div_euclid(1000);
     let (h, m) = (secs.div_euclid(3600) % 24, secs.div_euclid(60) % 60);
-    if cfg!(target_arch = "wasm32") {
-        format!("{h:02}:{m:02}")
-    } else {
-        format!("{h:02}:{m:02} UTC")
-    }
+    format!("{h:02}:{m:02}")
 }
 
 /// Giorno (locale) del timestamp, contato dall'epoca.

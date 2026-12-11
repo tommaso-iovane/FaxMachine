@@ -38,6 +38,10 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 matrix-sdk = { version = "0.20", features = ["bundled-sqlite", "markdown"] }
 directories = "6"
 open = "5"
+# Avanzamento degli upload: corpo della richiesta a pezzi.
+reqwest = { workspace = true, features = ["stream"] }
+# Fuso orario locale per gli orari dei messaggi (sul web lo dà `Date` del browser).
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Provider crittografico di rustls installato in `main`: col desktop LiveKit accende anche
 # `ring`, e con due provider rustls non sa quale usare e va in panic alla prima connessione TLS.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
@@ -60,4 +64,6 @@ tract-tflite = { version = "0.23", optional = true }
 matrix-sdk = { version = "0.20", default-features = false, features = ["indexeddb", "js", "e2e-encryption", "markdown"] }
 web-sys = { version = "0.3", features = ["Window", "Storage", "Navigator", "Location"] }
 js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }

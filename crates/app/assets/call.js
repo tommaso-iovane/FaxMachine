@@ -451,12 +451,83 @@
     for (const v of stage.querySelectorAll("video")) if (v.paused) v.play().catch(() => {});
   }
 
-  function attachAudio(track) {
+  function attachAudio(track, participant) {
     if (track.kind !== "audio") return;
     const a = track.attach();
     a.dataset.sid = track.sid;
-    a.volume = prefs().volume / 100;
+    a.dataset.user = participant ? mxid(participant) : "";
+    a.volume = (prefs().volume / 100) * userGain(a.dataset.user);
     audioHost.appendChild(a);
+  }
+
+  // ---------- volume per persona (solo per sé, come su Discord) ----------
+  const USER_AUDIO_KEY = "fax-call-user-audio";
+  // MXID → { volume: 0-100, muted }. Si salvano solo le persone diverse dal predefinito.
+  function userAudio() {
+    try { return JSON.parse(localStorage.getItem(USER_AUDIO_KEY) || "{}") || {}; } catch (_) { return {}; }
+  }
+  function userGain(user) {
+    const u = userAudio()[user];
+    if (!u) return 1;
+    if (u.muted) return 0;
+    return Math.max(0, Math.min(100, u.volume == null ? 100 : u.volume)) / 100;
+  }
+  function applyVolumes() {
+    if (!audioHost) return;
+    const g = prefs().volume / 100;
+    for (const a of audioHost.querySelectorAll("audio")) a.volume = g * userGain(a.dataset.user || "");
+  }
+  function setUserAudio(user, patch) {
+    const all = userAudio();
+    const cur = Object.assign({ volume: 100, muted: false }, all[user] || {}, patch || {});
+    cur.volume = Math.max(0, Math.min(100, Math.round(Number(cur.volume) || 0)));
+    if (cur.volume === 100 && !cur.muted) delete all[user]; else all[user] = cur;
+    try { localStorage.setItem(USER_AUDIO_KEY, JSON.stringify(all)); } catch (_) {}
+    applyVolumes();
+    return cur;
+  }
+
+  // ---------- soundboard ----------
+  // Un suono è un messaggio dati a tutti ({ t: "sb", id } per quelli inclusi nell'app,
+  // { t: "sb", url, name } per quelli della stanza): ognuno lo riproduce da sé, col
+  // proprio volume, a meno di aver silenziato la soundboard.
+  const SB_TOPIC = "soundboard";
+  const SB_MAX_MS = 10000;
+  let sbPlaying = [];
+  function soundUrl(msg) {
+    if (msg.url) return msg.url;
+    const base = window.FAX_SOUNDBOARD_BASE || "";
+    return msg.id && /^[\w-]+$/.test(msg.id) ? base + "/" + msg.id + "/" + msg.id + ".mp3" : null;
+  }
+  async function playSound(msg) {
+    const pr = prefs();
+    if (pr.soundboardMuted || !msg || msg.t !== "sb") return false;
+    const url = soundUrl(msg);
+    // I suoni della stanza sono URL dello storage: solo http(s), niente altri schemi.
+    if (!url || (msg.url && !/^https?:\/\//.test(msg.url))) return false;
+    const a = new Audio(url);
+    a.volume = (pr.volume / 100) * (pr.soundboardVolume == null ? 0.8 : pr.soundboardVolume / 100);
+    if (pr.audioOutput && a.setSinkId) { try { await a.setSinkId(pr.audioOutput); } catch (_) {} }
+    sbPlaying = sbPlaying.filter((x) => !x.ended);
+    sbPlaying.push(a);
+    // Al massimo 10 secondi, come i suoni caricati dagli utenti.
+    const stop = setTimeout(() => { a.pause(); }, SB_MAX_MS);
+    a.addEventListener("ended", () => clearTimeout(stop));
+    try { await a.play(); } catch (e) { console.warn("faxCall: suono", e); return false; }
+    return true;
+  }
+  function stopSounds() {
+    for (const a of sbPlaying) { try { a.pause(); } catch (_) {} }
+    sbPlaying = [];
+  }
+  // Manda il suono a tutti e lo suona anche qui (i messaggi dati non tornano al mittente).
+  async function sendSound(msg) {
+    const r = room;
+    if (!r) throw new Error("non sei in chiamata");
+    const data = new TextEncoder().encode(JSON.stringify(msg));
+    await r.localParticipant.publishData(data, { reliable: true, topic: SB_TOPIC });
+    playSound(msg);
+    return true;
   }
 
   // ---------- API ----------
@@ -499,7 +570,11 @@
     room = r;
     const E = LK.RoomEvent;
     const guard = (fn) => (...a) => { if (room === r) fn(...a); };
-    r.on(E.TrackSubscribed, guard((t) => { attachAudio(t); changed(); }))
+    r.on(E.TrackSubscribed, guard((t, _pub, p) => { attachAudio(t, p); changed(); }))
+      .on(E.DataReceived, guard((payload, _p, _kind, topic) => {
+        if (topic !== SB_TOPIC) return;
+        try { playSound(JSON.parse(new TextDecoder().decode(payload))); } catch (_) {}
+      }))
       .on(E.TrackUnsubscribed, guard((t) => { t.detach().forEach((e) => e.remove()); changed(); }))
       .on(E.ParticipantConnected, guard(changed))
       .on(E.ParticipantDisconnected, guard(changed))
@@ -572,6 +647,7 @@
     pin = null;
     render();
     if (audioHost) audioHost.innerHTML = "";
+    stopSounds();
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     emit();
   }
@@ -734,6 +810,8 @@
     screenMode: "motion",
     // Effetti della webcam (assets/effects.js): "none", "blur" o "image".
     bgEffect: "none", bgImage: "",
+    // Soundboard: silenziata (non si sentono i suoni degli altri) e volume (0-100).
+    soundboardMuted: false, soundboardVolume: 80,
   };
 
   function prefs() {
@@ -775,9 +853,8 @@
         }
       }
     }
-    if (next.volume !== before.volume && audioHost) {
-      for (const a of audioHost.querySelectorAll("audio")) a.volume = next.volume / 100;
-    }
+    if (next.volume !== before.volume) applyVolumes();
+    if (next.soundboardMuted) stopSounds();
     return next;
   }
 
@@ -873,5 +950,6 @@
     join, leave, toggleMic, toggleCam, toggleScreen, toggleHand, lowerHand,
     mount, unmount, showGrid, subscribe, nativeState, state: () => (room ? snapshot() : { status }),
     prefs, setPrefs, devices, startMicTest, stopMicTest, testSpeaker,
+    userAudio, setUserAudio, playSound, sendSound,
   };
 })();

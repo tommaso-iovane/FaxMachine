@@ -182,11 +182,20 @@ build_android() {
   profile_dir=release; [[ -z $PROFILE_FLAG ]] && profile_dir=debug
   local project="$ROOT/target/dx/fax-machine/$profile_dir/android/app"
   local jni="$project/app/src/main/jniLibs"
+  local res="$project/app/src/main/res"
+  # dx non ripulisce il progetto Gradle: le nostre icone .png di una build precedente
+  # resterebbero accanto alle sue .webp e Gradle fallisce con «Duplicate resources».
+  drop_icons() {
+    rm -f "$res"/mipmap-*/ic_launcher.* "$res"/mipmap-*/ic_launcher_foreground.* \
+      "$res"/mipmap-*/ic_launcher_round.* \
+      "$res/drawable/ic_launcher_background.xml" "$res/drawable-v24/ic_launcher_foreground.xml"
+  }
 
   local t abi
   for t in "${ANDROID_TARGETS[@]}"; do
     abi="$(android_abi "$t")"
     info "dx build --platform android --target $t $PROFILE_FLAG ($abi)"
+    [[ -d $res ]] && drop_icons
     (cd "$APP_DIR" && dx build --platform android --target "$t" $PROFILE_FLAG) \
       || { rm -rf "$stage"; return 1; }
     [[ -f "$jni/$abi/libmain.so" ]] || { err "android: $jni/$abi/libmain.so non trovato"; rm -rf "$stage"; return 1; }
@@ -211,10 +220,13 @@ build_android() {
   fi
 
   # Icona: via quelle predefinite di dx, dentro le nostre.
-  local res="$project/app/src/main/res"
-  rm -f "$res"/mipmap-*/ic_launcher.* "$res"/mipmap-*/ic_launcher_foreground.* \
-    "$res/drawable/ic_launcher_background.xml" "$res/drawable-v24/ic_launcher_foreground.xml"
+  drop_icons
   cp -r "$APP_DIR/icons/android/res"/. "$res/"
+
+  # Tema DayNight invece di Light: la WebView (targetSdk ≥ 33) prende
+  # `prefers-color-scheme` dal tema dell'Activity, e con `Light` resta sempre chiara.
+  sed -i.bak 's/Theme\.AppCompat\.Light\.NoActionBar/Theme.AppCompat.DayNight.NoActionBar/' \
+    "$res/values/styles.xml" && rm -f "$res/values/styles.xml.bak"
 
   # Come dx: assembleRelease solo se c'è una firma in [bundle.android], altrimenti l'APK
   # è firmato con la chiave di debug (installabile, ma non pubblicabile sul Play Store).

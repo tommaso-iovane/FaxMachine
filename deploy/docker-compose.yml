@@ -20,6 +20,15 @@ services:
       CONTINUWUITY_ALLOW_REGISTRATION: "false"
       CONTINUWUITY_ADMIN_CONSOLE_AUTOMATIC: "true"
       CONTINUWUITY_MAX_REQUEST_SIZE: 104857600
+      # Presenza solo tra utenti locali (pallino online nell'app); niente federazione.
+      # Offline dopo 2 minuti senza sync (app chiusa), «assente» dopo 5 minuti.
+      CONTINUWUITY_ALLOW_LOCAL_PRESENCE: "true"
+      CONTINUWUITY_PRESENCE_IDLE_TIMEOUT_S: 300
+      CONTINUWUITY_PRESENCE_OFFLINE_TIMEOUT_S: 120
+      CONTINUWUITY_ALLOW_INCOMING_PRESENCE: "false"
+      CONTINUWUITY_ALLOW_OUTGOING_PRESENCE: "false"
+      # Cache scalate sui core CPU: <1.0 con poca RAM, 2.0+ con RAM abbondante.
+      CONTINUWUITY_CACHE_CAPACITY_MODIFIER: ${CACHE_CAPACITY_MODIFIER:-1.0}
       CONTINUWUITY_WELL_KNOWN__CLIENT: https://matrix.${DOMAIN}
       CONTINUWUITY_WELL_KNOWN__SERVER: matrix.${DOMAIN}:443
 
@@ -82,6 +91,7 @@ services:
     ports:
       - "80:80"
       - "443:443"
+      - "443:443/udp"   # HTTP/3
       - "8448:8448"
     environment:
       DOMAIN: ${DOMAIN}
