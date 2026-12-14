@@ -26,10 +26,10 @@ futures = "0.3"
 urlencoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 imagesize = "0.15.0"
-base64 = "0.22"
+base64 = "0.23"
 md-5 = "0.11"
 mime = "0.3"
-emojis = "0.8"
+emojis = "0.9"
 # Ovunque solo `sync` (tipi dei canali broadcast di matrix-sdk, va anche su wasm); il
 # desktop accende runtime e timer con la feature `desktop`.
 tokio = { version = "1", default-features = false, features = ["sync"] }
@@ -51,7 +51,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] 
 webkit2gtk = { version = "=2.0.1", features = ["v2_38"], optional = true }
 # Chiamate native sul desktop Linux: la WebKitGTK delle distro non ha WebRTC, quindi il
 # media passa dal SDK Rust di LiveKit (libwebrtc), camera da V4L2, video alla webview in MJPEG.
-livekit = { version = "0.12.2", features = ["rustls-tls-native-roots"], optional = true }
+livekit = { version = "0.13", features = ["rustls-tls-native-roots"], optional = true }
 v4l = { version = "0.14", optional = true }
 zune-jpeg = { version = "0.5", optional = true }
 jpeg-encoder = { version = "0.7", features = ["simd"], optional = true }
