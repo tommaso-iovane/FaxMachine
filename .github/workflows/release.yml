@@ -28,7 +28,7 @@ jobs:
       release: ${{ steps.v.outputs.release }}
       dx: ${{ steps.v.outputs.dx }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: v
         name: Versione e tag
         run: |
@@ -67,7 +67,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Dipendenze di sistema (Linux)
         if: matrix.platform == 'linux'
@@ -77,6 +77,11 @@ jobs:
             libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev clang file libfuse2 \
             libdrm-dev libgbm-dev libx11-dev libxext-dev libxfixes-dev libxdamage-dev \
             libxrandr-dev libxcomposite-dev libpulse-dev libasound2-dev
+          # webrtc-sys (livekit) porta una libc++ che vuole clang ≥ 21; la 22.04 ha clang 14.
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
 
       # scripts/build.sh usa `mapfile` e gli array associativi: serve bash ≥ 4 (macOS ha la 3.2).
       - name: Bash recente (macOS)
@@ -85,13 +90,13 @@ jobs:
 
       - name: JDK (Android)
         if: matrix.platform == 'android'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
       - name: Android SDK e NDK
         if: matrix.platform == 'android'
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: platform-tools ndk;27.2.12479018
       - name: Percorso dell'NDK
@@ -144,7 +149,7 @@ jobs:
           ls -la release
           [[ -n "$(ls -A release)" ]] || { echo "::error::nessun pacchetto per ${{ matrix.platform }}"; exit 1; }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pkg-${{ matrix.platform }}
           path: release/*
@@ -159,7 +164,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: pkg-*
           path: release
@@ -199,7 +204,7 @@ jobs:
           } > notes.md
           cat notes.md
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ env.VERSION }}
           target_commitish: ${{ github.sha }}

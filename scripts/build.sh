@@ -148,7 +148,9 @@ check_web() {
 run_dx() {
   local out="$1"; shift
   info "dx bundle $* $PROFILE_FLAG --out-dir $out"
-  (cd "$APP_DIR" && dx bundle "$@" $PROFILE_FLAG --out-dir "$out")
+  # In CI `--verbose`: senza, dx dice solo «cargo build finished with errors» e nasconde
+  # gli errori del compilatore.
+  (cd "$APP_DIR" && dx bundle "$@" $PROFILE_FLAG --out-dir "$out" ${CI:+--verbose})
 }
 
 # Un pacchetto per volta: se un formato fallisce (es. AppImage) gli altri restano.

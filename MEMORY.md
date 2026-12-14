@@ -501,7 +501,7 @@ le date sono assolute (AAAA-MM-GG).
 
 - **2026-12-04 — Chiamate native sul desktop Linux** (richiesta dell'utente, invece di
   aprire la chiamata nel browser):
-  - Il media passa dal crate `livekit` 0.12 (libwebrtc precompilata da `webrtc-sys`) e non
+  - Il media passa dal crate `livekit` 0.13 (libwebrtc precompilata da `webrtc-sys`) e non
     da `livekit-client` nella webview. Vale solo con `cfg(all(feature = "desktop",
     target_os = "linux"))`; web, mobile e gli altri desktop non cambiano.
   - Il motore (`rtc/mod.rs`) è un attore in un thread con un suo runtime tokio. Riceve
@@ -778,6 +778,20 @@ le date sono assolute (AAAA-MM-GG).
   dal tema dell'Activity.
 
 ## Lezioni apprese / insidie
+- **2026-12-11 — Release Linux senza pacchetti**: `webrtc-sys` 0.3.55 (livekit) scarica una
+  libwebrtc con libc++ «hermetic» e il suo build.rs va in panic se `clang++` è < 21
+  (ubuntu-22.04 ha clang 14, la 24.04 clang 18). Nel workflow si installa clang 21 da
+  apt.llvm.org e si esporta `CC=clang-21 CXX=clang++-21` (release.yml job linux e ci.yml
+  desktop-linux). Verificato in un container `ubuntu:22.04`: build release ok. dx nasconde
+  l'errore del compilatore («cargo build finished with errors»): `scripts/build.sh` passa
+  `--verbose` a dx quando `CI` è impostata.
+- **2026-12-11 — Aggiornamento dipendenze**: GitHub depreca Node 20 nelle action; tutte
+  portate all'ultima major su node24 (checkout@v7, setup-java@v6, upload-artifact@v7,
+  download-artifact@v8, setup-android@v4, action-gh-release@v3, docker/*@v4/v7).
+  Cargo: `cargo update` + base64 0.23, emojis 0.9, livekit 0.13; `webkit2gtk` resta
+  `=2.0.1` (deve coincidere con wry). Nessun `cargo outdated`: le major nuove si vedono
+  con `cargo update --verbose` (righe «available»). Build release/Android non ancora
+  provata in CI dopo l'aggiornamento.
 - **2026-12-11 — Schermo intero che si chiude da solo**: `render()` di call.js rimetteva
   ogni riquadro in coda con `appendChild` a ogni ridisegno (anche «chi parla»), e spostare
   nel DOM l'elemento a schermo intero ne fa uscire. Ora si riordina solo se l'ordine cambia
@@ -1043,9 +1057,9 @@ le date sono assolute (AAAA-MM-GG).
 - [ ] Provare la qualità HD in una chiamata vera (2026-12-11): nitidezza a 1080p, CPU con
       effetti webcam a 1080p, rampa della banda, ripubblicazione dello schermo al volo;
       sul desktop Linux nativo anche camera a 1080p (V4L2) e schermo 4K ridotto.
-- [ ] Provare su Android (2026-12-11): login (cartella dati e CA di sistema, `src/tls.rs`),
-      tema scuro di sistema, camera verticale e schermo intero (ripiego a tutta finestra).
-- [ ] Primo giro del workflow di release su GitHub (alla prossima versione in Cargo.toml).
+- [ ] Provare su un telefono Android vero (login e tema scuro ok nell'emulatore il 2026-12-11): camera verticale e schermo intero (ripiego a tutta finestra).
+- [ ] Primo giro del workflow di release su GitHub: il 0.1.7 è fallito su Linux (clang < 21,
+      sistemato 2026-12-11, da rilanciare con «Run workflow»).
 - [ ] Firma dell'APK di release (`[bundle.android]` + segreti nel workflow).
 - [ ] Provare sul desktop Linux nativo (2026-12-11): soundboard (invio/ricezione via
       `livekit`), silenzia per me, «Silenzia per tutti».

@@ -45,10 +45,26 @@ pub trait Mx<T> {
     fn mx(self) -> anyhow::Result<T>;
 }
 
-impl<T, E: std::fmt::Display> Mx<T> for Result<T, E> {
+impl<T, E: std::error::Error> Mx<T> for Result<T, E> {
     fn mx(self) -> anyhow::Result<T> {
-        self.map_err(|e| anyhow::anyhow!("{e}"))
+        self.map_err(|e| anyhow::anyhow!("{}", error_chain(&e)))
     }
+}
+
+/// Messaggio dell'errore con tutte le cause: reqwest da solo dice «error sending request
+/// for url …» e nasconde il motivo vero (DNS, TLS, connessione rifiutata) nelle `source`.
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut src = e.source();
+    while let Some(s) = src {
+        let part = s.to_string();
+        if !msg.contains(&part) {
+            msg.push_str(": ");
+            msg.push_str(&part);
+        }
+        src = s.source();
+    }
+    msg
 }
 
 pub const BOARD_COMMENT_EVENT_TYPE: &str = "it.faxmachine.board.comment";
@@ -402,7 +418,7 @@ pub async fn login(
     password: &str,
 ) -> anyhow::Result<(Client, SavedSession)> {
     let store_id = new_store_id();
-    let client = build_client(homeserver, &store_id).await.mx()?;
+    let client = build_client(homeserver, &store_id).await?;
     client
         .matrix_auth()
         .login_username(username, password)
@@ -424,9 +440,7 @@ pub async fn login(
 }
 
 pub async fn restore(saved: &SavedSession) -> anyhow::Result<Client> {
-    let client = build_client(&saved.homeserver, &saved.store_id)
-        .await
-        .mx()?;
+    let client = build_client(&saved.homeserver, &saved.store_id).await?;
     client.restore_session(saved.session.clone()).await.mx()?;
     Ok(client)
 }
