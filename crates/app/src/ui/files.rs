@@ -1,12 +1,12 @@
 //! Cartella file della stanza (S3 tramite il backend).
-use dioxus::prelude::*;
+use dioxus::{html::HasFileData, prelude::*};
 
 use std::collections::HashSet;
 
 use shared::FileEntry;
 
 use crate::{
-    matrix,
+    matrix::{self, CHAT_FOLDER},
     store::Store,
     thumb::THUMBS_DIR,
     ui::{EmptyState, icons::Icon},
@@ -130,16 +130,100 @@ fn file_kind(name: &str) -> (&'static str, String) {
     (class, label)
 }
 
+/// La cartella dei file della chat e il suo contenuto non si rinominano: i messaggi
+/// puntano ai percorsi (il server lo rifiuta comunque).
+fn renamable(path: &str) -> bool {
+    !(path == format!("{CHAT_FOLDER}/") || path.starts_with(&format!("{CHAT_FOLDER}/")))
+}
+
+/// Percorso nuovo di `entry` col nome `name` (nella stessa cartella).
+fn renamed_path(entry: &FileEntry, name: &str) -> String {
+    let path = entry.path.trim_end_matches('/');
+    let dir = path
+        .rsplit_once('/')
+        .map(|(d, _)| format!("{d}/"))
+        .unwrap_or_default();
+    format!("{dir}{name}{}", if entry.is_dir { "/" } else { "" })
+}
+
+/// Problema del nome scelto in una rinomina, da mostrare sotto il campo.
+fn name_problem(name: &str) -> Option<&'static str> {
+    let n = name.trim();
+    if n.is_empty() {
+        Some("Il nome non può essere vuoto.")
+    } else if n.contains('/') || n.contains('\\') {
+        Some("Il nome non può contenere / o \\.")
+    } else if n.starts_with('.') {
+        Some("Il nome non può iniziare con un punto.")
+    } else {
+        None
+    }
+}
+
+/// Carica i file nella cartella `prefix` della stanza, con l'avanzamento in `percent`.
+async fn upload_into(
+    store: Store,
+    rid: String,
+    prefix: String,
+    files: Vec<dioxus::html::FileData>,
+    mut uploading: Signal<usize>,
+    mut percent: Signal<Option<u8>>,
+) {
+    for file in files {
+        uploading += 1;
+        let name = file.name();
+        let ct = file.content_type();
+        let path = format!("{prefix}{name}");
+        match file.read_bytes().await {
+            Ok(bytes) => {
+                let big = bytes.len() > crate::api::MULTIPART_THRESHOLD;
+                let on_progress = move |sent: u64, total: u64| {
+                    if let Some(pct) = (sent * 100).checked_div(total) {
+                        let mut p = percent;
+                        let v = Some(pct as u8);
+                        if *p.peek() != v {
+                            p.set(v);
+                        }
+                    }
+                };
+                let res = store
+                    .api()
+                    .upload_file_progress(&rid, &path, ct, bytes.to_vec(), &on_progress)
+                    .await;
+                percent.set(None);
+                if let Err(e) = res {
+                    store.set_error(upload_error(&name, big, e));
+                }
+            }
+            Err(e) => store.set_error(format!("Lettura {name}: {e}")),
+        }
+        uploading -= 1;
+    }
+}
+
+/// Menu col clic destro su un file o una cartella.
+#[derive(Clone, Debug, PartialEq)]
+struct FileMenu {
+    entry: FileEntry,
+    x: f64,
+    y: f64,
+}
+
 #[component]
 pub fn Files(room_id: String) -> Element {
     let store = use_context::<Store>();
     let mut prefix = use_signal(String::new);
     let mut new_folder = use_signal(String::new);
     let mut show_new_folder = use_signal(|| false);
-    let mut uploading = use_signal(|| 0usize);
+    let uploading = use_signal(|| 0usize);
     // Avanzamento del file in caricamento (percentuale).
-    let mut percent = use_signal(|| None::<u8>);
+    let percent = use_signal(|| None::<u8>);
     let mut confirm_delete = use_signal(|| None::<String>);
+    // Rinomina in corso: percorso della voce e nome nel campo.
+    let mut renaming = use_signal(|| None::<(String, String)>);
+    let mut rename_busy = use_signal(|| false);
+    let mut menu = use_signal(|| None::<FileMenu>);
+    let mut dragging = use_signal(|| false);
 
     let mut preview = use_signal(|| None::<FileEntry>);
 
@@ -176,42 +260,57 @@ pub fn Files(room_id: String) -> Element {
 
     let up_rid = room_id.clone();
     let on_upload = move |evt: FormEvent| {
-        let rid = up_rid.clone();
-        let files = evt.files();
+        let (rid, files, p) = (up_rid.clone(), evt.files(), prefix.peek().clone());
         spawn(async move {
-            for file in files {
-                uploading += 1;
-                let name = file.name();
-                let ct = file.content_type();
-                let path = format!("{}{}", prefix.peek(), name);
-                match file.read_bytes().await {
-                    Ok(bytes) => {
-                        let big = bytes.len() > crate::api::MULTIPART_THRESHOLD;
-                        let on_progress = move |sent: u64, total: u64| {
-                            if let Some(pct) = (sent * 100).checked_div(total) {
-                                let mut p = percent;
-                                let v = Some(pct as u8);
-                                if *p.peek() != v {
-                                    p.set(v);
-                                }
-                            }
-                        };
-                        let res = store
-                            .api()
-                            .upload_file_progress(&rid, &path, ct, bytes.to_vec(), &on_progress)
-                            .await;
-                        percent.set(None);
-                        if let Err(e) = res {
-                            store.set_error(upload_error(&name, big, e));
-                        }
-                    }
-                    Err(e) => store.set_error(format!("Lettura {name}: {e}")),
-                }
-                uploading -= 1;
-            }
+            upload_into(store, rid, p, files, uploading, percent).await;
             listing.restart();
         });
     };
+    // File trascinati sulla pagina: finiscono nella cartella aperta.
+    let drop_rid = room_id.clone();
+    let on_drop = move |evt: DragEvent| {
+        evt.prevent_default();
+        dragging.set(false);
+        let (rid, files, p) = (drop_rid.clone(), evt.files(), prefix.peek().clone());
+        if files.is_empty() {
+            return;
+        }
+        spawn(async move {
+            upload_into(store, rid, p, files, uploading, percent).await;
+            listing.restart();
+        });
+    };
+
+    let rn_rid = room_id.clone();
+    let do_rename = use_callback(move |entry: FileEntry| {
+        let Some((path, name)) = renaming.peek().clone() else {
+            return;
+        };
+        if path != entry.path {
+            return;
+        }
+        let name = name.trim().to_string();
+        if name_problem(&name).is_some() {
+            return;
+        }
+        let to = renamed_path(&entry, &name);
+        if to == entry.path {
+            renaming.set(None);
+            return;
+        }
+        let rid = rn_rid.clone();
+        rename_busy.set(true);
+        spawn(async move {
+            let ok = store
+                .report(store.api().rename_path(&rid, &entry.path, &to).await)
+                .is_some();
+            rename_busy.set(false);
+            if ok {
+                renaming.set(None);
+                listing.restart();
+            }
+        });
+    });
 
     let mk_rid = room_id.clone();
     let create_folder = move |evt: FormEvent| {
@@ -234,8 +333,52 @@ pub fn Files(room_id: String) -> Element {
         });
     };
 
+    let folder_label = crumbs
+        .last()
+        .map(|(s, _)| s.clone())
+        .unwrap_or_else(|| "Tutti i file".into());
+    let menu_rid = room_id.clone();
     rsx! {
-        div { class: "page",
+        div { class: if dragging() { "page files-page dragging" } else { "page files-page" },
+            ondragover: move |evt: DragEvent| {
+                evt.prevent_default();
+                if !dragging() {
+                    dragging.set(true);
+                }
+            },
+            ondragleave: move |evt: DragEvent| {
+                // Si esce davvero solo lasciando la pagina, non passando su un figlio.
+                let p = evt.client_coordinates();
+                if p.x <= 0.0 || p.y <= 0.0 {
+                    dragging.set(false);
+                }
+            },
+            ondrop: on_drop,
+            if dragging() {
+                div { class: "drop-overlay", onmouseleave: move |_| dragging.set(false),
+                    Icon { name: "upload" }
+                    strong { "Rilascia per caricare" }
+                    span { "I file finiscono in «{folder_label}»" }
+                }
+            }
+            if let Some(m) = menu() {
+                FileContextMenu {
+                    room_id: menu_rid.clone(),
+                    menu: m,
+                    on_close: move |_| menu.set(None),
+                    on_open: move |f: FileEntry| {
+                        if f.is_dir { prefix.set(f.path.clone()) } else { preview.set(Some(f)) }
+                    },
+                    on_rename: move |f: FileEntry| {
+                        confirm_delete.set(None);
+                        renaming.set(Some((f.path.clone(), f.name.clone())));
+                    },
+                    on_delete: move |f: FileEntry| {
+                        renaming.set(None);
+                        confirm_delete.set(Some(f.path.clone()));
+                    },
+                }
+            }
             if let Some(f) = preview() {
                 FilePreview { room_id: room_id.clone(), entry: f, on_close: move |_| preview.set(None) }
             }
@@ -302,8 +445,31 @@ pub fn Files(room_id: String) -> Element {
                             tbody {
                                 for f in l.entries.clone() {
                                     tr { key: "{f.path}",
+                                        oncontextmenu: {
+                                            let f = f.clone();
+                                            move |e: MouseEvent| {
+                                                e.prevent_default();
+                                                let p = e.client_coordinates();
+                                                menu.set(Some(FileMenu { entry: f.clone(), x: p.x, y: p.y }));
+                                            }
+                                        },
                                         td {
-                                            if f.is_dir {
+                                            if renaming().as_ref().is_some_and(|(p, _)| *p == f.path) {
+                                                RenameField {
+                                                    entry: f.clone(),
+                                                    value: renaming().map(|(_, n)| n).unwrap_or_default(),
+                                                    busy: rename_busy(),
+                                                    oninput: move |v: String| {
+                                                        let cur = renaming.peek().clone();
+                                                        if let Some((p, _)) = cur { renaming.set(Some((p, v))); }
+                                                    },
+                                                    onsubmit: {
+                                                        let f = f.clone();
+                                                        move |_| do_rename.call(f.clone())
+                                                    },
+                                                    oncancel: move |_| renaming.set(None),
+                                                }
+                                            } else if f.is_dir {
                                                 button { class: "file-name", onclick: { let p = f.path.clone(); move |_| prefix.set(p.clone()) },
                                                     span { class: "file-icon k-folder", Icon { name: "folder" } }
                                                     span { class: "truncate", "{f.name}" }
@@ -334,7 +500,16 @@ pub fn Files(room_id: String) -> Element {
                                                         "Elimina"
                                                     }
                                                 }
-                                            } else {
+                                            } else if renaming().as_ref().is_none_or(|(p, _)| *p != f.path) {
+                                                if renamable(&f.path) {
+                                                    button { class: "icon-btn ghost sm", title: "Rinomina",
+                                                        onclick: {
+                                                            let f = f.clone();
+                                                            move |_| renaming.set(Some((f.path.clone(), f.name.clone())))
+                                                        },
+                                                        Icon { name: "pencil" }
+                                                    }
+                                                }
                                                 button { class: "icon-btn ghost sm danger-hover", title: "Elimina",
                                                     onclick: { let p = f.path.clone(); move |_| confirm_delete.set(Some(p.clone())) },
                                                     Icon { name: "trash" }
@@ -347,6 +522,128 @@ pub fn Files(room_id: String) -> Element {
                         }
                     }
                 },
+            }
+        }
+    }
+}
+
+/// Campo per il nuovo nome: Invio salva, Esc annulla. Per i file il nome (senza
+/// l'estensione) è già selezionato, come in un file manager.
+#[component]
+fn RenameField(
+    entry: FileEntry,
+    value: String,
+    busy: bool,
+    oninput: EventHandler<String>,
+    onsubmit: EventHandler<()>,
+    oncancel: EventHandler<()>,
+) -> Element {
+    let problem = name_problem(&value);
+    let stem = if entry.is_dir {
+        entry.name.chars().count()
+    } else {
+        entry
+            .name
+            .rsplit_once('.')
+            .filter(|(s, _)| !s.is_empty())
+            .map_or(entry.name.chars().count(), |(s, _)| s.chars().count())
+    };
+    let id = format!("rename-{}", entry.path.len());
+    let icon = if entry.is_dir { "folder" } else { "file" };
+    rsx! {
+        form { class: "rename-form",
+            onsubmit: move |e: FormEvent| { e.prevent_default(); onsubmit.call(()); },
+            div { class: "input-icon grow",
+                Icon { name: icon }
+                input { id: "{id}", class: "input", value: "{value}", disabled: busy,
+                    "aria-label": "Nuovo nome di {entry.name}",
+                    "aria-invalid": problem.is_some(),
+                    onmounted: {
+                        let id = id.clone();
+                        move |_| {
+                            document::eval(&format!(
+                                "const i = document.getElementById({id:?}); if (i) {{ i.focus(); i.setSelectionRange(0, {stem}); }}"
+                            ));
+                        }
+                    },
+                    oninput: move |e| oninput.call(e.value()),
+                    onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { e.prevent_default(); oncancel.call(()) },
+                }
+            }
+            button { r#type: "button", class: "btn ghost sm", disabled: busy, onclick: move |_| oncancel.call(()), "Annulla" }
+            button { r#type: "submit", class: "btn primary sm", disabled: busy || problem.is_some(),
+                if busy { Icon { name: "loader", class: "spin" } } "Rinomina"
+            }
+            if let Some(p) = problem {
+                span { class: "field-error", "{p}" }
+            }
+        }
+    }
+}
+
+/// Menu contestuale di un file o di una cartella (clic destro su una riga).
+#[component]
+fn FileContextMenu(
+    room_id: String,
+    menu: FileMenu,
+    on_close: EventHandler<()>,
+    on_open: EventHandler<FileEntry>,
+    on_rename: EventHandler<FileEntry>,
+    on_delete: EventHandler<FileEntry>,
+) -> Element {
+    let store = use_context::<Store>();
+    let f = menu.entry.clone();
+    let style = format!(
+        "left: min({}px, calc(100vw - 15rem)); top: max(.5rem, min({}px, calc(100vh - 14rem)));",
+        menu.x, menu.y
+    );
+    let (f1, f2, f3) = (f.clone(), f.clone(), f.clone());
+    let open_icon = if f.is_dir { "folder" } else { "eye" };
+    let (rid, path) = (room_id.clone(), f.path.clone());
+    rsx! {
+        div { class: "menu-backdrop",
+            onclick: move |_| on_close.call(()),
+            oncontextmenu: move |e| { e.prevent_default(); on_close.call(()); },
+        }
+        div { class: "context-menu", role: "menu", style: "{style}",
+            onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { on_close.call(()) },
+            div { class: "context-menu-head",
+                span { class: "list-meta",
+                    strong { class: "truncate", "{f.name}" }
+                    span { if f.is_dir { "Cartella" } else { "{human_size(f.size)}" } }
+                }
+            }
+            button { r#type: "button", class: "menu-item", role: "menuitem",
+                onmounted: move |e| async move { let _ = e.set_focus(true).await; },
+                onclick: move |_| { on_close.call(()); on_open.call(f1.clone()); },
+                Icon { name: open_icon }
+                if f.is_dir { "Apri" } else { "Anteprima" }
+            }
+            if !f.is_dir {
+                button { r#type: "button", class: "menu-item", role: "menuitem",
+                    onclick: move |_| {
+                        on_close.call(());
+                        let (rid, path) = (rid.clone(), path.clone());
+                        // Il menu si smonta chiudendosi: il task non deve dipendere da lui.
+                        dioxus::core::spawn_forever(async move {
+                            if let Some(u) = store.report(store.api().download_url(&rid, &path, false).await) {
+                                open_url(&u);
+                            }
+                        });
+                    },
+                    Icon { name: "download" } "Scarica"
+                }
+            }
+            if renamable(&f.path) {
+                button { r#type: "button", class: "menu-item", role: "menuitem",
+                    onclick: move |_| { on_close.call(()); on_rename.call(f2.clone()); },
+                    Icon { name: "pencil" } "Rinomina"
+                }
+            }
+            div { class: "menu-sep" }
+            button { r#type: "button", class: "menu-item danger", role: "menuitem",
+                onclick: move |_| { on_close.call(()); on_delete.call(f3.clone()); },
+                Icon { name: "trash" } "Elimina"
             }
         }
     }
@@ -489,5 +786,42 @@ pub(crate) fn upload_error(name: &str, resumable: bool, e: anyhow::Error) -> Str
         )
     } else {
         format!("Caricamento di {name} non riuscito: {e}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, is_dir: bool) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            name: path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .into(),
+            is_dir,
+            size: 0,
+            last_modified: None,
+        }
+    }
+
+    #[test]
+    fn rinomina() {
+        assert_eq!(renamed_path(&entry("a/b.txt", false), "c.txt"), "a/c.txt");
+        assert_eq!(renamed_path(&entry("b.txt", false), "c.txt"), "c.txt");
+        assert_eq!(
+            renamed_path(&entry("a/foto/", true), "immagini"),
+            "a/immagini/"
+        );
+        assert!(name_problem("x/y").is_some());
+        assert!(name_problem(".env").is_some());
+        assert!(name_problem("  ").is_some());
+        assert!(name_problem("nuovo nome.pdf").is_none());
+        assert!(!renamable("__chat/x.png"));
+        assert!(!renamable("__chat/"));
+        assert!(renamable("docs/__chat.txt"));
     }
 }

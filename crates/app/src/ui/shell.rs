@@ -6,7 +6,7 @@ use crate::{
     ui::{
         EmptyState,
         admin::AdminPanel,
-        call::{CallDock, CallPill, IncomingCallBanner},
+        call::{CallDock, CallNoticeToast, CallPill, IncomingCallBanner},
         icons::{Avatar, Icon},
         room::RoomView,
         settings::SettingsPage,
@@ -26,6 +26,7 @@ pub fn Shell() -> Element {
     // Scorciatoie da tastiera della chiamata, attive in tutta l'app.
     use_hook(move || {
         spawn(crate::ui::call::listen_shortcuts(store));
+        spawn(crate::ui::call::listen_tile_menu(store));
     });
     use_effect(move || {
         crate::ui::call::sync_in_call_flag(store.call.read().room_id.is_some());
@@ -266,6 +267,7 @@ pub fn Shell() -> Element {
                 }
             }
             IncomingCallBanner {}
+            CallNoticeToast {}
             crate::ui::chat::ImageViewer {}
             crate::ui::user::UserMenu {}
             crate::ui::user::ProfileDialog {}

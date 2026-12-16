@@ -178,7 +178,7 @@ pub async fn link_preview(
 async fn fetch(url: &Url) -> anyhow::Result<Option<LinkPreview>> {
     let mut res = client()
         .get(url.clone())
-        .header("Accept", "text/html,application/xhtml+xml")
+        .header("Accept", "text/html,application/xhtml+xml,image/*;q=0.9")
         .header("Accept-Language", "it,en;q=0.8")
         .send()
         .await?
@@ -187,12 +187,17 @@ async fn fetch(url: &Url) -> anyhow::Result<Option<LinkPreview>> {
     if !allowed(&final_url) {
         return Ok(None);
     }
-    let html_type = res
+    let content_type = res
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("html"));
-    if !html_type {
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // Link diretto a un'immagine: il corpo non serve, la mostra il client.
+    if let Some(p) = image_preview(&content_type, &final_url) {
+        return Ok(Some(p));
+    }
+    if !content_type.contains("html") {
         return Ok(None);
     }
     let mut body = Vec::new();
@@ -208,6 +213,39 @@ async fn fetch(url: &Url) -> anyhow::Result<Option<LinkPreview>> {
     }
     let html = String::from_utf8_lossy(&body);
     Ok(parse(&html, &final_url))
+}
+
+/// Formati che i browser (e le webview dell'app) sanno mostrare in un `<img>`. Niente SVG:
+/// può contenere script e riferimenti esterni.
+const IMAGE_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/bmp",
+];
+
+/// Anteprima di un link che è direttamente un'immagine (dal `Content-Type` della risposta).
+fn image_preview(content_type: &str, url: &Url) -> Option<LinkPreview> {
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    if !IMAGE_TYPES.contains(&mime) {
+        return None;
+    }
+    let name = url
+        .path_segments()
+        .and_then(|mut s| s.next_back().map(str::to_string))
+        .filter(|n| !n.is_empty());
+    Some(LinkPreview {
+        url: url.to_string(),
+        site_name: url
+            .host_str()
+            .map(|h| h.trim_start_matches("www.").to_string()),
+        title: name.map(|n| clip(&n)),
+        description: None,
+        image: Some(url.to_string()),
+        is_image: true,
+    })
 }
 
 /// Estrae titolo, descrizione, immagine e nome del sito dai tag `<meta>` e da `<title>`.
@@ -268,6 +306,7 @@ fn parse(html: &str, base: &Url) -> Option<LinkPreview> {
         title: title.map(|s| clip(&s)),
         description: description.map(|s| clip(&s)),
         image,
+        is_image: false,
     })
 }
 
@@ -400,6 +439,27 @@ mod tests {
         for ip in ["1.1.1.1", "93.184.216.34", "2606:4700::1111"] {
             assert!(is_public(ip.parse().unwrap()), "{ip} è pubblico");
         }
+    }
+
+    #[test]
+    fn link_a_immagini() {
+        let u = Url::parse("https://example.org/foto/gatto.jpg?x=1").unwrap();
+        let p = image_preview("image/jpeg", &u).unwrap();
+        assert!(p.is_image);
+        assert_eq!(
+            p.image.as_deref(),
+            Some("https://example.org/foto/gatto.jpg?x=1")
+        );
+        assert_eq!(p.title.as_deref(), Some("gatto.jpg"));
+        assert!(
+            image_preview(
+                "IMAGE/PNG; charset=binary".to_ascii_lowercase().as_str(),
+                &u
+            )
+            .is_some()
+        );
+        assert!(image_preview("image/svg+xml", &u).is_none());
+        assert!(image_preview("text/html; charset=utf-8", &u).is_none());
     }
 
     #[test]

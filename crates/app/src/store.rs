@@ -84,6 +84,8 @@ pub struct Store {
     pub call: Signal<CallSession>,
     /// Richiesta di aprire la scheda «Chiamata» della stanza selezionata.
     pub call_focus: Signal<bool>,
+    /// La vista della chiamata in corso è aperta (gli avvisi si mostrano lì dentro).
+    pub call_view: Signal<bool>,
     /// Messaggi diretti e menzioni non letti per stanza (badge nella barra laterale).
     pub unread: Signal<HashMap<String, u32>>,
     /// Chiamata in arrivo (banner globale con suoneria), vedi `notify`.
@@ -138,6 +140,7 @@ impl Store {
             error: Signal::new(None),
             call: Signal::new(CallSession::default()),
             call_focus: Signal::new(false),
+            call_view: Signal::new(false),
             incoming: Signal::new(None),
             verification: Signal::new(None),
             unread: Signal::new(HashMap::new()),

@@ -6,6 +6,25 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Stato attuale (aggiornato 2026-12-16)
 
+- **2026-12-16: 11 punti di `TODO.md`** (rumore, menu in chiamata, Effetti, avvisi,
+  incolla immagini, tema chiaro, «Chiama», trascina e rinomina file, immagini da URL).
+  Verificato con Chrome headless (puppeteer-core, `admin` + `admtest` in «E2E nuove
+  funzioni», build web di sviluppo, backend `:8090`), 15/15 chat/file e 26/26 chiamata:
+  rimozione del rumore scelta in Impostazioni e attiva in chiamata (AudioContext del filtro
+  `running`, nessun errore), RNNoise e GTCRN caricati con audio in uscita dal microfono
+  finto; clic destro su riquadro e pannello Persone → menu con volume (0,4 sull'`<audio>`),
+  silenzia per me, «Silenzia per tutti», profilo, «Già in chiamata con te» al posto di
+  «Chiama»; «Effetti» solo a camera accesa; avviso «ha lasciato» fuori dalla vista della
+  chiamata, clic che riporta lì; chiamata chiara col tema chiaro (`rgb(238,240,243)`), scura
+  col tema scuro; immagine incollata caricata come «Incollata AAAA-MM-GG hh.mm.ss.png»;
+  trascina sulla pagina File; rinomina da menu e da matita (nome senza estensione
+  selezionato, «/» rifiutato, Esc); link a PNG di Wikimedia mostrato come immagine che si
+  apre nel visualizzatore. Clippy 0 warning su server, nativo, desktop e wasm; test server
+  30 e app 35 verdi. **Non provati**: qualità reale della rimozione del rumore con una voce
+  vera e CPU di GTCRN; incolla su WebKitGTK, WebView2 e Android; rinomina di cartelle con
+  molti file (solo test unitari dei percorsi); desktop Linux nativo (lì la rimozione del
+  rumore non c'è, vedi decisioni).
+
 - **2026-12-16: chiamate sul desktop Windows, errore `getUserMedia`**. Aggiunto
   `--unsafely-treat-insecure-origin-as-secure=http://dioxus.index.html` agli argomenti di
   WebView2 (`desktop_config` in `main.rs`, vedi insidie). Solo compilato (clippy 0 warning
@@ -355,6 +374,27 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+
+- **2026-12-16 — Rimozione del rumore: RNNoise e GTCRN in AudioWorklet**
+  (`assets/noise.js`, `vendor/noise`, npm `@sapphi-red/web-noise-suppressor` 0.4.2, MIT).
+  Opzionale (`noiseFilter`: `off`/`rnnoise`/`gtcrn`), separata dalla riduzione WebRTC del
+  browser, che resta. Applicata con `LocalAudioTrack.setProcessor` dopo
+  `setAudioContext(faxNoise.context())` (AudioContext 48 kHz proprio: senza `webAudioMix`
+  LiveKit non ne mette uno e `setProcessor` audio lo pretende). Valutati anche DeepFilterNet3
+  (migliore ma modello da CDN e più pesante) e Speex (peggiore). Sul desktop Linux nativo
+  il microfono lo cattura l'ADM di libwebrtc, senza un punto dove inserire un filtro: si
+  potrebbe con `NativeAudioSource` + cattura propria (cpal) + crate `nnnoiseless`.
+- **2026-12-16 — Rinomina file: `POST /rooms/{id}/files/rename` `{from, to}`** (copia +
+  cancella in S3, con le anteprime `.thumbs/`; cartelle con tutto il contenuto). Rifiutata
+  dentro `__chat/` (i messaggi puntano ai percorsi) e verso nomi che iniziano con `.` o
+  già esistenti. Il client manda sempre un nome nella stessa cartella.
+- **2026-12-16 — Link a immagini**: l'anteprima dei link (`preview.rs`) riconosce dal
+  `Content-Type` PNG/JPEG/GIF/WebP/AVIF/BMP (no SVG) e risponde `is_image: true`; il client
+  mostra l'immagine (caricata dal browser con `no-referrer`, come le `og:image`).
+- **2026-12-16 — Menu contestuale unico per gli utenti**: in chiamata `UserMenu` aggiunge
+  `CallUserControls` (volume, silenzia per me, «Silenzia per tutti»). I riquadri di
+  `call.js` lo aprono con `window.__faxTileMenu` (canale `listen_tile_menu`), il pannello
+  Persone con `open_menu`.
 
 - **2026-12-11 — Android: CA di sistema dai file, non `rustls-platform-verifier`**.
   reqwest 0.13 (anche quello di matrix-sdk) verifica col verificatore di piattaforma, che su
@@ -800,6 +840,12 @@ le date sono assolute (AAAA-MM-GG).
   dal tema dell'Activity.
 
 ## Lezioni apprese / insidie
+- **2026-12-16 — Un menu che si chiude smonta i suoi task**: azioni che chiudono il menu e
+  poi lavorano in asincrono (es. «Scarica» nel menu dei file) vanno in `spawn_forever`.
+- **2026-12-16 — `chrono::Local::now()` non va usato su wasm** (niente orologio senza la
+  feature `wasmbind`): l'ora locale dei nomi delle immagini incollate la dà la pagina.
+- **2026-12-16 — E2E: i permessi di moderazione arrivano dopo l'apertura del menu**
+  (membri caricati in asincrono): aspettare la voce «Silenzia per tutti».
 - **2026-12-16 — Windows: la pagina non è un contesto sicuro**. dioxus-desktop 0.7 su
   Windows carica `http://dioxus.index.html/` (non https, non `localhost`): Chromium toglie
   `navigator.mediaDevices` e `getUserMedia` fallisce. Soluzione: flag di Chromium
@@ -1087,6 +1133,9 @@ le date sono assolute (AAAA-MM-GG).
   perché termina la shell. Usare `kill $(pgrep -x fax-server)`.
 
 ## Da fare
+- [ ] Provare la rimozione del rumore con una voce vera (RNNoise/GTCRN) e misurare la CPU
+      di GTCRN; portarla sul desktop Linux nativo (vedi decisioni 2026-12-16).
+- [ ] Provare l'incolla di immagini su desktop Linux (WebKitGTK), Windows e Android.
 - [ ] Provare la qualità HD in una chiamata vera (2026-12-11): nitidezza a 1080p, CPU con
       effetti webcam a 1080p, rampa della banda, ripubblicazione dello schermo al volo;
       sul desktop Linux nativo anche camera a 1080p (V4L2) e schermo 4K ridotto.
@@ -1107,7 +1156,7 @@ le date sono assolute (AAAA-MM-GG).
 - [ ] Chiave KLIPY in produzione (`KLIPY_API_KEY` in `prod.env`, da partner.klipy.com; in
   «Testing» max 100 richieste/ora, poi chiedere l'accesso Production) e prova di una GIF vera.
 - [ ] Facoltativo: chiamare `POST /api/v1/{key}/gifs/share/{slug}` all'invio (personalizzazione KLIPY).
-- [ ] Foto delle stanze; reazioni e anteprime anche in bacheca; incolla immagini nel composer.
+- [ ] Foto delle stanze; reazioni e anteprime anche in bacheca (incolla immagini nel composer fatto 2026-12-16).
 - [ ] La cronologia della chat filtra per tipo (`m.room.message`, `m.reaction`): nelle stanze
       cifrate gli eventi sono `m.room.encrypted` e la cronologia caricata resta vuota (da
       verificare, è precedente a questa sessione).

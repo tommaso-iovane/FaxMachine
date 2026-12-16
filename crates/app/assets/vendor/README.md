@@ -11,3 +11,7 @@ con la versione nel nome e cambiare il percorso in `LIVEKIT_JS` (`src/main.rs`).
 
 La cartella `mediapipe/` serve agli effetti della webcam (`assets/effects.js`) e si scarica
 solo quando l'utente attiva uno sfondo sfocato o un'immagine.
+| `noise/{rnnoise,gtcrn}-worklet.js`, `noise/{rnnoise,rnnoise_simd,gtcrn}.wasm` | npm `@sapphi-red/web-noise-suppressor@0.4.2` (`dist/`; sha512 `1JXsxjW3nJpLo4Kndk2IupmSlEFNOC2qvUPKt/U4F65UFoERoBAMJF3RKinmTC2jyCfeHQWkVBO3VZDTfPWDPg==`), tolta la riga `sourceMappingURL` | MIT (`noise/LICENSE`; RNNoise BSD-3, GTCRN MIT, licenze in testa ai worklet) |
+
+La cartella `noise/` serve alla «Rimozione del rumore di fondo» delle chiamate
+(`assets/noise.js`) e si scarica solo quando l'utente la attiva.

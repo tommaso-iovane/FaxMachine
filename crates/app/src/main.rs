@@ -36,6 +36,10 @@ const CALL_CSS: Asset = asset!("/assets/call.css");
 const CALL_JS: Asset = asset!("/assets/call.js");
 const SOUNDS_JS: Asset = asset!("/assets/sounds.js");
 const EFFECTS_JS: Asset = asset!("/assets/effects.js");
+const NOISE_JS: Asset = asset!("/assets/noise.js");
+// Rimozione del rumore (RNNoise/GTCRN in AudioWorklet): cartella copiata così com'è e
+// caricata da noise.js solo quando l'utente la attiva (~0,6 MB).
+const NOISE: Asset = asset!("/assets/vendor/noise", AssetOptions::folder());
 // Segmentazione per gli effetti della webcam (MediaPipe): cartella copiata così com'è e
 // caricata da effects.js solo quando si attiva un effetto (~9 MB di wasm).
 const MEDIAPIPE: Asset = asset!("/assets/vendor/mediapipe", AssetOptions::folder());
@@ -161,10 +165,11 @@ fn App() -> Element {
     });
 
     let lk_init = format!(
-        "window.FAX_LIVEKIT_SRC = {:?}; window.FAX_MEDIAPIPE_BASE = {:?}; window.FAX_SOUNDBOARD_BASE = {:?};",
+        "window.FAX_LIVEKIT_SRC = {:?}; window.FAX_MEDIAPIPE_BASE = {:?}; window.FAX_SOUNDBOARD_BASE = {:?}; window.FAX_NOISE_BASE = {:?};",
         LIVEKIT_JS.to_string(),
         MEDIAPIPE.to_string(),
-        SOUNDBOARD.to_string()
+        SOUNDBOARD.to_string(),
+        NOISE.to_string()
     );
     rsx! {
         if HEAD_IN_RSX {
@@ -182,6 +187,7 @@ fn App() -> Element {
         document::Script { src: CALL_JS }
         document::Script { src: SOUNDS_JS }
         document::Script { src: EFFECTS_JS }
+        document::Script { src: NOISE_JS }
         document::Meta { name: "viewport", content: "width=device-width, initial-scale=1, viewport-fit=cover" }
         div { class: if cfg!(feature = "desktop") { "app-root framed" } else { "app-root" },
             {titlebar()}
