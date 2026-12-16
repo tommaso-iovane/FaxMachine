@@ -27,3 +27,15 @@ depends = [
   "gstreamer1.0-plugins-good",
   "gstreamer1.0-plugins-base",
 ]
+
+# Permessi per le chiamate. Su Android finiscono nel manifest: la WebView (wry) li chiede a
+# runtime quando la pagina chiama `getUserMedia`, ma Android li nega senza chiedere se il
+# manifest non li dichiara. Su iOS/macOS diventano le descrizioni del dialogo di sistema.
+[permissions]
+camera = { description = "Fax Machine usa la fotocamera nelle videochiamate." }
+microphone = { description = "Fax Machine usa il microfono nelle chiamate." }
+
+# wry chiede MODIFY_AUDIO_SETTINGS insieme a RECORD_AUDIO: se manca nel manifest Android
+# lo nega e wry rifiuta l'intera richiesta (microfono compreso).
+[android.permissions]
+"android.permission.MODIFY_AUDIO_SETTINGS" = { description = "Instradare l'audio delle chiamate." }

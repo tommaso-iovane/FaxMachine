@@ -16,6 +16,9 @@ mod ui;
 mod verify;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod webview;
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+#[path = "webview_windows.rs"]
+mod webview;
 
 use dioxus::prelude::*;
 
@@ -97,10 +100,23 @@ fn desktop_config() -> dioxus::desktop::Config {
         r#"<link rel="stylesheet" href="{MAIN_CSS}"><link rel="stylesheet" href="{CALL_CSS}"><script>{}</script>"#,
         include_str!("../assets/theme.js")
     );
-    Config::new()
+    let config = Config::new()
         .with_window(window)
         .with_icon(window_icon())
-        .with_custom_head(head)
+        .with_custom_head(head);
+
+    // Su Windows Dioxus serve la pagina da `http://dioxus.index.html/` (WebView2 non
+    // accetta schemi propri), che per Chromium non è un contesto sicuro: senza questo
+    // flag `navigator.mediaDevices` non esiste e le chiamate falliscono su `getUserMedia`.
+    // Questi argomenti sostituiscono quelli predefiniti di wry, quindi vanno ripetuti.
+    #[cfg(target_os = "windows")]
+    let config = config.with_windows_browser_args(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+         --autoplay-policy=no-user-gesture-required \
+         --unsafely-treat-insecure-origin-as-secure=http://dioxus.index.html",
+    );
+
+    config
 }
 
 /// Icona della finestra (barra delle applicazioni, Alt+Tab): RGBA grezzo 256×256 generato
@@ -119,7 +135,7 @@ const HEAD_IN_RSX: bool = !cfg!(any(feature = "web", feature = "desktop"));
 fn App() -> Element {
     let store = use_context_provider(store::Store::new);
 
-    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    #[cfg(all(feature = "desktop", any(target_os = "linux", target_os = "windows")))]
     use_hook(webview::enable_media);
 
     #[cfg(all(debug_assertions, feature = "desktop"))]

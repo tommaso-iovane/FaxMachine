@@ -29,6 +29,26 @@ pub struct AppState {
 
 pub type SharedState = Arc<AppState>;
 
+/// Ripete `op` finché riesce, con attesa crescente (1 s, 2 s, 4 s… fino a 30 s).
+async fn retry<T, E, F, Fut>(what: &str, mut op: F) -> T
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let mut wait = std::time::Duration::from_secs(1);
+    loop {
+        match op().await {
+            Ok(v) => return v,
+            Err(e) => {
+                tracing::warn!("{what} fallito: {e}; riprovo tra {} s", wait.as_secs());
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(std::time::Duration::from_secs(30));
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -37,10 +57,13 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg = Config::from_env()?;
     let hs = Homeserver::new(&cfg);
-    hs.bot_login().await?;
+    // All'avvio della macchina Continuwuity e RustFS possono non essere ancora pronti:
+    // si riprova invece di uscire, perché Docker non riavvia un container che muore nei
+    // primi 10 secondi (la policy `restart` vale solo dopo un avvio riuscito).
+    retry("login dell'account di servizio", || hs.bot_login()).await;
     tracing::info!("account di servizio {} autenticato", hs.bot_user_id);
     let storage = Storage::new(&cfg);
-    storage.ensure_bucket().await?;
+    retry("preparazione del bucket S3", || storage.ensure_bucket()).await;
 
     let bind = cfg.bind_addr.clone();
     let state: SharedState = Arc::new(AppState { cfg, hs, storage });

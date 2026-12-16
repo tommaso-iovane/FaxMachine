@@ -1024,13 +1024,16 @@ html.dark {
 .drop-overlay span { font-size: .8125rem; color: var(--muted); }
 
 /* Chat: barra delle azioni al passaggio del mouse e reazioni */
-.msg { position: relative; }
+/* `.msg-line` occupa tutta la riga: la barra si ancora al suo bordo destro e non esce mai
+   dalla pagina, qualunque sia la larghezza del messaggio. Lo sfondo in hover arriva fino ai
+   bordi di `.messages` con un'ombra orizzontale (non crea scorrimento). */
+.msg-line { --line-hover: color-mix(in srgb, var(--text-strong) 5%, transparent); position: relative; display: flex; flex-direction: column; }
+.msg-line:hover, .msg-line:focus-within { background: var(--line-hover); box-shadow: -1.25rem 0 0 var(--line-hover), 1.25rem 0 0 var(--line-hover); }
 .msg-actions {
-  position: absolute; top: -1.1rem; right: -.25rem; z-index: 3; display: none; gap: 1px; padding: 2px;
+  position: absolute; top: -1.1rem; right: .5rem; z-index: 3; display: none; gap: 1px; padding: 2px;
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);
 }
-.msg.mine .msg-actions { right: auto; left: -.25rem; }
-.msg:hover .msg-actions, .msg:focus-within .msg-actions { display: flex; }
+.msg-line:hover .msg-actions, .msg-line:focus-within .msg-actions { display: flex; }
 .msg-action { display: grid; place-items: center; width: 1.875rem; height: 1.75rem; border-radius: var(--radius-sm); color: var(--muted); font-size: 1rem; line-height: 1; }
 .msg-action:hover { background: var(--surface-3); color: var(--text-strong); }
 .msg-action .icon { width: 1.05rem; height: 1.05rem; }
@@ -1067,7 +1070,7 @@ button.reply-quote:hover { background: var(--surface-3); color: var(--text); }
 .reaction-count { font-weight: 600; font-variant-numeric: tabular-nums; }
 .reaction.add { color: var(--muted); padding: 0 .4rem; opacity: 0; }
 .reaction.add .icon { width: .95rem; height: .95rem; }
-.msg:hover .reaction.add, .reaction.add:focus-visible { opacity: 1; }
+.msg-line:hover .reaction.add, .reaction.add:focus-visible { opacity: 1; }
 @media (hover: none) { .reaction.add { opacity: 1; } }
 .bubble.jumbo { background: transparent !important; box-shadow: none !important; padding: 0 .125rem; font-size: 2.5rem; line-height: 1.2; }
 .msg.mine .bubble.jumbo { color: inherit; }

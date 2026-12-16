@@ -4,7 +4,29 @@ Diario delle decisioni, dello stato e delle lezioni apprese. Va **aggiornato a f
 sessione di lavoro** (vedi `AGENTS.md`). Le voci più recenti vanno in cima a ogni sezione;
 le date sono assolute (AAAA-MM-GG).
 
-## Stato attuale (aggiornato 2026-12-11)
+## Stato attuale (aggiornato 2026-12-16)
+
+- **2026-12-16: chiamate sul desktop Windows, errore `getUserMedia`**. Aggiunto
+  `--unsafely-treat-insecure-origin-as-secure=http://dioxus.index.html` agli argomenti di
+  WebView2 (`desktop_config` in `main.rs`, vedi insidie). Solo compilato (clippy 0 warning
+  su `x86_64-pc-windows-gnu` e Linux desktop); **non provato** su Windows. Il permesso di
+  microfono/camera è concesso in automatico (`webview_windows.rs`, gestore di
+  `PermissionRequested` con `webview2-com` =0.38.2, la versione di wry): microfono, camera,
+  notifiche, autoplay.
+
+- **2026-12-16: Android non chiedeva microfono/camera**. Il manifest generato da dx aveva
+  solo `INTERNET`. Aggiunti in `Dioxus.toml` `[permissions]` camera/microphone e
+  `[android.permissions]` `MODIFY_AUDIO_SETTINGS` (vedi insidie). Verificato che il manifest della
+  build di debug (`dx build --platform android`) contiene CAMERA, RECORD_AUDIO e
+  MODIFY_AUDIO_SETTINGS; **non provato** su un telefono.
+
+- **2026-12-14: backend che riparte da solo dopo il riavvio della VPS**. All'avvio
+  `fax-server` riprova login del bot e bucket S3 (attesa 1→30 s, `retry` in `main.rs`)
+  invece di uscire. Deployato (`scripts/deploy.sh server`, ok). Provato in locale con
+  homeserver irraggiungibile (riprova senza uscire); **non provato** un vero riavvio della
+  VPS. Chat: riga `.msg-line` a tutta larghezza con sfondo in hover; la barra
+  Rispondi/reazioni si ancora al bordo destro della riga e non esce più dalla pagina
+  (verificato con Chrome headless a 1280 px; web **non** ancora deployato).
 
 - **2026-12-11: 7 punti di `TODO.md`** (ricerca, menu su mobile, camera verticale, login
   Android, schermo intero, soundboard, workflow di release). Verificato con Chrome headless
@@ -778,6 +800,17 @@ le date sono assolute (AAAA-MM-GG).
   dal tema dell'Activity.
 
 ## Lezioni apprese / insidie
+- **2026-12-16 — Windows: la pagina non è un contesto sicuro**. dioxus-desktop 0.7 su
+  Windows carica `http://dioxus.index.html/` (non https, non `localhost`): Chromium toglie
+  `navigator.mediaDevices` e `getUserMedia` fallisce. Soluzione: flag di Chromium
+  `--unsafely-treat-insecure-origin-as-secure` con `Config::with_windows_browser_args`.
+  Quegli argomenti **sostituiscono** i predefiniti di wry (`--disable-features=msWebOOUI,…`),
+  che vanno quindi ripetuti.
+- **2026-12-16 — Android: permessi media nel manifest**. wry (`RustWebChromeClient`)
+  chiede già a runtime CAMERA e RECORD_AUDIO+MODIFY_AUDIO_SETTINGS quando la pagina chiama
+  `getUserMedia`, ma Android nega senza dialogo i permessi non dichiarati nel manifest, e
+  wry rifiuta tutto se anche uno solo è negato. dx 0.7 li scrive nel manifest da
+  `[permissions]` e `[android.permissions]` di `Dioxus.toml`.
 - **2026-12-11 — Release Linux senza pacchetti**: `webrtc-sys` 0.3.55 (livekit) scarica una
   libwebrtc con libc++ «hermetic» e il suo build.rs va in panic se `clang++` è < 21
   (ubuntu-22.04 ha clang 14, la 24.04 clang 18). Nel workflow si installa clang 21 da

@@ -11,7 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 web = ["dioxus/web"]
-desktop = ["dioxus/desktop", "dep:webkit2gtk", "dep:livekit", "dep:v4l", "dep:zune-jpeg", "dep:jpeg-encoder", "dep:tract-tflite", "tokio/rt-multi-thread", "tokio/time", "tokio/macros"]
+desktop = ["dioxus/desktop", "dep:webkit2gtk", "dep:webview2-com", "dep:livekit", "dep:v4l", "dep:zune-jpeg", "dep:jpeg-encoder", "dep:tract-tflite", "tokio/rt-multi-thread", "tokio/time", "tokio/macros"]
 mobile = ["dioxus/mobile"]
 
 [dependencies]
@@ -58,6 +58,11 @@ jpeg-encoder = { version = "0.7", features = ["simd"], optional = true }
 # Effetti della webcam nelle chiamate native: il modello di segmentazione di MediaPipe
 # (`assets/vendor/mediapipe/selfie_segmenter.tflite`) eseguito in Rust.
 tract-tflite = { version = "0.23", optional = true }
+
+# Webview del desktop Windows (WebView2): serve per concedere i permessi media senza la
+# finestra di richiesta. Versione uguale a quella usata da wry.
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = { version = "=0.38.2", optional = true }
 
 # Cartella dei dati su desktop (su Android la si ricava dal pacchetto, vedi persist.rs).
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
