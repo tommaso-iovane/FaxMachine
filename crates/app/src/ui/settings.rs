@@ -332,6 +332,9 @@ struct CallPrefs {
     echo_cancellation: bool,
     noise_suppression: bool,
     auto_gain_control: bool,
+    /// Rimozione del rumore di fondo con una rete neurale (`assets/noise.js`): `off`,
+    /// `rnnoise` o `gtcrn`.
+    noise_filter: String,
     volume: u32,
     join_mic: bool,
     join_cam: bool,
@@ -664,6 +667,30 @@ fn CallSettingsCard() -> Element {
                 SwitchRow { title: "Guadagno automatico", text: "Regola da solo il volume della tua voce.",
                     checked: p.auto_gain_control,
                     onchange: move |v: bool| update(Box::new(move |p| p.auto_gain_control = v)) }
+            }
+
+            h4 { class: "settings-sub", "Rimozione del rumore di fondo" }
+            if NATIVE_FX {
+                span { class: "hint",
+                    "Non disponibile nell'app desktop per Linux: lì resta la riduzione del rumore qui sopra."
+                }
+            } else {
+                div { class: "theme-picker", role: "radiogroup",
+                    for (kind, label, text) in [
+                        ("off", "Spenta", "Solo la riduzione del rumore qui sopra."),
+                        ("rnnoise", "Leggera", "RNNoise: toglie ventole, tastiera e brusio. Pesa pochissimo."),
+                        ("gtcrn", "Avanzata", "GTCRN: voce più pulita anche con rumori forti. Usa più CPU."),
+                    ] {
+                        button { key: "{kind}", r#type: "button", role: "radio",
+                            class: if p.noise_filter == kind || (p.noise_filter.is_empty() && kind == "off") { "theme-option active" } else { "theme-option" },
+                            "aria-checked": p.noise_filter == kind,
+                            onclick: move |_| update(Box::new(move |p| p.noise_filter = kind.to_string())),
+                            span { class: "theme-label", Icon { name: "mic" } "{label}" }
+                            span { class: "muted small", "{text}" }
+                        }
+                    }
+                }
+                span { class: "hint", "Gira sul tuo dispositivo e si applica subito, anche durante una chiamata. La prova del microfono mostra il livello già filtrato." }
             }
 
             WebcamEffects {

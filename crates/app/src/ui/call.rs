@@ -819,7 +819,9 @@ fn CallView(room_id: String) -> Element {
 
     // La griglia dei video appartiene a call.js: la si aggancia qui e la si
     // parcheggia quando la vista sparisce, senza interrompere la chiamata.
-    use_drop(|| {
+    use_hook(move || store.call_view.set(true));
+    use_drop(move || {
+        store.call_view.set(false);
         document::eval(&format!(
             "window.faxCall && window.faxCall.unmount('{SLOT_ID}')"
         ));
@@ -871,6 +873,12 @@ fn CallView(room_id: String) -> Element {
     let ready = !call.connecting;
     let mut sb_open = use_signal(|| false);
     let mut fx_open = use_signal(|| false);
+    // Spegnendo la webcam il pannello degli effetti si chiude (il pulsante sparisce).
+    use_effect(move || {
+        if !store.call.read().media.cam && *fx_open.peek() {
+            fx_open.set(false);
+        }
+    });
     let mut hd_open = use_signal(|| false);
     let mut set_panel = move |p: Panel| {
         let mut c = store.call.write();
@@ -943,13 +951,16 @@ fn CallView(room_id: String) -> Element {
                                 crate::ui::soundboard::Soundboard { room_id: room_id.clone(), on_close: move |_| sb_open.set(false) }
                             }
                         }
-                        div { class: "ctl-anchor",
-                            Ctl { label: "Effetti", state: pick(fx_open(), "on", ""), disabled: !ready,
-                                onclick: move |_| { fx_open.toggle(); sb_open.set(false); hd_open.set(false); },
-                                Icon { name: "sparkles" }
-                            }
-                            if fx_open() {
-                                CallEffects { cam: m.cam, on_close: move |_| fx_open.set(false) }
+                        // Gli effetti valgono per la webcam: il pulsante c'è solo se è accesa.
+                        if m.cam {
+                            div { class: "ctl-anchor",
+                                Ctl { label: "Effetti", state: pick(fx_open(), "on", ""), disabled: !ready,
+                                    onclick: move |_| { fx_open.toggle(); sb_open.set(false); hd_open.set(false); },
+                                    Icon { name: "sparkles" }
+                                }
+                                if fx_open() {
+                                    CallEffects { cam: m.cam, on_close: move |_| fx_open.set(false) }
+                                }
                             }
                         }
                         div { class: "ctl-anchor",
@@ -1226,6 +1237,99 @@ fn set_user_audio(
     }
 }
 
+/// Clic destro su un riquadro video (disegnato da `call.js`): apre il menu dell'utente.
+pub async fn listen_tile_menu(mut store: Store) {
+    let mut ev = document::eval(
+        r#"window.__faxTileMenu = (d) => dioxus.send(d);
+await new Promise(() => {});"#,
+    );
+    while let Ok(v) = ev.recv::<serde_json::Value>().await {
+        let Some(user) = v["user"].as_str().filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        store.user_menu.set(Some(crate::ui::user::UserMenuAt {
+            user_id: user.to_string(),
+            x: v["x"].as_f64().unwrap_or(0.0),
+            y: v["y"].as_f64().unwrap_or(0.0),
+        }));
+    }
+}
+
+/// Volume, silenzia per me e «Silenzia per tutti» di un partecipante: la parte del menu
+/// contestuale dell'utente (`ui::user::UserMenu`) che compare se è nella propria chiamata.
+#[component]
+pub fn CallUserControls(room_id: String, participant: Participant) -> Element {
+    let store = use_context::<Store>();
+    let p = participant;
+    let mut audio = use_signal(std::collections::HashMap::<String, UserAudio>::new);
+    use_hook(move || {
+        spawn(async move {
+            if let Ok(v) = js("return window.faxCall ? window.faxCall.userAudio() : {}").await
+                && let Ok(map) = serde_json::from_value(v)
+            {
+                audio.set(map);
+            }
+        });
+    });
+    // Moderatori della stanza (livello ≥ 50): possono silenziare gli altri per tutti.
+    let rid = room_id.clone();
+    let can_moderate = use_resource(move || {
+        let rid = rid.clone();
+        async move {
+            let me = store.client.peek().as_ref()?.user_id()?.to_string();
+            let room = crate::matrix::room(&store.client(), &rid).ok()?;
+            let members = crate::matrix::members(&room).await.ok()?;
+            Some(members.iter().any(|m| m.user_id == me && m.power >= 50))
+        }
+    });
+    let can_moderate = can_moderate.read().flatten().unwrap_or(false);
+    let ua = audio.read().get(&p.user).cloned().unwrap_or_default();
+    let user = p.user.clone();
+    let user2 = p.user.clone();
+    let (pid, name) = (p.id.clone(), p.name.clone());
+    rsx! {
+        div { class: "menu-sep" }
+        div { class: "menu-label", Icon { name: "phone" } "In chiamata con te" }
+        if !NATIVE_MEDIA {
+            label { class: "menu-volume", title: "Volume di {p.name}, solo per te",
+                Icon { name: pick(ua.muted || ua.volume == 0, "volume-x", "volume") }
+                input { r#type: "range", min: 0, max: 100, step: 5, value: "{ua.volume}", disabled: ua.muted,
+                    "aria-label": "Volume di {p.name}",
+                    oninput: move |e: FormEvent| {
+                        if let Ok(v) = e.value().parse::<u32>() {
+                            let cur = audio.peek().get(&user).cloned().unwrap_or_default();
+                            set_user_audio(audio, user.clone(), UserAudio { volume: v, ..cur });
+                        }
+                    } }
+                span { class: "muted small", "{ua.volume}%" }
+            }
+        }
+        button { r#type: "button", class: if ua.muted { "menu-item active" } else { "menu-item" }, role: "menuitemcheckbox",
+            "aria-checked": ua.muted,
+            onclick: move |_| {
+                let cur = audio.peek().get(&user2).cloned().unwrap_or_default();
+                set_user_audio(audio, user2.clone(), UserAudio { muted: !cur.muted, ..cur });
+            },
+            Icon { name: pick(ua.muted, "volume", "volume-x") }
+            if ua.muted { "Riattiva l'audio per me" } else { "Silenzia per me" }
+        }
+        if can_moderate && p.mic {
+            button { r#type: "button", class: "menu-item danger", role: "menuitem",
+                title: "Spegne il microfono di {p.name} per tutti (potrà riaccenderlo)",
+                onclick: move |_| {
+                    let (rid, id, name) = (room_id.clone(), pid.clone(), name.clone());
+                    spawn(async move {
+                        if store.report(store.api().mute_in_call(&rid, &id).await).is_some() {
+                            notify(store, format!("Hai silenziato {name} per tutti"));
+                        }
+                    });
+                },
+                Icon { name: "mic-off" } "Silenzia per tutti"
+            }
+        }
+    }
+}
+
 /// Partecipanti, con chi ha la mano alzata in cima (in ordine di richiesta), e in fondo
 /// i membri della stanza non in chiamata, da invitare (squilla solo a loro).
 #[component]
@@ -1320,13 +1424,8 @@ fn PeopleList(room_id: String, participants: Vec<Participant>) -> Element {
         rsx! {
             li { key: "{p.id}", class: if p.speaking && p.mic { "person speaking" } else { "person" },
                 oncontextmenu: {
-                    let (id, local) = (p.id.clone(), p.local);
-                    move |e: MouseEvent| {
-                        if !local {
-                            e.prevent_default();
-                            open_audio.set(Some(id.clone()));
-                        }
-                    }
+                    let user = p.user.clone();
+                    move |e: MouseEvent| crate::ui::user::open_menu(store, &user, &e)
                 },
                 Avatar { seed: p.user.clone(), label: p.user.clone(), size: "sm" }
                 div { class: "person-name",
@@ -1564,6 +1663,28 @@ pub fn IncomingCallBanner() -> Element {
                     if busy() { Icon { name: "loader", class: "spin" } } else { Icon { name: "phone" } }
                 }
             }
+        }
+    }
+}
+
+/// Avvisi della chiamata («Anna è entrata», «mano alzata»…) quando la vista della
+/// chiamata non è aperta: si vedono da qualunque schermata, e un clic riporta lì.
+#[component]
+pub fn CallNoticeToast() -> Element {
+    let store = use_context::<Store>();
+    let call = store.call.read();
+    if (store.call_view)() || call.room_id.is_none() {
+        return rsx! {};
+    }
+    let Some((id, text)) = call.notice.clone() else {
+        return rsx! {};
+    };
+    rsx! {
+        button { key: "{id}", r#type: "button", class: "call-notice global", role: "status",
+            title: "Torna alla chiamata",
+            onclick: move |_| focus_call(store),
+            Icon { name: "phone" }
+            span { "{text}" }
         }
     }
 }

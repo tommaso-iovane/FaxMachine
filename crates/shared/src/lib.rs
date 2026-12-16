@@ -70,6 +70,10 @@ pub struct LinkPreview {
     pub description: Option<String>,
     /// Immagine (URL assoluto `https`), se la pagina ne dichiara una.
     pub image: Option<String>,
+    /// Il link punta direttamente a un'immagine (`image` è il link stesso): in chat si
+    /// mostra l'immagine, non la scheda della pagina.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_image: bool,
 }
 
 /// Una GIF di KLIPY: `url` per il messaggio, `preview` (più leggera) per la griglia.
@@ -175,6 +179,13 @@ pub struct MultipartAbortRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateFolderRequest {
     pub path: String,
+}
+
+/// Rinomina (o sposta) un file, o una cartella se i percorsi finiscono con `/`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameRequest {
+    pub from: String,
+    pub to: String,
 }
 
 // ---------- Chiamate (LiveKit SFU) ----------

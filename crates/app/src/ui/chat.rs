@@ -199,11 +199,85 @@ fn toggle_reaction(
     });
 }
 
+/// Un file da caricare in chat: scelto o trascinato (`FileData`), oppure incollato
+/// dagli appunti (byte già letti dalla pagina).
+pub(crate) enum Upload {
+    File(dioxus::html::FileData),
+    Bytes {
+        name: String,
+        content_type: Option<String>,
+        bytes: Vec<u8>,
+    },
+}
+
+impl Upload {
+    fn name(&self) -> String {
+        match self {
+            Upload::File(f) => f.name(),
+            Upload::Bytes { name, .. } => name.clone(),
+        }
+    }
+
+    fn content_type(&self) -> Option<String> {
+        match self {
+            Upload::File(f) => f.content_type(),
+            Upload::Bytes { content_type, .. } => content_type.clone(),
+        }
+    }
+
+    async fn bytes(self) -> Result<Vec<u8>, String> {
+        match self {
+            Upload::File(f) => f
+                .read_bytes()
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|e| e.to_string()),
+            Upload::Bytes { bytes, .. } => Ok(bytes),
+        }
+    }
+}
+
+/// Nome di un'immagine incollata dagli appunti: i browser la chiamano «image.png» (o
+/// niente), quindi si usa la data e l'ora locali (`stamp`, dalla pagina).
+fn pasted_name(name: &str, content_type: &str, stamp: &str) -> String {
+    let generic = name.is_empty() || name.eq_ignore_ascii_case("image.png") || !name.contains('.');
+    if !generic {
+        return name.to_string();
+    }
+    let ext = match content_type {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        t if t.starts_with("image/") => "png",
+        _ => "bin",
+    };
+    format!("Incollata {stamp}.{ext}")
+}
+
 /// Carica i file nella cartella `__chat` della stanza e li annuncia in chat.
 async fn upload_files(
     store: Store,
     room_id: String,
     files: Vec<dioxus::html::FileData>,
+    uploading: Signal<usize>,
+    percent: Signal<Option<u8>>,
+) {
+    upload_all(
+        store,
+        room_id,
+        files.into_iter().map(Upload::File).collect(),
+        uploading,
+        percent,
+    )
+    .await
+}
+
+async fn upload_all(
+    store: Store,
+    room_id: String,
+    files: Vec<Upload>,
     mut uploading: Signal<usize>,
     mut percent: Signal<Option<u8>>,
 ) {
@@ -224,7 +298,7 @@ async fn upload_files(
         uploading += 1;
         let name = unique_name(&file.name(), &taken);
         let ct = file.content_type();
-        match file.read_bytes().await {
+        match file.bytes().await {
             Ok(bytes) => {
                 let path = format!("{folder}{name}");
                 let mut cf = ChatFile::new(path.clone(), name.clone(), ct.clone(), &bytes);
@@ -239,7 +313,7 @@ async fn upload_files(
                     }
                 };
                 let res = api
-                    .upload_file_progress(&room_id, &path, ct.clone(), bytes.to_vec(), &on_progress)
+                    .upload_file_progress(&room_id, &path, ct.clone(), bytes.clone(), &on_progress)
                     .await;
                 percent.set(None);
                 match res {
@@ -794,6 +868,76 @@ fn Composer(
         ));
     };
 
+    // Immagini (e file) incollati nel composer: la pagina li legge dagli appunti e li
+    // manda qui in base64; si caricano come quelli trascinati. Ogni composer ha il suo
+    // gettone, perché ce ne possono essere due aperti (stanza e chat della chiamata).
+    let paste_token = use_hook(|| format!("p{}", crate::net::now_ms()));
+    let paste_rid = room_id.clone();
+    let token = paste_token.clone();
+    use_hook(move || {
+        let rid = paste_rid.clone();
+        let token = token.clone();
+        spawn(async move {
+            let mut ev = document::eval(&format!(
+                r#"const token = {token:?};
+if (!window.__faxPaste) {{
+  window.__faxPaste = {{}};
+  document.addEventListener("paste", async (e) => {{
+    const t = e.target && e.target.closest ? e.target.closest("[data-paste]") : null;
+    const send = t && window.__faxPaste[t.dataset.paste];
+    if (!send) return;
+    const files = [...((e.clipboardData && e.clipboardData.items) || [])]
+      .filter((i) => i.kind === "file").map((i) => i.getAsFile()).filter(Boolean);
+    if (!files.length) return;
+    e.preventDefault();
+    const d = new Date(), p = (n) => String(n).padStart(2, "0");
+    const stamp = `${{d.getFullYear()}}-${{p(d.getMonth() + 1)}}-${{p(d.getDate())}} ${{p(d.getHours())}}.${{p(d.getMinutes())}}.${{p(d.getSeconds())}}`;
+    for (const f of files) {{
+      const buf = new Uint8Array(await f.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+      send({{ name: f.name || "", type: f.type || "", stamp, data: btoa(bin) }});
+    }}
+  }}, true);
+}}
+window.__faxPaste[token] = (d) => dioxus.send(d);
+await new Promise(() => {{}});"#
+            ));
+            while let Ok(v) = ev.recv::<serde_json::Value>().await {
+                use base64::Engine;
+                let ty = v["type"].as_str().unwrap_or_default().to_string();
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD
+                    .decode(v["data"].as_str().unwrap_or_default())
+                else {
+                    continue;
+                };
+                let name = pasted_name(
+                    v["name"].as_str().unwrap_or_default(),
+                    &ty,
+                    v["stamp"].as_str().unwrap_or("incollata"),
+                );
+                let file = Upload::Bytes {
+                    name,
+                    content_type: (!ty.is_empty()).then_some(ty),
+                    bytes,
+                };
+                spawn(upload_all(
+                    store,
+                    rid.clone(),
+                    vec![file],
+                    uploading,
+                    percent,
+                ));
+            }
+        });
+    });
+    let drop_token = paste_token.clone();
+    use_drop(move || {
+        document::eval(&format!(
+            "window.__faxPaste && delete window.__faxPaste[{drop_token:?}]"
+        ));
+    });
+
     let gif_rid = room_id.clone();
     let on_gif = move |g: shared::Gif| {
         popover.set(Popover::None);
@@ -986,6 +1130,7 @@ fn Composer(
                 textarea {
                     id: INPUT_ID,
                     class: "composer-input",
+                    "data-paste": "{paste_token}",
                     rows: 1,
                     placeholder: "Scrivi un messaggio…",
                     oninput: move |e| {
@@ -1080,6 +1225,36 @@ fn LinkPreviewCard(url: String) -> Element {
     let Some(p) = store.link_preview(&url) else {
         return rsx! {};
     };
+    // Link diretto a un'immagine: si mostra l'immagine, che si apre nel visualizzatore.
+    if p.is_image {
+        if broken() {
+            return rsx! {};
+        }
+        let src = p.image.clone().unwrap_or_else(|| p.url.clone());
+        let name = p.title.clone().unwrap_or_else(|| "Immagine".into());
+        let mut viewer = store.viewer;
+        let (vsrc, vname) = (src.clone(), name.clone());
+        return rsx! {
+            button {
+                r#type: "button",
+                class: "link-image",
+                title: "{name}",
+                onclick: move |_| viewer.set(Some(Viewer {
+                    src: vsrc.clone(),
+                    name: vname.clone(),
+                    original: Some(vsrc.clone()),
+                    file: None,
+                })),
+                img {
+                    src: "{src}",
+                    alt: "{name}",
+                    loading: "lazy",
+                    referrerpolicy: "no-referrer",
+                    onerror: move |_| broken.set(true),
+                }
+            }
+        };
+    }
     let href = p.url.clone();
     rsx! {
         a {
@@ -1378,6 +1553,20 @@ pub(crate) fn Attachment(room_id: String, file: ChatFile) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nome_incollato() {
+        let s = "2026-12-16 10.00.00";
+        assert_eq!(
+            pasted_name("image.png", "image/png", s),
+            "Incollata 2026-12-16 10.00.00.png"
+        );
+        assert_eq!(
+            pasted_name("", "image/jpeg", s),
+            "Incollata 2026-12-16 10.00.00.jpg"
+        );
+        assert_eq!(pasted_name("foto.webp", "image/webp", s), "foto.webp");
+    }
 
     #[test]
     fn chat_file_reads_image_size() {

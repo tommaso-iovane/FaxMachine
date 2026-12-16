@@ -116,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
             get(files::download_url),
         )
         .route("/rooms/{room_id}/folders", post(files::create_folder))
+        .route("/rooms/{room_id}/files/rename", post(files::rename))
         .route("/rooms/{room_id}/call-token", post(calls::call_token))
         .route("/rooms/{room_id}/call/mute", post(calls::mute_participant))
         .route("/rooms/{room_id}/invites", post(invites::create))

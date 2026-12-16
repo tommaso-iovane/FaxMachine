@@ -400,6 +400,13 @@
       changed();
     });
     el.addEventListener("dblclick", () => toggleFull(el));
+    // Clic destro: menu dell'utente (volume, profilo, silenzia), aperto dall'app.
+    el.addEventListener("contextmenu", (e) => {
+      const user = el.dataset.user;
+      if (!user || !window.__faxTileMenu) return;
+      e.preventDefault();
+      window.__faxTileMenu({ user, x: e.clientX, y: e.clientY });
+    });
     const t = { el, video: null, track: null, sentW: 0, ar: 0 };
     tiles.set(key, t);
     if (tileObs) tileObs.observe(el);
@@ -468,6 +475,7 @@
     const track = screen ? p.screen : p.cam;
     setVideo(t, track, local, screen);
     const name = shortName(p.user);
+    t.el.dataset.user = p.user || "";
     const c = t.el.classList;
     c.toggle("screen", screen);
     c.toggle("local", local);
@@ -795,7 +803,10 @@
     }, 2000);
     let warning = null;
     try {
-      if (opts.mic !== false) await r.localParticipant.setMicrophoneEnabled(true);
+      if (opts.mic !== false) {
+        await r.localParticipant.setMicrophoneEnabled(true);
+        warning = await applyNoiseSafe();
+      }
     } catch (e) { warning = "Microfono non disponibile: " + (e.message || e); }
     try {
       if (opts.cam) {
@@ -841,6 +852,10 @@
   async function toggleMic() {
     const p = lp();
     await p.setMicrophoneEnabled(!p.isMicrophoneEnabled);
+    if (p.isMicrophoneEnabled) {
+      const w = await applyNoiseSafe();
+      if (w) console.warn("faxCall:", w);
+    }
     changed();
     return p.isMicrophoneEnabled;
   }
@@ -870,6 +885,40 @@
     const current = t.getProcessor ? t.getProcessor() : t.processor;
     if (current) await t.stopProcessor();
     if (want !== "none") await t.setProcessor(window.faxEffects.processor(want, pr.bgImage));
+  }
+
+  // Filtro del rumore scelto (`noiseFilter`), o null se spento o non supportato qui.
+  function noiseKind(pr) {
+    const k = pr.noiseFilter;
+    if (!k || k === "off" || !window.faxNoise || !window.faxNoise.supported()) return null;
+    return window.faxNoise.kinds.includes(k) ? k : null;
+  }
+
+  // Applica (o toglie) la rimozione del rumore al microfono pubblicato. Si chiama a ogni
+  // accensione del microfono e quando cambia la preferenza.
+  async function applyNoise() {
+    if (!room) return;
+    const pub = room.localParticipant.getTrackPublication(LivekitClient.Track.Source.Microphone);
+    const t = pub && pub.track;
+    if (!t || !t.setProcessor) return;
+    const want = noiseKind(prefs());
+    const current = t.getProcessor ? t.getProcessor() : t.processor;
+    if (want && current && current.name === "fax-noise-" + want) return;
+    if (!want && !current) return;
+    if (current) await t.stopProcessor();
+    if (!want) return;
+    // LiveKit vuole un AudioContext sulla traccia per i processori audio.
+    if (!t.audioContext) await t.setAudioContext(window.faxNoise.context());
+    await t.setProcessor(window.faxNoise.processor(want));
+  }
+
+  // Un filtro che non parte non deve togliere il microfono: si resta senza filtro.
+  async function applyNoiseSafe() {
+    try { await applyNoise(); } catch (e) {
+      console.warn("faxCall: rimozione del rumore", e);
+      return "Rimozione del rumore non disponibile: " + (e.message || e);
+    }
+    return null;
   }
 
   // Un effetto che non parte non deve impedire di usare la camera.
@@ -1088,6 +1137,9 @@
   const DEFAULT_PREFS = {
     audioInput: "", videoInput: "", audioOutput: "",
     echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+    // Rimozione del rumore di fondo con una rete neurale (assets/noise.js), opzionale:
+    // "off", "rnnoise" o "gtcrn".
+    noiseFilter: "off",
     volume: 100, joinMic: true, joinCam: false,
     // Condivisione schermo: "motion" (fluida, 30 fps) o "detail" (testo nitido, 15 fps).
     screenMode: "motion",
@@ -1121,7 +1173,7 @@
     const r = room;
     // L'effetto della webcam che non parte: la preferenza resta salvata, ma la UI
     // deve saperlo (altrimenti l'opzione risulta scelta senza effetto visibile).
-    let fxError = null;
+    let fxError = null, noiseError = null;
     if (r) {
       try {
         if (next.audioInput !== before.audioInput) await r.switchActiveDevice("audioinput", next.audioInput || "default");
@@ -1141,10 +1193,17 @@
           try { await pub.track.restartTrack(audioConstraints(next)); } catch (e) { console.warn("faxCall: audio", e); }
         }
       }
+      if (next.noiseFilter !== before.noiseFilter) {
+        try { await applyNoise(); } catch (e) {
+          console.warn("faxCall: rimozione del rumore", e);
+          noiseError = (e && e.message) || String(e);
+        }
+      }
     }
     if (next.volume !== before.volume) applyVolumes();
     if (next.soundboardMuted) stopSounds();
     if (fxError) throw new Error("effetto della webcam non disponibile (" + fxError + ")");
+    if (noiseError) throw new Error("rimozione del rumore non disponibile (" + noiseError + ")");
     return next;
   }
 
@@ -1179,13 +1238,22 @@
   let micTest = null;
   async function startMicTest(cb) {
     stopMicTest();
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints(prefs()) });
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const pr = prefs();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints(pr) });
+    const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
     const an = ctx.createAnalyser();
     an.fftSize = 512;
-    ctx.createMediaStreamSource(stream).connect(an);
+    // Con la rimozione del rumore attiva il livello mostrato è quello già filtrato.
+    let filtered = null;
+    const kind = noiseKind(pr);
+    if (kind) {
+      try { filtered = await window.faxNoise.filter(ctx, stream.getAudioTracks()[0], kind); } catch (e) {
+        console.warn("faxCall: rimozione del rumore", e);
+      }
+    }
+    ctx.createMediaStreamSource(filtered ? new MediaStream([filtered.track]) : stream).connect(an);
     const buf = new Float32Array(an.fftSize);
-    const test = { stream, ctx, timer: null };
+    const test = { stream, ctx, filtered, timer: null };
     test.timer = setInterval(() => {
       an.getFloatTimeDomainData(buf);
       let sum = 0;
@@ -1200,6 +1268,7 @@
   function stopMicTest() {
     if (!micTest) return false;
     clearInterval(micTest.timer);
+    if (micTest.filtered) micTest.filtered.stop();
     micTest.stream.getTracks().forEach((t) => t.stop());
     micTest.ctx.close().catch(() => {});
     micTest = null;

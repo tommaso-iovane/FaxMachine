@@ -23,7 +23,7 @@ use serde::Deserialize;
 use shared::{
     CreateFolderRequest, FileEntry, FileListing, MultipartAbortRequest, MultipartCompleteRequest,
     MultipartPartUrl, MultipartPartsRequest, MultipartStartRequest, MultipartUpload, PresignedUrl,
-    UploadUrlRequest, UploadedPart,
+    RenameRequest, UploadUrlRequest, UploadedPart,
 };
 
 use crate::{
@@ -543,6 +543,167 @@ pub async fn create_folder(
     Ok(StatusCode::CREATED)
 }
 
+/// Cartella dei file condivisi in chat (`CHAT_FOLDER` del client): i messaggi puntano ai
+/// percorsi, quindi i suoi file non si rinominano.
+const CHAT_FOLDER: &str = "__chat";
+
+/// `copy_source` di S3: `bucket/chiave` con la chiave codificata come URL (le chiavi delle
+/// stanze contengono già `%`), tranne gli `/`.
+fn copy_source(bucket: &str, key: &str) -> String {
+    let enc: Vec<_> = key
+        .split('/')
+        .map(|s| urlencoding::encode(s).into_owned())
+        .collect();
+    format!("{bucket}/{}", enc.join("/"))
+}
+
+/// Nuovo percorso dopo una rinomina: `from` diventa `to`, controllati come in `clean_path`.
+/// Una cartella resta una cartella (e un file un file).
+fn rename_paths(from: &str, to: &str) -> ApiResult<(String, String)> {
+    let is_dir = from.ends_with('/');
+    let from = clean_path(from, true)?;
+    let to = clean_path(
+        &format!(
+            "{}{}",
+            to.trim_end_matches('/'),
+            if is_dir { "/" } else { "" }
+        ),
+        true,
+    )?;
+    if from.is_empty() || to.is_empty() {
+        return Err(ApiError::BadRequest("non puoi rinominare la radice".into()));
+    }
+    if from == to {
+        return Err(ApiError::BadRequest("il nome è lo stesso".into()));
+    }
+    let in_chat =
+        |p: &str| p == format!("{CHAT_FOLDER}/") || p.starts_with(&format!("{CHAT_FOLDER}/"));
+    if in_chat(&from) || in_chat(&to) {
+        return Err(ApiError::BadRequest(
+            "i file della chat non si rinominano: i messaggi che li mostrano non li troverebbero più".into(),
+        ));
+    }
+    if is_dir && to.starts_with(&from) {
+        return Err(ApiError::BadRequest(
+            "una cartella non può finire dentro sé stessa".into(),
+        ));
+    }
+    let last = to
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    if last.starts_with('.') {
+        return Err(ApiError::BadRequest(
+            "il nome non può iniziare con un punto".into(),
+        ));
+    }
+    Ok((from, to))
+}
+
+/// Rinomina un file (con le sue anteprime) o una cartella con tutto il contenuto. S3 non
+/// sa rinominare: si copia ogni oggetto nella nuova chiave e poi si cancella il vecchio.
+pub async fn rename(
+    State(st): State<SharedState>,
+    user: AuthUser,
+    Path(room_id): Path<String>,
+    Json(req): Json<RenameRequest>,
+) -> ApiResult<StatusCode> {
+    user.require_member(&st, &room_id).await?;
+    let (from, to) = rename_paths(&req.from, &req.to)?;
+    let root = room_root(&room_id);
+    let s3 = &st.storage.internal;
+    let bucket = &st.storage.bucket;
+
+    // Il nome nuovo non deve esserci già (né come file né come cartella).
+    let target = to.trim_end_matches('/');
+    let file_taken = s3
+        .head_object()
+        .bucket(bucket)
+        .key(format!("{root}{target}"))
+        .send()
+        .await
+        .is_ok();
+    let dir_taken = s3
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix(format!("{root}{target}/"))
+        .max_keys(1)
+        .send()
+        .await
+        .map_err(s3_err)?
+        .key_count()
+        .unwrap_or(0)
+        > 0;
+    let exists = file_taken || dir_taken;
+    if exists {
+        return Err(ApiError::BadRequest(format!(
+            "esiste già «{}»",
+            target.rsplit('/').next().unwrap_or(target)
+        )));
+    }
+
+    // Coppie (vecchia, nuova) relative alla stanza.
+    let mut moves: Vec<(String, String)> = Vec::new();
+    if from.ends_with('/') {
+        let mut pages = s3
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix(format!("{root}{from}"))
+            .into_paginator()
+            .send();
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(s3_err)?;
+            for k in page.contents().iter().filter_map(|o| o.key()) {
+                let rel = k.strip_prefix(&root).unwrap_or(k);
+                if let Some(rest) = rel.strip_prefix(from.as_str()) {
+                    moves.push((rel.to_string(), format!("{to}{rest}")));
+                }
+            }
+        }
+        if moves.is_empty() {
+            return Err(ApiError::BadRequest("cartella non trovata".into()));
+        }
+    } else {
+        moves.push((from.clone(), to.clone()));
+        let new_thumbs = thumb_paths(&to);
+        for (old, new) in thumb_paths(&from).into_iter().zip(new_thumbs) {
+            moves.push((old, new));
+        }
+    }
+
+    for (i, (old, new)) in moves.iter().enumerate() {
+        let res = s3
+            .copy_object()
+            .bucket(bucket)
+            .copy_source(copy_source(bucket, &format!("{root}{old}")))
+            .key(format!("{root}{new}"))
+            .send()
+            .await;
+        if let Err(e) = res {
+            // Le anteprime di un file possono non esserci: solo il file conta.
+            let optional = !from.ends_with('/') && i > 0;
+            if optional {
+                continue;
+            }
+            return Err(s3_err(e));
+        }
+        if let Err(e) = s3
+            .delete_object()
+            .bucket(bucket)
+            .key(format!("{root}{old}"))
+            .send()
+            .await
+        {
+            tracing::warn!(
+                "rinomina di {old}: copia fatta, cancellazione fallita: {}",
+                s3_err(e)
+            );
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Elimina un file, oppure ricorsivamente una cartella se `path` termina con `/`.
 /// Cartella delle anteprime delle immagini, accanto al file (vedi `thumb.rs` del client).
 const THUMBS_DIR: &str = ".thumbs";
@@ -628,7 +789,34 @@ pub async fn delete(
 
 #[cfg(test)]
 mod tests {
-    use super::{INLINE_WINDOW, clean_path, inline_window, thumb_paths};
+    use super::{INLINE_WINDOW, clean_path, copy_source, inline_window, rename_paths, thumb_paths};
+
+    #[test]
+    fn rinomina() {
+        assert_eq!(
+            rename_paths("docs/a.txt", "docs/b.txt").unwrap(),
+            ("docs/a.txt".into(), "docs/b.txt".into())
+        );
+        assert_eq!(
+            rename_paths("foto/", "immagini").unwrap(),
+            ("foto/".into(), "immagini/".into())
+        );
+        assert!(rename_paths("a.txt", "a.txt").is_err());
+        assert!(rename_paths("a.txt", "../b.txt").is_err());
+        assert!(rename_paths("a.txt", ".nascosto").is_err());
+        assert!(rename_paths("__chat/x.png", "y.png").is_err());
+        assert!(rename_paths("x.png", "__chat/x.png").is_err());
+        assert!(rename_paths("foto/", "foto/sotto").is_err());
+        assert!(rename_paths("", "b").is_err());
+    }
+
+    #[test]
+    fn sorgente_della_copia() {
+        assert_eq!(
+            copy_source("fax", "rooms/%21a%3Ax/la mia foto.png"),
+            "fax/rooms/%2521a%253Ax/la%20mia%20foto.png"
+        );
+    }
 
     #[test]
     fn inline_url_stable_within_window() {

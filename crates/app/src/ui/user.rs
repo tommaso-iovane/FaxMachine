@@ -8,7 +8,7 @@ use crate::{
     net::now_ms,
     store::{Store, View},
     ui::{
-        call::{focus_room_call, join_with_prefs},
+        call::{CallUserControls, focus_room_call, join_with_prefs},
         copy_text,
         icons::{Avatar, Icon},
         short_name,
@@ -187,10 +187,22 @@ pub fn UserMenu() -> Element {
         .as_ref()
         .and_then(|d| store.unread.read().get(d).copied())
         .unwrap_or(0);
+    // È nella chiamata in cui sono anch'io: niente «Chiama», ma volume e silenzia.
+    let (call_room, in_my_call) = {
+        let call = store.call.read();
+        let p = call
+            .media
+            .participants
+            .iter()
+            .find(|p| p.user == uid && !p.local)
+            .cloned();
+        (call.room_id.clone(), p)
+    };
     let mut close = move || store.user_menu.set(None);
     // Il menu resta dentro la finestra anche vicino ai bordi.
+    let height = if in_my_call.is_some() { 26 } else { 16 };
     let style = format!(
-        "left: min({}px, calc(100vw - 15rem)); top: min({}px, calc(100vh - 16rem));",
+        "left: min({}px, calc(100vw - 15rem)); top: max(.5rem, min({}px, calc(100vh - {height}rem)));",
         at.x, at.y
     );
     rsx! {
@@ -227,12 +239,19 @@ pub fn UserMenu() -> Element {
                     },
                     Icon { name: "chat" } "Messaggio"
                 }
-                button { r#type: "button", class: "menu-item", role: "menuitem",
-                    onclick: {
-                        let uid = uid.clone();
-                        move |_| { close(); call_user(store, uid.clone()); }
-                    },
-                    Icon { name: "phone" } "Chiama"
+                if in_my_call.is_some() {
+                    button { r#type: "button", class: "menu-item", role: "menuitem", disabled: true,
+                        title: "È già nella tua chiamata",
+                        Icon { name: "phone-call" } "Già in chiamata con te"
+                    }
+                } else {
+                    button { r#type: "button", class: "menu-item", role: "menuitem",
+                        onclick: {
+                            let uid = uid.clone();
+                            move |_| { close(); call_user(store, uid.clone()); }
+                        },
+                        Icon { name: "phone" } "Chiama"
+                    }
                 }
                 button { r#type: "button", class: "menu-item", role: "menuitem",
                     disabled: dm.is_none(),
@@ -253,6 +272,9 @@ pub fn UserMenu() -> Element {
                     onclick: move |_| { close(); store.view.set(View::Settings); },
                     Icon { name: "settings" } "Modifica profilo"
                 }
+            }
+            if let (Some(rid), Some(p)) = (call_room, in_my_call) {
+                CallUserControls { key: "{p.id}", room_id: rid, participant: p }
             }
             div { class: "menu-sep" }
             button { r#type: "button", class: "menu-item", role: "menuitem",

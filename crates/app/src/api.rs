@@ -622,6 +622,20 @@ impl Api {
         Ok(())
     }
 
+    /// Rinomina (o sposta) un file, o una cartella se `from` finisce con `/`.
+    pub async fn rename_path(&self, room_id: &str, from: &str, to: &str) -> anyhow::Result<()> {
+        self.send(
+            Method::POST,
+            &format!("/rooms/{}/files/rename", enc(room_id)),
+            Some(&shared::RenameRequest {
+                from: from.to_string(),
+                to: to.to_string(),
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn delete_path(&self, room_id: &str, path: &str) -> anyhow::Result<()> {
         self.send::<()>(
             Method::DELETE,
