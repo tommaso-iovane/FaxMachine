@@ -131,6 +131,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "webkit2gtk",
+ "webview2-com",
  "zune-jpeg",
 ]
 

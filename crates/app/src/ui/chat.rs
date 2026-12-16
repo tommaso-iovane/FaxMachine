@@ -538,128 +538,131 @@ fn MessageRow(
                     span { "{d}" }
                 }
             }
-            div {
-                class: format!(
-                    "msg{}{}{}",
-                    if m.sender == me { " mine" } else { "" },
-                    match m.delivery {
-                        matrix::Delivery::Sent => "",
-                        matrix::Delivery::Sending => " sending",
-                        matrix::Delivery::Failed { .. } => " failed",
-                    },
-                    if m.sender != me && (*room_mention || mentions.contains(&me)) { " mentioned" } else { "" },
-                ),
-                div { class: "msg-gutter",
-                    if head && m.sender != me {
-                        UserAvatar { user_id: m.sender.clone(), size: "sm" }
-                    }
-                }
-                div { class: "msg-main",
-                    if head {
-                        div { class: "msg-head",
-                            if m.sender != me {
-                                UserName { user_id: m.sender.clone() }
-                            }
-                            span { "{format_ts(m.ts)}" }
+            // Riga a tutta larghezza: sfondo al passaggio del mouse e ancora della barra azioni.
+            div { class: "msg-line",
+                div {
+                    class: format!(
+                        "msg{}{}{}",
+                        if m.sender == me { " mine" } else { "" },
+                        match m.delivery {
+                            matrix::Delivery::Sent => "",
+                            matrix::Delivery::Sending => " sending",
+                            matrix::Delivery::Failed { .. } => " failed",
+                        },
+                        if m.sender != me && (*room_mention || mentions.contains(&me)) { " mentioned" } else { "" },
+                    ),
+                    div { class: "msg-gutter",
+                        if head && m.sender != me {
+                            UserAvatar { user_id: m.sender.clone(), size: "sm" }
                         }
                     }
-                    if let Some(rid) = reply_to {
-                        if let Some(orig) = &quoted {
-                            button { r#type: "button", class: "reply-quote", title: "Vai al messaggio",
+                    div { class: "msg-main",
+                        if head {
+                            div { class: "msg-head",
+                                if m.sender != me {
+                                    UserName { user_id: m.sender.clone() }
+                                }
+                                span { "{format_ts(m.ts)}" }
+                            }
+                        }
+                        if let Some(rid) = reply_to {
+                            if let Some(orig) = &quoted {
+                                button { r#type: "button", class: "reply-quote", title: "Vai al messaggio",
+                                    onclick: {
+                                        let rid = rid.clone();
+                                        move |_| jump_to(&rid)
+                                    },
+                                    Icon { name: "reply" }
+                                    strong { "{short_name(&orig.sender)}" }
+                                    span { "{reply_snippet(&orig.kind)}" }
+                                }
+                            } else {
+                                div { class: "reply-quote missing",
+                                    Icon { name: "reply" }
+                                    span { "Risposta a un messaggio non caricato" }
+                                }
+                            }
+                        }
+                        if let Some(f) = file {
+                            div { class: "bubble attachment-bubble", title: "{format_ts(m.ts)}",
+                                Attachment { room_id: room_id.clone(), file: f.clone() }
+                            }
+                        } else if let Some(g) = gif {
+                            button {
+                                r#type: "button",
+                                class: "gif-msg",
+                                title: if g.title.is_empty() { "GIF".to_string() } else { g.title.clone() },
+                                style: if g.w > 0 && g.h > 0 { format!("--ar: {} / {}; --fit-w: min({}px, calc(var(--frame-max-h) * {} / {}));", g.w, g.h, g.w, g.w, g.h) } else { String::new() },
                                 onclick: {
-                                    let rid = rid.clone();
-                                    move |_| jump_to(&rid)
+                                    let g = g.clone();
+                                    move |_| viewer.set(Some(Viewer {
+                                        src: g.url.clone(),
+                                        name: if g.title.is_empty() { "GIF".into() } else { g.title.clone() },
+                                        original: Some(g.url.clone()),
+                                        file: None,
+                                    }))
                                 },
-                                Icon { name: "reply" }
-                                strong { "{short_name(&orig.sender)}" }
-                                span { "{reply_snippet(&orig.kind)}" }
+                                img { src: "{g.url}", alt: "{g.title}", loading: "lazy", referrerpolicy: "no-referrer" }
+                                span { class: "gif-badge", "GIF" }
                             }
                         } else {
-                            div { class: "reply-quote missing",
-                                Icon { name: "reply" }
-                                span { "Risposta a un messaggio non caricato" }
+                            div {
+                                class: if emoji::only_emoji(body) { "bubble jumbo" } else { "bubble" },
+                                title: "{format_ts(m.ts)}",
+                                div { class: "md", dangerous_inner_html: md.unwrap_or_default() }
+                            }
+                            if let Some(url) = first_link(body) {
+                                LinkPreviewCard { url }
                             }
                         }
-                    }
-                    if let Some(f) = file {
-                        div { class: "bubble attachment-bubble", title: "{format_ts(m.ts)}",
-                            Attachment { room_id: room_id.clone(), file: f.clone() }
-                        }
-                    } else if let Some(g) = gif {
-                        button {
-                            r#type: "button",
-                            class: "gif-msg",
-                            title: if g.title.is_empty() { "GIF".to_string() } else { g.title.clone() },
-                            style: if g.w > 0 && g.h > 0 { format!("--ar: {} / {}; --fit-w: min({}px, calc(var(--frame-max-h) * {} / {}));", g.w, g.h, g.w, g.w, g.h) } else { String::new() },
-                            onclick: {
-                                let g = g.clone();
-                                move |_| viewer.set(Some(Viewer {
-                                    src: g.url.clone(),
-                                    name: if g.title.is_empty() { "GIF".into() } else { g.title.clone() },
-                                    original: Some(g.url.clone()),
-                                    file: None,
-                                }))
-                            },
-                            img { src: "{g.url}", alt: "{g.title}", loading: "lazy", referrerpolicy: "no-referrer" }
-                            span { class: "gif-badge", "GIF" }
-                        }
-                    } else {
-                        div {
-                            class: if emoji::only_emoji(body) { "bubble jumbo" } else { "bubble" },
-                            title: "{format_ts(m.ts)}",
-                            div { class: "md", dangerous_inner_html: md.unwrap_or_default() }
-                        }
-                        if let Some(url) = first_link(body) {
-                            LinkPreviewCard { url }
-                        }
-                    }
-                    if let Some(groups) = reactions.clone() {
-                        Reactions {
-                            room_id: room_id.clone(),
-                            target: m.event_id.clone(),
-                            groups,
-                            on_more: {
-                                let id = m.event_id.clone();
-                                move |_| popover.set(Popover::React(id.clone()))
-                            },
-                        }
-                    }
-                    if m.delivery != matrix::Delivery::Sent {
-                        DeliveryStatus { item: m.clone() }
-                    }
-                }
-                // Barra al passaggio del mouse: reazioni rapide e selettore.
-                if m.delivery == matrix::Delivery::Sent && !m.event_id.starts_with('~') {
-                    div { class: "msg-actions",
-                        button { r#type: "button", class: "msg-action", title: "Rispondi",
-                            onclick: {
-                                let m = m.clone();
-                                move |_| {
-                                    reply.set(Some(m.clone()));
-                                    document::eval(&format!("document.getElementById('{INPUT_ID}')?.focus()"));
-                                }
-                            },
-                            Icon { name: "reply" }
-                        }
-                        for q in QUICK_REACTIONS {
-                            button { key: "{q}", r#type: "button", class: "msg-action emoji", title: "Reagisci con {q}",
-                                onclick: {
-                                    let (rid, target) = (room_id.clone(), m.event_id.clone());
-                                    let mine = reactions
-                                        .as_ref()
-                                        .and_then(|gs| gs.iter().find(|g| g.key == q))
-                                        .and_then(|g| g.mine.clone());
-                                    move |_| toggle_reaction(store, rid.clone(), target.clone(), q.to_string(), mine.clone())
+                        if let Some(groups) = reactions.clone() {
+                            Reactions {
+                                room_id: room_id.clone(),
+                                target: m.event_id.clone(),
+                                groups,
+                                on_more: {
+                                    let id = m.event_id.clone();
+                                    move |_| popover.set(Popover::React(id.clone()))
                                 },
-                                "{q}"
                             }
                         }
-                        button { r#type: "button", class: "msg-action", title: "Aggiungi reazione",
-                            onclick: {
-                                let id = m.event_id.clone();
-                                move |_| popover.set(Popover::React(id.clone()))
-                            },
-                            Icon { name: "smile-plus" }
+                        if m.delivery != matrix::Delivery::Sent {
+                            DeliveryStatus { item: m.clone() }
+                        }
+                    }
+                    // Barra al passaggio del mouse: reazioni rapide e selettore.
+                    if m.delivery == matrix::Delivery::Sent && !m.event_id.starts_with('~') {
+                        div { class: "msg-actions",
+                            button { r#type: "button", class: "msg-action", title: "Rispondi",
+                                onclick: {
+                                    let m = m.clone();
+                                    move |_| {
+                                        reply.set(Some(m.clone()));
+                                        document::eval(&format!("document.getElementById('{INPUT_ID}')?.focus()"));
+                                    }
+                                },
+                                Icon { name: "reply" }
+                            }
+                            for q in QUICK_REACTIONS {
+                                button { key: "{q}", r#type: "button", class: "msg-action emoji", title: "Reagisci con {q}",
+                                    onclick: {
+                                        let (rid, target) = (room_id.clone(), m.event_id.clone());
+                                        let mine = reactions
+                                            .as_ref()
+                                            .and_then(|gs| gs.iter().find(|g| g.key == q))
+                                            .and_then(|g| g.mine.clone());
+                                        move |_| toggle_reaction(store, rid.clone(), target.clone(), q.to_string(), mine.clone())
+                                    },
+                                    "{q}"
+                                }
+                            }
+                            button { r#type: "button", class: "msg-action", title: "Aggiungi reazione",
+                                onclick: {
+                                    let id = m.event_id.clone();
+                                    move |_| popover.set(Popover::React(id.clone()))
+                                },
+                                Icon { name: "smile-plus" }
+                            }
                         }
                     }
                 }
