@@ -203,7 +203,12 @@ html.dark {
   position: fixed; inset: 0; z-index: 1000; width: auto !important; height: auto !important; border-radius: 0; outline: none;
 }
 .call-stage .tile.maximized video, .call-stage .tile.maximized .tile-img { object-fit: contain; }
-.call-stage .tile.maximized .tile-actions { opacity: 1; top: calc(.5rem + env(safe-area-inset-top)); }
+.call-stage .tile.maximized .tile-actions { top: calc(.5rem + env(safe-area-inset-top)); }
+/* A schermo intero i pulsanti li mostra call.js (classe `full`) e li nasconde dopo un po'
+   di inattività (`idle`), puntatore compreso: non dipendono da `:hover`. */
+.tile.full .tile-actions { opacity: 1; z-index: 3; }
+.tile.full.idle .tile-actions { opacity: 0; }
+.tile.full.idle, .tile.full.idle * { cursor: none; }
 
 /* --- Barra dei controlli ----------------------------------------------- */
 .call-controls {

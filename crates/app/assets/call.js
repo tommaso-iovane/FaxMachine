@@ -34,6 +34,7 @@
     micOff: '<path d="m2 2 20 20"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M12 19v3"/>',
     hand: '<path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2"/><path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>',
     expand: '<path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/>',
+    shrink: '<path d="m14 10 7-7"/><path d="M20 10h-6V4"/><path d="m3 21 7-7"/><path d="M4 14h6v6"/>',
     pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
     grid: '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
     screen: '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
@@ -299,6 +300,46 @@
     if (maxed && maxed !== el) maxed.classList.remove("maximized");
     maxed = el;
     el.classList.add("maximized");
+    syncFull();
+  }
+  // Riquadro a schermo intero (vero o a tutta finestra): classe `full`, pulsante «Esci» e
+  // pulsanti mostrati dal movimento del mouse invece che da `:hover`, che in alcune webview
+  // (WebKitGTK, WebView2) non si aggiorna sull'elemento a schermo intero e li lasciava
+  // invisibili. Dopo FULL_IDLE_MS senza movimento si nascondono, insieme al puntatore.
+  const FULL_IDLE_MS = 2500;
+  let fullIdleTimer = null;
+  function fullTile() {
+    for (const t of tiles.values()) if (isFull(t.el)) return t.el;
+    return null;
+  }
+  function syncFull() {
+    for (const t of tiles.values()) {
+      const on = isFull(t.el);
+      if (t.el.classList.contains("full") === on) continue;
+      t.el.classList.toggle("full", on);
+      const btn = t.el.querySelector('[data-act="full"]');
+      if (btn) {
+        btn.title = on ? "Esci dallo schermo intero" : "Schermo intero";
+        btn.innerHTML = icon(on ? "shrink" : "expand");
+      }
+    }
+    fullActivity();
+  }
+  function fullActivity() {
+    clearTimeout(fullIdleTimer);
+    fullIdleTimer = null;
+    const el = fullTile();
+    for (const t of tiles.values()) if (t.el !== el) t.el.classList.remove("idle");
+    if (!el) return;
+    el.classList.remove("idle");
+    fullIdleTimer = setTimeout(() => {
+      // Col puntatore sopra i pulsanti restano visibili.
+      if (!el.querySelector(".tile-actions:hover")) el.classList.add("idle");
+      else fullActivity();
+    }, FULL_IDLE_MS);
+  }
+  for (const ev of ["pointermove", "pointerdown", "keydown"]) {
+    document.addEventListener(ev, () => { if (fullIdleTimer || fullTile()) fullActivity(); }, { passive: true });
   }
   function exitFull() {
     fsWant = null;
@@ -307,7 +348,7 @@
     if (fs && exit) {
       try { const r = exit.call(document); if (r && r.catch) r.catch(() => {}); } catch (_) {}
     }
-    if (maxed) { maxed.classList.remove("maximized"); maxed = null; changed(); }
+    if (maxed) { maxed.classList.remove("maximized"); maxed = null; syncFull(); changed(); }
   }
   function toggleFull(el) {
     if (fsElement() || maxed) { exitFull(); return; }
@@ -332,6 +373,7 @@
     } else if (!fs) {
       fsWant = null;
     }
+    syncFull();
     // Gli spostamenti rimandati durante lo schermo intero si applicano ora.
     changed();
   }
@@ -519,7 +561,7 @@
     const live = new Set(all.map((t) => t.el.dataset.key));
     for (const [k, t] of tiles) {
       if (!live.has(k)) {
-        if (maxed === t.el) maxed = null;
+        if (maxed === t.el) { maxed = null; syncFull(); }
         setVideo(t, null); if (tileObs) tileObs.unobserve(t.el); t.el.remove(); tiles.delete(k);
       }
     }

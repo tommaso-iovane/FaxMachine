@@ -36,11 +36,12 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 matrix-sdk = { version = "0.20", features = ["bundled-sqlite", "markdown"] }
-open = "5"
 # Avanzamento degli upload: corpo della richiesta a pezzi.
 reqwest = { workspace = true, features = ["stream"] }
 # Fuso orario locale per gli orari dei messaggi (sul web lo dà `Date` del browser).
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Aggiornamento automatico (`update.rs`): SHA-256 dei pacchetti scaricati dalle release.
+sha2 = "0.11"
 # Provider crittografico di rustls installato in `main`: col desktop LiveKit accende anche
 # `ring`, e con due provider rustls non sa quale usare e va in panic alla prima connessione TLS.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
@@ -67,6 +68,13 @@ webview2-com = { version = "=0.38.2", optional = true }
 # Cartella dei dati su desktop (su Android la si ricava dal pacchetto, vedi persist.rs).
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 directories = "6"
+# Link e file nel programma predefinito (su Android si usa un Intent, vedi `files::open_url`).
+open = "5"
+
+# Android: link e APK degli aggiornamenti aperti con un Intent (stesse versioni di tao).
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 matrix-sdk = { version = "0.20", default-features = false, features = ["indexeddb", "js", "e2e-encryption", "markdown"] }
