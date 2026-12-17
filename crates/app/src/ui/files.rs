@@ -67,8 +67,52 @@ fn thumb_for(entry: &FileEntry, thumbs: &HashSet<String>) -> Option<String> {
         .map(|t| format!("{dir}{THUMBS_DIR}/{t}"))
 }
 
+/// Android: `open` non c'è (cerca xdg-open), si apre il link con un Intent `ACTION_VIEW`.
+#[cfg(target_os = "android")]
+fn android_view(url: &str) -> anyhow::Result<()> {
+    use jni::objects::{JObject, JValue};
+    let ctx = ndk_context::android_context();
+    // SAFETY: puntatori della JavaVM e dell'Activity forniti da tao all'avvio.
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
+    let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let mut env = vm.attach_current_thread()?;
+    let jurl = env.new_string(url)?;
+    let uri = env
+        .call_static_method(
+            "android/net/Uri",
+            "parse",
+            "(Ljava/lang/String;)Landroid/net/Uri;",
+            &[JValue::Object(&jurl)],
+        )?
+        .l()?;
+    let action = env.new_string("android.intent.action.VIEW")?;
+    let intent = env.new_object(
+        "android/content/Intent",
+        "(Ljava/lang/String;Landroid/net/Uri;)V",
+        &[JValue::Object(&action), JValue::Object(&uri)],
+    )?;
+    // FLAG_ACTIVITY_NEW_TASK
+    env.call_method(
+        &intent,
+        "addFlags",
+        "(I)Landroid/content/Intent;",
+        &[JValue::Int(0x1000_0000)],
+    )?;
+    env.call_method(
+        &activity,
+        "startActivity",
+        "(Landroid/content/Intent;)V",
+        &[JValue::Object(&intent)],
+    )?;
+    Ok(())
+}
+
 pub fn open_url(url: &str) {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "android")]
+    if let Err(e) = android_view(url) {
+        tracing::warn!("apertura di {url}: {e}");
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
         let _ = open::that(url);
     }

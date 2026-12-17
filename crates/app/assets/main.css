@@ -576,6 +576,10 @@ html.dark .modal-foot { background: var(--surface); }
 .toast-icon { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 999px; flex: none; color: var(--danger); background: var(--danger-soft); }
 .toast-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: .125rem; font-size: .8125rem; word-break: break-word; }
 .toast-body strong { color: var(--text-strong); font-size: .875rem; }
+/* Aggiornamento disponibile/installato (update.rs): a sinistra, per non coprire gli errori. */
+.update-toast { right: auto; left: 1rem; cursor: default; }
+.update-toast .toast-icon { color: var(--primary); background: var(--primary-soft); }
+.update-actions { display: flex; gap: .5rem; margin-top: .5rem; flex-wrap: wrap; }
 
 /* --- Animazioni ----------------------------------------------------------- */
 .reveal { animation: fade-up .25s var(--ease) both; }
@@ -627,6 +631,7 @@ html.dark .modal-foot { background: var(--surface); }
   .hide-sm { display: none; }
   .tile.screen { grid-column: span 1; grid-row: span 1; }
   .toast { left: 1rem; right: 1rem; width: auto; }
+  .update-toast { bottom: auto; top: calc(env(safe-area-inset-top) + .75rem); }
   .login-card { padding: 1.5rem; }
 }
 

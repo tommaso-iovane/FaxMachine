@@ -13,6 +13,8 @@ mod thumb;
 #[cfg(target_os = "android")]
 mod tls;
 mod ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod update;
 mod verify;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod webview;
@@ -145,6 +147,10 @@ fn App() -> Element {
     #[cfg(all(debug_assertions, feature = "desktop"))]
     use_hook(dev_script);
 
+    // Aggiornamento automatico dalle release GitHub (sul web il sito è sempre l'ultimo).
+    #[cfg(not(target_arch = "wasm32"))]
+    use_hook(update::start);
+
     // Link d'invito nell'indirizzo (web): resta in attesa fino all'accesso.
     use_hook(move || {
         spawn(ui::invite::read_from_location(store));
@@ -198,6 +204,7 @@ fn App() -> Element {
             }
         }
         ui::Toast {}
+        {update_banner()}
     }
 }
 
@@ -227,6 +234,16 @@ fn dev_script() {
             eprintln!("[dev-script] {res:?}");
         }
     });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn update_banner() -> Element {
+    rsx! { update::Banner {} }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn update_banner() -> Element {
+    rsx! {}
 }
 
 #[cfg(feature = "desktop")]

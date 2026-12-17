@@ -38,9 +38,19 @@ jobs:
           dx="$(grep -A1 '^name = "dioxus"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "dx=$dx" >> "$GITHUB_OUTPUT"
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::versione «$version» non valida: serve MAGGIORE.MINORE.PATCH"; exit 1; }
+          # Versione più alta già rilasciata (ordinamento numerico: 0.1.10 > 0.1.9).
+          latest="$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/v##' \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
           if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
             echo "Il tag v$version esiste già: niente release."
             echo "release=false" >> "$GITHUB_OUTPUT"
+          elif [[ -n $latest && "$(printf '%s\n' "$latest" "$version" | sort -V | tail -1)" != "$version" ]]; then
+            # Gli aggiornamenti automatici dei client prendono la versione più alta: una
+            # release più bassa (es. 0.1.1 scritto al posto di 0.1.10) non arriverebbe a nessuno.
+            echo "::error::la versione $version è più bassa dell'ultima release v$latest: correggi Cargo.toml"
+            exit 1
           else
             echo "Nuova versione: v$version (dx $dx)"
             echo "release=true" >> "$GITHUB_OUTPUT"
@@ -102,6 +112,20 @@ jobs:
       - name: Percorso dell'NDK
         if: matrix.platform == 'android'
         run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      # L'APK è firmato con la chiave di debug di ~/.android: senza una chiave fissa ogni
+      # runner ne genera una nuova e Android rifiuta l'aggiornamento sopra l'app installata
+      # (firma diversa). Il secret contiene la debug.keystore in base64.
+      - name: Chiave di firma Android
+        if: matrix.platform == 'android'
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          if [[ -n $KEYSTORE ]]; then
+            mkdir -p ~/.android
+            base64 -d <<<"$KEYSTORE" > ~/.android/debug.keystore
+          else
+            echo "::warning::secret ANDROID_DEBUG_KEYSTORE assente: l'APK non si installerà sopra le versioni precedenti"
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
         with:

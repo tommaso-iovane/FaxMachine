@@ -4,7 +4,18 @@ Diario delle decisioni, dello stato e delle lezioni apprese. Va **aggiornato a f
 sessione di lavoro** (vedi `AGENTS.md`). Le voci più recenti vanno in cima a ogni sezione;
 le date sono assolute (AAAA-MM-GG).
 
-## Stato attuale (aggiornato 2026-12-16)
+## Stato attuale (aggiornato 2026-12-17)
+
+- **2026-12-17: 3 punti di `TODO.md`** (schermo intero, versione della release,
+  aggiornamento automatico). Verificato: compilazione e clippy a 0 warning su nativo,
+  desktop Linux, wasm, Windows (`x86_64-pc-windows-gnu`) e Android (`aarch64-linux-android`,
+  NDK 29); test app 36 verdi (confronto versioni compreso); guardia della versione nel
+  workflow provata in locale coi tag veri (0.1.1 rifiutata, 0.1.10/0.2.1 accettate); stati
+  CSS dei pulsanti a schermo intero in Chrome headless. **Non provati**: l'aggiornamento
+  vero su nessuna piattaforma (serve una release più nuova di quella installata), il
+  pulsante a schermo intero dentro l'app (WebView2/WebKitGTK: in Chrome con `:hover` il
+  pulsante c'era già, la causa precisa sulla piattaforma dell'utente non è confermata),
+  `open_url` via Intent su un Android vero.
 
 - **2026-12-16: 11 punti di `TODO.md`** (rumore, menu in chiamata, Effetti, avvisi,
   incolla immagini, tema chiaro, «Chiama», trascina e rinomina file, immagini da URL).
@@ -374,6 +385,26 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+
+- **2026-12-17 — Aggiornamento automatico (`crates/app/src/update.rs`)**: dalle release
+  GitHub del repo pubblico (API senza token, 60 richieste/ora per IP: controllo 20 s dopo
+  l'avvio e poi ogni 6 ore). Si prende la versione **più alta**, non la «latest» di GitHub
+  (una release sbagliata come v0.1.1 diventa «latest» perché è la più recente). Allegato
+  controllato con dimensione e `digest` SHA-256 dell'API. Per piattaforma: Windows rinomina
+  l'exe in uso in `.exe.old` e lancia `*-setup.exe /S /D=<cartella>` (se la cartella non è
+  scrivibile, installer normale al clic); AppImage sostituisce `$APPIMAGE`; `.deb` al clic
+  con `pkexec apt-get install`; macOS estrae il `.app` accanto e uno script `sh` in attesa
+  del PID scambia i bundle alla chiusura (bundle sostituito a caldo = asset dell'istanza in
+  uso persi); Android apre l'APK nel browser (niente installazione silenziosa). Poi banner
+  «Riavvia ora». Spento nelle build di debug (`FAX_UPDATE=1` per forzarlo, `=0` per
+  spegnerlo); repo cambiabile a compile time con `FAX_UPDATE_REPO`.
+- **2026-12-17 — Release: versione mai più bassa dell'ultimo tag** (`release.yml`), e
+  formato `X.Y.Z` obbligatorio. APK firmato con la debug.keystore del secret
+  `ANDROID_DEBUG_KEYSTORE` (base64) se presente: senza, ogni runner ha una chiave diversa
+  e Android rifiuta l'aggiornamento sopra l'app installata.
+- **2026-12-17 — Pulsanti del riquadro a schermo intero guidati da JS** (classe `full`,
+  `idle` dopo 2,5 s senza movimento, anche il puntatore sparisce) invece che da `:hover`;
+  il pulsante diventa «Esci dallo schermo intero».
 
 - **2026-12-16 — Rimozione del rumore: RNNoise e GTCRN in AudioWorklet**
   (`assets/noise.js`, `vendor/noise`, npm `@sapphi-red/web-noise-suppressor` 0.4.2, MIT).
@@ -840,6 +871,13 @@ le date sono assolute (AAAA-MM-GG).
   dal tema dell'Activity.
 
 ## Lezioni apprese / insidie
+
+- **2026-12-17 — v0.1.1 pubblicata dopo la v0.1.9**: il commit `f7b1ea5` aveva
+  `version = "0.1.1"` in `Cargo.toml` (al posto di 0.1.10/0.1.11). Il workflow l'ha
+  rilasciata perché il tag non esisteva; ora la guardia lo impedisce. La release e il tag
+  v0.1.1 su GitHub restano da cancellare a mano.
+- **2026-12-17 — `open` su Android non funziona** (cerca xdg-open): `files::open_url` ora
+  usa un Intent `ACTION_VIEW` via `jni`/`ndk-context` (stesse versioni di tao).
 - **2026-12-16 — Un menu che si chiude smonta i suoi task**: azioni che chiudono il menu e
   poi lavorano in asincrono (es. «Scarica» nel menu dei file) vanno in `spawn_forever`.
 - **2026-12-16 — `chrono::Local::now()` non va usato su wasm** (niente orologio senza la
@@ -1133,6 +1171,12 @@ le date sono assolute (AAAA-MM-GG).
   perché termina la shell. Usare `kill $(pgrep -x fax-server)`.
 
 ## Da fare
+- [ ] Cancellare release e tag v0.1.1 su GitHub (pubblicati per errore il 2026-12-16).
+- [ ] Creare il secret `ANDROID_DEBUG_KEYSTORE` (`base64 -w0 ~/.android/debug.keystore`)
+      perché gli APK delle release si installino uno sopra l'altro.
+- [ ] Provare l'aggiornamento automatico vero su Windows (NSIS), AppImage, .deb, macOS e
+      Android con due release consecutive.
+- [ ] Confermare sulla piattaforma dell'utente che il pulsante a schermo intero ora resta.
 - [ ] Provare la rimozione del rumore con una voce vera (RNNoise/GTCRN) e misurare la CPU
       di GTCRN; portarla sul desktop Linux nativo (vedi decisioni 2026-12-16).
 - [ ] Provare l'incolla di immagini su desktop Linux (WebKitGTK), Windows e Android.
