@@ -244,6 +244,16 @@ pub fn UserMenu() -> Element {
                         title: "È già nella tua chiamata",
                         Icon { name: "phone-call" } "Già in chiamata con te"
                     }
+                } else if call_room.is_some() {
+                    // Sono in chiamata: la persona si aggiunge a questa invece di lasciarla.
+                    button { r#type: "button", class: "menu-item", role: "menuitem",
+                        title: "Fai squillare questa persona nella tua chiamata",
+                        onclick: {
+                            let uid = uid.clone();
+                            move |_| { close(); crate::ui::call::add_to_call(store, uid.clone()); }
+                        },
+                        Icon { name: "user-plus" } "Aggiungi alla chiamata"
+                    }
                 } else {
                     button { r#type: "button", class: "menu-item", role: "menuitem",
                         onclick: {

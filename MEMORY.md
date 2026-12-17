@@ -6,6 +6,21 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Stato attuale (aggiornato 2026-12-17)
 
+- **2026-12-17: 6 richieste** (resize finestra, menu Impostazioni, reazioni sotto il
+  messaggio precedente, aggiungi alla chiamata, volume oltre il 100%, camera assente).
+  Verificato con Chrome headless (puppeteer-core, `admin` + `admtest` in «Progetto Test»,
+  build web di sviluppo, backend `:8090`): barra Rispondi/reazioni sopra la riga precedente
+  (`elementFromPoint` su 4 righe; prima le prime 2 erano coperte); menu Impostazioni con
+  salto alle sezioni, evidenziazione allo scorrimento e fila di schede su 600 px; volume
+  150% → `<audio>` originale muto + elemento `data-boost` in riproduzione, 60% → niente
+  boost e `volume` 0,6; «Aggiungi alla chiamata» dal clic destro (squillo ad alice) e invito
+  per handle (`admtest` invitato nella stanza, ha accettato ed è entrato); senza webcam
+  (enumerateDevices filtrato) niente pulsante camera in lobby, controlli e pannello.
+  Clippy 0 warning su nativo, desktop e wasm; test app 37 verdi. **Non provati**: le
+  maniglie di ridimensionamento in una finestra vera (Linux/Windows), l'audio amplificato
+  ascoltato davvero, il rilevamento camera sul desktop Linux nativo (V4L2 ogni 10 s).
+  Nel Continuwuity locale `admtest` ora è membro di «Progetto Test».
+
 - **2026-12-17: incolla immagini sul desktop Linux** (segnalato: funzionava solo sul web).
   Se l'evento `paste` non ha file né testo, la pagina chiede all'app, che legge l'immagine
   dagli appunti GTK (`webview::clipboard_image`, `request_image` → PNG). Clippy 0 warning
@@ -397,6 +412,25 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+
+- **2026-12-17 — Volume per persona fino al 200%**: oltre 1 `<audio>.volume` non basta.
+  `call.js` (`setElementGain`) fa passare l'audio da `MediaStreamSource → GainNode →
+  MediaStreamDestination` e da un secondo `<audio data-boost>` (che segue `setSinkId`);
+  l'elemento di LiveKit resta in riproduzione ma muto (Chrome dà a Web Audio i flussi WebRTC
+  remoti solo se un elemento li riproduce). Fino al 100% niente Web Audio.
+- **2026-12-17 — Webcam assente**: `Store::has_camera` (vero finché non si sa), aggiornato
+  da `ui::call::watch_camera` (evento `devicechange` o 10 s; sul desktop Linux solo
+  `camera::list` di V4L2, non `rtc::devices` che aprirebbe ogni volta un modulo audio).
+  Si conta `videoinput` prima di filtrare gli id vuoti: senza permesso le voci ci sono ma
+  senza id. Il pulsante resta se la camera è accesa; `join_call` ignora `joinCam` senza camera.
+- **2026-12-17 — Aggiungi alla chiamata** (`ui::call::add_to_call`): squillo
+  (`send_call_invite`); chi non è membro prima riceve l'invito Matrix alla stanza ed entra
+  dopo averlo accettato. In chiamata il menu utente mostra «Aggiungi alla chiamata» al posto
+  di «Chiama» (che farebbe lasciare la chiamata).
+- **2026-12-17 — Ridimensionamento della finestra senza decorazioni**: maniglie HTML fisse
+  sui bordi (`titlebar::ResizeHandles`, 7 px, angoli 14 px, in alto 4–6 px) che chiamano
+  `drag_resize_window`; tao da solo dà un bordo di 5 px. Nascoste se massimizzata, a schermo
+  intero e su macOS.
 
 - **2026-12-17 — Aggiornamento automatico (`crates/app/src/update.rs`)**: dalle release
   GitHub del repo pubblico (API senza token, 60 richieste/ora per IP: controllo 20 s dopo
@@ -883,6 +917,15 @@ le date sono assolute (AAAA-MM-GG).
   dal tema dell'Activity.
 
 ## Lezioni apprese / insidie
+
+- 2026-12-17: **un'animazione CSS con `fill-mode: both` su transform/opacity crea uno
+  stacking context per sempre**. Le righe della chat ne avevano uno a testa e, in
+  `column-reverse`, la riga precedente (dopo nel DOM) copriva la barra Rispondi/reazioni che
+  le sale sopra. Ora `backwards` + `z-index` sulla riga in hover.
+- 2026-12-17: `position: sticky` si ferma al bordo del contenuto del contenitore che scorre,
+  cioè dentro il suo padding: per incollarlo al bordo serve un `top` negativo pari al padding.
+- 2026-12-17: dopo una modifica Rust `dx serve` (web) può restare su «Your app is being
+  rebuilt» per le pagine nuove anche a build finita: riavviarlo.
 
 - 2026-12-17: WebKitGTK non mette le immagini incollate in `clipboardData` (nessun item
   `file`), quindi sul desktop Linux le legge Rust dagli appunti GTK. Su Wayland GTK dà gli

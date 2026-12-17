@@ -15,8 +15,80 @@ use crate::{
 /// Lunghezza minima della nuova password (come per gli account creati dagli admin).
 const MIN_PASSWORD: usize = 10;
 
+/// Sezioni della pagina, nell'ordine: (id dell'ancora, icona, etichetta nel menu).
+const SECTIONS: [(&str, &str, &str); 8] = [
+    ("set-profile", "user", "Profilo"),
+    ("set-appearance", "palette", "Aspetto"),
+    ("set-calls", "phone", "Chiamate"),
+    ("set-shortcuts", "keyboard", "Scorciatoie"),
+    ("set-notifications", "bell", "Notifiche e suoni"),
+    ("set-password", "key", "Password"),
+    ("set-sessions", "monitor", "Sessioni attive"),
+    ("set-logout", "logout", "Esci"),
+];
+
 #[component]
 pub fn SettingsPage() -> Element {
+    let mut active = use_signal(|| SECTIONS[0].0.to_string());
+    // Evidenzia nel menu la sezione in vista mentre si scorre la pagina. `go` scorre fino
+    // a una sezione e per un attimo ignora lo scorrimento, così l'evidenziazione non salta
+    // sulle sezioni attraversate (o su quella accanto, se l'ultima è troppo corta).
+    use_future(move || async move {
+        let mut ev = document::eval(
+            r#"const page = document.querySelector(".page.settings");
+if (page) {
+  let last = "", lockUntil = 0;
+  // Su schermi stretti il menu è una fila orizzontale: la voce attiva va tenuta in vista.
+  const reveal = (id) => {
+    const nav = page.querySelector(".settings-nav");
+    const i = [...page.querySelectorAll(".settings-section")].findIndex((s) => s.id === id);
+    const b = nav && i >= 0 ? nav.children[i] : null;
+    if (b && nav.scrollWidth > nav.clientWidth) {
+      nav.scrollTo({ left: b.offsetLeft - (nav.clientWidth - b.offsetWidth) / 2, behavior: "smooth" });
+    }
+  };
+  const send = (id) => {
+    if (!id || id === last) return;
+    last = id;
+    reveal(id);
+    try { dioxus.send(id); } catch (_) {}
+  };
+  const spy = () => {
+    if (Date.now() < lockUntil) return;
+    const secs = [...page.querySelectorAll(".settings-section")];
+    if (!secs.length) return;
+    const top = page.getBoundingClientRect().top + 96;
+    let cur = secs[0].id;
+    for (const s of secs) if (s.getBoundingClientRect().top <= top) cur = s.id;
+    if (page.scrollTop + page.clientHeight >= page.scrollHeight - 4) cur = secs[secs.length - 1].id;
+    send(cur);
+  };
+  page.addEventListener("scroll", spy, { passive: true });
+  window.__faxSettingsGo = (id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    lockUntil = Date.now() + 900;
+    last = id;
+    reveal(id);
+    el.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  spy();
+}
+await new Promise(() => {});"#,
+        );
+        while let Ok(id) = ev.recv::<String>().await {
+            if *active.peek() != id {
+                active.set(id);
+            }
+        }
+    });
+    let mut go = move |id: &'static str| {
+        active.set(id.to_string());
+        document::eval(&format!(
+            "window.__faxSettingsGo && window.__faxSettingsGo({id:?})"
+        ));
+    };
+
     rsx! {
         div { class: "page settings scroll",
             div { class: "page-head",
@@ -25,15 +97,30 @@ pub fn SettingsPage() -> Element {
                     p { class: "muted", "Il tuo profilo, l'aspetto dell'app e la sicurezza dell'account." }
                 }
             }
-            div { class: "settings-stack",
-                ProfileCard {}
-                AppearanceCard {}
-                CallSettingsCard {}
-                ShortcutsCard {}
-                NotificationsCard {}
-                PasswordCard {}
-                SessionsCard {}
-                LogoutCard {}
+            div { class: "settings-layout",
+                nav { class: "settings-nav", aria_label: "Sezioni delle impostazioni",
+                    for (id, icon, label) in SECTIONS {
+                        button {
+                            key: "{id}",
+                            r#type: "button",
+                            class: if active() == id { "settings-nav-item active" } else { "settings-nav-item" },
+                            aria_current: if active() == id { "true" } else { "false" },
+                            onclick: move |_| go(id),
+                            Icon { name: icon }
+                            span { "{label}" }
+                        }
+                    }
+                }
+                div { class: "settings-stack",
+                    section { id: "set-profile", class: "settings-section", ProfileCard {} }
+                    section { id: "set-appearance", class: "settings-section", AppearanceCard {} }
+                    section { id: "set-calls", class: "settings-section", CallSettingsCard {} }
+                    section { id: "set-shortcuts", class: "settings-section", ShortcutsCard {} }
+                    section { id: "set-notifications", class: "settings-section", NotificationsCard {} }
+                    section { id: "set-password", class: "settings-section", PasswordCard {} }
+                    section { id: "set-sessions", class: "settings-section", SessionsCard {} }
+                    section { id: "set-logout", class: "settings-section", LogoutCard {} }
+                }
             }
         }
     }
