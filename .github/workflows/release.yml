@@ -124,7 +124,8 @@ jobs:
             mkdir -p ~/.android
             base64 -d <<<"$KEYSTORE" > ~/.android/debug.keystore
           else
-            echo "::warning::secret ANDROID_DEBUG_KEYSTORE assente: l'APK non si installerà sopra le versioni precedenti"
+            echo "::error::secret ANDROID_DEBUG_KEYSTORE assente: l'APK non si installerebbe sopra le versioni precedenti («App non installata»)"
+            exit 1
           fi
 
       - uses: dtolnay/rust-toolchain@stable
