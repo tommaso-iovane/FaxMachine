@@ -430,7 +430,11 @@ html.dark .seg.active { background: var(--surface-3); }
 /* Chat -------------------------------------------------------------------- */
 .chat { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .messages { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column-reverse; padding: 1rem 1.25rem .5rem; }
-.msg-row { display: flex; flex-direction: column; animation: msg-in .25s var(--ease) both; }
+/* `backwards`, non `both`: un'animazione di transform/opacity ancora «in effetto» crea uno
+   stacking context per riga, e in `column-reverse` la riga precedente (dopo nel DOM) copriva
+   la barra Rispondi/reazioni che le sale sopra. La riga in hover sta comunque sopra le altre. */
+.msg-row { position: relative; display: flex; flex-direction: column; animation: msg-in .25s var(--ease) backwards; }
+.msg-row:hover, .msg-row:focus-within { z-index: 2; }
 .msg-row.head { margin-top: .875rem; }
 .msg-row:not(.head) { margin-top: 2px; }
 .day-divider { display: flex; align-items: center; gap: .75rem; margin: 1rem 0 .25rem; color: var(--subtle); font-size: .75rem; font-weight: 500; }
@@ -756,6 +760,20 @@ html .post-composer.post-composer textarea.post-editor, html.dark .post-composer
   user-select: none; -webkit-user-select: none; cursor: default;
   transition: color .2s var(--ease);
 }
+/* Maniglie di ridimensionamento lungo i bordi (il bordo nativo di tao è di 5 px). In
+   alto restano sottili per non rubare spazio a trascinamento e pulsanti della barra. */
+.resize-handle { position: fixed; z-index: 10000; }
+.resize-handle.n { top: 0; left: 14px; right: 14px; height: 4px; cursor: ns-resize; }
+.resize-handle.s { bottom: 0; left: 14px; right: 14px; height: 7px; cursor: ns-resize; }
+.resize-handle.e { right: 0; top: 14px; bottom: 14px; width: 7px; cursor: ew-resize; }
+.resize-handle.w { left: 0; top: 14px; bottom: 14px; width: 7px; cursor: ew-resize; }
+.resize-handle.nw { top: 0; left: 0; width: 14px; height: 6px; cursor: nwse-resize; }
+.resize-handle.nw::after, .resize-handle.ne::after { content: ""; position: absolute; top: 0; width: 6px; height: 14px; }
+.resize-handle.nw::after { left: 0; }
+.resize-handle.ne { top: 0; right: 0; width: 14px; height: 6px; cursor: nesw-resize; }
+.resize-handle.ne::after { right: 0; }
+.resize-handle.sw { bottom: 0; left: 0; width: 14px; height: 14px; cursor: nesw-resize; }
+.resize-handle.se { bottom: 0; right: 0; width: 14px; height: 14px; cursor: nwse-resize; }
 /* Filo luminoso in basso: il viola del brand che sfuma ai lati. */
 .titlebar::after {
   content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 1px; pointer-events: none;
@@ -799,8 +817,39 @@ html .post-composer.post-composer textarea.post-editor, html.dark .post-composer
 @media (min-width: 769px) { .app-root.framed .sidebar-head { display: none; } }
 
 /* --- Impostazioni utente ---------------------------------------------------- */
-.settings-stack { display: flex; flex-direction: column; gap: 1.25rem; max-width: 44rem !important; padding-bottom: 1rem; }
-.page.settings .page-head { max-width: 44rem; }
+.settings-stack { display: flex; flex-direction: column; gap: 1.25rem; min-width: 0; max-width: 44rem; padding-bottom: 1rem; }
+.page.settings .page-head, .page.scroll > .settings-layout { max-width: 57rem; }
+/* Menu delle sezioni: colonna fissa a sinistra che resta in vista mentre si scorre. */
+.settings-layout { display: grid; grid-template-columns: 12rem minmax(0, 1fr); gap: 1.5rem; align-items: start; }
+.settings-nav {
+  position: sticky; top: 0; display: flex; flex-direction: column; gap: 2px;
+  max-height: calc(100dvh - 8rem); overflow-y: auto;
+}
+.settings-nav-item {
+  display: flex; align-items: center; gap: .55rem; width: 100%; padding: .45rem .65rem; border-radius: var(--radius);
+  color: var(--muted); font-size: .875rem; font-weight: 500; text-align: left;
+  transition: background-color .12s, color .12s;
+}
+.settings-nav-item .icon { flex: none; width: 1rem; height: 1rem; }
+.settings-nav-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-nav-item:hover { background: var(--surface-3); color: var(--text-strong); }
+.settings-nav-item.active { background: var(--primary-soft); color: var(--primary-soft-text); }
+.settings-nav-item:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.settings-section { scroll-margin-top: 1rem; }
+@media (max-width: 768px) {
+  /* Su schermi stretti il menu diventa una fila di schede scorrevole in cima. */
+  .settings-layout { grid-template-columns: minmax(0, 1fr); gap: .75rem; }
+  .settings-nav {
+    /* `top` negativo: l'elemento sticky si ferma al bordo del contenuto, dentro il padding
+       di `.page.scroll` (1rem su schermi stretti). */
+    top: -1rem; flex-direction: row; overflow-x: auto; max-height: none; z-index: 5;
+    margin: 0 -1rem; padding: .5rem 1rem;
+    background: var(--surface); scrollbar-width: none;
+  }
+  .settings-nav::-webkit-scrollbar { display: none; }
+  .settings-nav-item { width: auto; flex: none; }
+  .settings-section { scroll-margin-top: 3.25rem; }
+}
 .settings-stack > * { animation: fade-up .35s var(--ease) both; }
 .settings-stack > :nth-child(2) { animation-delay: .04s; }
 .settings-stack > :nth-child(3) { animation-delay: .08s; }
@@ -1252,6 +1301,8 @@ label.btn { position: relative; overflow: hidden; }
 .menu-volume { display: flex; align-items: center; gap: .625rem; padding: .375rem .625rem; font-size: .875rem; }
 .menu-volume input[type=range] { flex: 1; min-width: 0; accent-color: var(--primary); }
 .menu-volume .small { min-width: 2.75rem; text-align: right; font-variant-numeric: tabular-nums; }
+/* Volume oltre il 100%: amplificato, in evidenza. */
+.menu-volume .boost, .person-volume .boost { color: var(--warning, #d97706); font-weight: 600; }
 
 .profile-card { width: min(26rem, 100%); }
 .profile-banner { --h: 220; position: relative; height: 5.5rem; background: linear-gradient(135deg, hsl(var(--h) 70% 60%), hsl(calc(var(--h) + 40) 70% 50%)); }

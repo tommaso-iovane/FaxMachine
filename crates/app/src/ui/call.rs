@@ -19,6 +19,7 @@ use crate::{
         chat::Chat,
         files::EnableService,
         icons::{Avatar, Icon},
+        invite::InviteLinkCard,
         short_name,
     },
 };
@@ -196,6 +197,8 @@ fn room_name(store: &Store, room_id: &str) -> String {
 /// task `spawn_forever`, perché la lobby che l'ha avviata viene smontata
 /// appena la chiamata passa in «connessione».
 pub async fn join_call(store: Store, room_id: String, mic: bool, cam: bool) -> anyhow::Result<()> {
+    // Senza webcam la preferenza «camera accesa all'ingresso» non vale.
+    let cam = cam && *store.has_camera.peek();
     let api = store.api();
     let token = api.call_token(&room_id).await?;
     // Chi apre una chiamata vuota avvisa gli altri membri (squillo nei messaggi diretti).
@@ -344,6 +347,52 @@ fn notify(mut store: Store, text: String) {
     });
 }
 
+/// MXID da quello che si scrive per invitare: `@utente:server`, `utente:server`, `@utente`
+/// o `utente` (questi ultimi due sul proprio server).
+fn handle_to_mxid(input: &str, my_server: &str) -> Option<String> {
+    let h = input.trim().trim_start_matches('@');
+    if h.is_empty() || h.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(if h.contains(':') {
+        format!("@{h}")
+    } else {
+        format!("@{h}:{my_server}")
+    })
+}
+
+/// Aggiunge una persona alla chiamata in corso facendola squillare. Chi non è membro
+/// della stanza prima viene invitato: entra nella chiamata dopo aver accettato.
+pub fn add_to_call(store: Store, user_id: String) {
+    let Some(rid) = store.call.peek().room_id.clone() else {
+        return;
+    };
+    spawn_forever(async move {
+        let res: anyhow::Result<bool> = async {
+            let room = crate::matrix::room(&store.client(), &rid)?;
+            let member = crate::matrix::members(&room)
+                .await?
+                .iter()
+                .any(|m| m.user_id == user_id);
+            if !member {
+                crate::matrix::invite(&room, &user_id).await?;
+            }
+            crate::matrix::send_call_invite(&room, &user_id).await?;
+            Ok(member)
+        }
+        .await;
+        let name = short_name(&user_id);
+        match res {
+            Ok(true) => notify(store, format!("Squilla a {name}…")),
+            Ok(false) => notify(
+                store,
+                format!("Invito inviato a {name}: entrerà nella chiamata dopo averlo accettato"),
+            ),
+            Err(e) => store.set_error(format!("Invito non inviato a {name}: {e:#}")),
+        }
+    });
+}
+
 /// Esce dalla chiamata in corso (no-op se non si è in chiamata).
 pub async fn leave_call(mut store: Store) {
     if store.call.peek().room_id.is_none() {
@@ -388,7 +437,9 @@ await new Promise(() => {});"#,
         };
         match k.as_str() {
             "mic" if ready => toggle(store, "toggleMic").await,
-            "cam" if ready => toggle(store, "toggleCam").await,
+            "cam" if ready && (*store.has_camera.peek() || store.call.peek().media.cam) => {
+                toggle(store, "toggleCam").await
+            }
             "leave" if in_call => leave_call(store).await,
             _ => {}
         }
@@ -755,6 +806,7 @@ fn CallLobby(room_id: String) -> Element {
         });
     };
 
+    let has_camera = *store.has_camera.read();
     let people = inside();
     let n = people.len();
     let shown: Vec<_> = people.iter().take(6).cloned().collect();
@@ -796,10 +848,13 @@ fn CallLobby(room_id: String) -> Element {
                         Icon { name: pick(mic(), "mic", "mic-off") }
                         span { if mic() { "Microfono attivo" } else { "Microfono spento" } }
                     }
-                    button { r#type: "button", class: if cam() { "pref on" } else { "pref" },
-                        aria_pressed: "{cam()}", onclick: move |_| cam.toggle(),
-                        Icon { name: pick(cam(), "video", "video-off") }
-                        span { if cam() { "Camera attiva" } else { "Camera spenta" } }
+                    // Senza webcam il pulsante non serve (e la camera resta spenta).
+                    if has_camera {
+                        button { r#type: "button", class: if cam() { "pref on" } else { "pref" },
+                            aria_pressed: "{cam()}", onclick: move |_| cam.toggle(),
+                            Icon { name: pick(cam(), "video", "video-off") }
+                            span { if cam() { "Camera attiva" } else { "Camera spenta" } }
+                        }
                     }
                 }
                 button { class: "btn primary lg", disabled: busy(), onclick: join,
@@ -871,6 +926,7 @@ fn CallView(room_id: String) -> Element {
     let count = m.participants.len();
     let hands = m.participants.iter().filter(|p| p.hand > 0.0).count();
     let ready = !call.connecting;
+    let has_camera = *store.has_camera.read();
     let mut sb_open = use_signal(|| false);
     let mut fx_open = use_signal(|| false);
     // Spegnendo la webcam il pannello degli effetti si chiude (il pulsante sparisce).
@@ -927,10 +983,13 @@ fn CallView(room_id: String) -> Element {
                             onclick: move |_| { spawn(toggle(store, "toggleMic")); },
                             Icon { name: pick(m.mic, "mic", "mic-off") }
                         }
-                        Ctl { label: if m.cam { "Spegni camera" } else { "Accendi camera" },
-                            state: pick(m.cam, "", "off"), disabled: !ready, shortcut: keys.label(Action::Cam),
-                            onclick: move |_| { spawn(toggle(store, "toggleCam")); },
-                            Icon { name: pick(m.cam, "video", "video-off") }
+                        // Senza webcam niente pulsante (resta se la camera è accesa, per spegnerla).
+                        if has_camera || m.cam {
+                            Ctl { label: if m.cam { "Spegni camera" } else { "Accendi camera" },
+                                state: pick(m.cam, "", "off"), disabled: !ready, shortcut: keys.label(Action::Cam),
+                                onclick: move |_| { spawn(toggle(store, "toggleCam")); },
+                                Icon { name: pick(m.cam, "video", "video-off") }
+                            }
                         }
                         Ctl { label: if m.screen { "Interrompi condivisione" } else { "Condividi schermo" },
                             state: pick(m.screen, "on", ""), disabled: !ready,
@@ -1201,6 +1260,10 @@ fn CallEffects(cam: bool, on_close: EventHandler<()>) -> Element {
 /// si regola, si può solo silenziare.
 const NATIVE_MEDIA: bool = cfg!(all(feature = "desktop", target_os = "linux"));
 
+/// Volume massimo di una persona, in percentuale: oltre il 100% `call.js` amplifica con
+/// Web Audio (come `MAX_USER_VOLUME` lì).
+const MAX_USER_VOLUME: u32 = 200;
+
 /// Volume e silenziamento di una persona, solo per sé.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
@@ -1234,6 +1297,39 @@ fn set_user_audio(
         audio.write().remove(&user);
     } else {
         audio.write().insert(user, ua);
+    }
+}
+
+/// Tiene aggiornato `Store::has_camera`: controlla all'avvio, a ogni collegamento o
+/// scollegamento di un dispositivo (evento `devicechange`) e comunque ogni 10 secondi
+/// (il motore nativo del desktop Linux non ha eventi).
+pub async fn watch_camera(mut store: Store) {
+    loop {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        let has = Some(crate::rtc::has_camera().await);
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        let has = backend::devices(false)
+            .await
+            .ok()
+            .filter(|v| v["supported"].as_bool().unwrap_or(false))
+            .and_then(|v| v["hasCamera"].as_bool());
+        if let Some(has) = has
+            && *store.has_camera.peek() != has
+        {
+            store.has_camera.set(has);
+        }
+        if cfg!(all(feature = "desktop", target_os = "linux")) {
+            sleep_ms(10_000).await;
+        } else {
+            let _ = js(r#"const md = navigator.mediaDevices;
+await new Promise((resolve) => {
+  const done = () => { clearTimeout(t); if (md) md.removeEventListener("devicechange", done); resolve(); };
+  const t = setTimeout(done, 10000);
+  if (md) md.addEventListener("devicechange", done);
+});
+return null;"#)
+            .await;
+        }
     }
 }
 
@@ -1293,7 +1389,7 @@ pub fn CallUserControls(room_id: String, participant: Participant) -> Element {
         if !NATIVE_MEDIA {
             label { class: "menu-volume", title: "Volume di {p.name}, solo per te",
                 Icon { name: pick(ua.muted || ua.volume == 0, "volume-x", "volume") }
-                input { r#type: "range", min: 0, max: 100, step: 5, value: "{ua.volume}", disabled: ua.muted,
+                input { r#type: "range", min: 0, max: MAX_USER_VOLUME, step: 5, value: "{ua.volume}", disabled: ua.muted,
                     "aria-label": "Volume di {p.name}",
                     oninput: move |e: FormEvent| {
                         if let Ok(v) = e.value().parse::<u32>() {
@@ -1301,7 +1397,7 @@ pub fn CallUserControls(room_id: String, participant: Participant) -> Element {
                             set_user_audio(audio, user.clone(), UserAudio { volume: v, ..cur });
                         }
                     } }
-                span { class: "muted small", "{ua.volume}%" }
+                span { class: if ua.volume > 100 { "small boost" } else { "muted small" }, "{ua.volume}%" }
             }
         }
         button { r#type: "button", class: if ua.muted { "menu-item active" } else { "menu-item" }, role: "menuitemcheckbox",
@@ -1416,6 +1512,14 @@ fn PeopleList(room_id: String, participants: Vec<Participant>) -> Element {
         .any(|m| m.user_id == me && m.power >= 50);
     let mut open_audio = use_signal(|| None::<String>);
     let mute_rid = room_id.clone();
+    // Invito per handle (anche di chi non è nella stanza) e link d'invito.
+    let mut handle = use_signal(String::new);
+    let mut show_link = use_signal(|| false);
+    let my_server = me
+        .split_once(':')
+        .map(|(_, s)| s.to_string())
+        .unwrap_or_default();
+    let handle_mxid = handle_to_mxid(&handle(), &my_server);
 
     let row = move |p: Participant, pos: Option<usize>| {
         let ua = audio.read().get(&p.user).cloned().unwrap_or_default();
@@ -1463,7 +1567,7 @@ fn PeopleList(room_id: String, participants: Vec<Participant>) -> Element {
                         if !NATIVE_MEDIA {
                             label { class: "person-volume",
                                 span { class: "muted small", "Volume (solo per te)" }
-                                input { r#type: "range", min: 0, max: 100, value: "{ua.volume}", disabled: ua.muted,
+                                input { r#type: "range", min: 0, max: MAX_USER_VOLUME, step: 5, value: "{ua.volume}", disabled: ua.muted,
                                     oninput: {
                                         let user = p.user.clone();
                                         move |e: FormEvent| {
@@ -1473,7 +1577,7 @@ fn PeopleList(room_id: String, participants: Vec<Participant>) -> Element {
                                             }
                                         }
                                     } }
-                                span { class: "muted small", "{ua.volume}%" }
+                                span { class: if ua.volume > 100 { "small boost" } else { "muted small" }, "{ua.volume}%" }
                             }
                         }
                         label { class: "switch-inline",
@@ -1522,6 +1626,33 @@ fn PeopleList(room_id: String, participants: Vec<Participant>) -> Element {
                 div { class: "people-label", "In chiamata · {others.len()}" }
                 ul { class: "people-list",
                     for p in others { {row(p, None)} }
+                }
+            }
+            div { class: "people-label plain", Icon { name: "user-plus" } "Aggiungi persone" }
+            form { class: "people-invite",
+                onsubmit: move |e: FormEvent| {
+                    e.prevent_default();
+                    let uid = handle_to_mxid(&handle.peek(), &my_server);
+                    if let Some(uid) = uid {
+                        add_to_call(store, uid);
+                        handle.set(String::new());
+                    }
+                },
+                input { class: "input", value: "{handle}", placeholder: "@utente:server o utente",
+                    "aria-label": "Handle della persona da aggiungere alla chiamata",
+                    autocomplete: "off", spellcheck: "false",
+                    oninput: move |e| handle.set(e.value()) }
+                button { r#type: "submit", class: "btn sm primary", disabled: handle_mxid.is_none(),
+                    title: "Invita nella stanza (se serve) e fai squillare",
+                    Icon { name: "phone" } "Invita"
+                }
+            }
+            if show_link() {
+                InviteLinkCard { room_id: room_id.clone() }
+            } else {
+                button { r#type: "button", class: "btn sm ghost people-link-btn",
+                    onclick: move |_| show_link.set(true),
+                    Icon { name: "link" } "Invita con un link"
                 }
             }
             if !invitable.is_empty() {
@@ -1597,10 +1728,12 @@ pub fn CallDock() -> Element {
                     onclick: move |_| { spawn(toggle(store, "toggleMic")); },
                     Icon { name: pick(m.mic, "mic", "mic-off") }
                 }
-                button { r#type: "button", class: if m.cam { "icon-btn ghost sm" } else { "icon-btn ghost sm off" },
-                    title: hint(if m.cam { "Spegni camera" } else { "Accendi camera" }, &keys, Action::Cam), disabled: !ready,
-                    onclick: move |_| { spawn(toggle(store, "toggleCam")); },
-                    Icon { name: pick(m.cam, "video", "video-off") }
+                if *store.has_camera.read() || m.cam {
+                    button { r#type: "button", class: if m.cam { "icon-btn ghost sm" } else { "icon-btn ghost sm off" },
+                        title: hint(if m.cam { "Spegni camera" } else { "Accendi camera" }, &keys, Action::Cam), disabled: !ready,
+                        onclick: move |_| { spawn(toggle(store, "toggleCam")); },
+                        Icon { name: pick(m.cam, "video", "video-off") }
+                    }
                 }
                 button { r#type: "button", class: "icon-btn ghost sm", title: "Torna alla chiamata",
                     onclick: move |_| focus_call(store),
@@ -1721,6 +1854,29 @@ mod tests {
             "could not establish pc connection"
         );
         assert_eq!(js_message("boom"), "boom");
+    }
+
+    #[test]
+    fn handle_invito() {
+        let s = "fax.example";
+        assert_eq!(
+            handle_to_mxid("mario", s).as_deref(),
+            Some("@mario:fax.example")
+        );
+        assert_eq!(
+            handle_to_mxid(" @mario ", s).as_deref(),
+            Some("@mario:fax.example")
+        );
+        assert_eq!(
+            handle_to_mxid("@mario:altro.org", s).as_deref(),
+            Some("@mario:altro.org")
+        );
+        assert_eq!(
+            handle_to_mxid("mario:altro.org", s).as_deref(),
+            Some("@mario:altro.org")
+        );
+        assert_eq!(handle_to_mxid("  @ ", s), None);
+        assert_eq!(handle_to_mxid("ma rio", s), None);
     }
 
     #[test]

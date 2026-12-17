@@ -6,7 +6,11 @@
 //! (barra trasparente sopra il contenuto), quindi la barra disegna solo il
 //! titolo e lascia lo spazio a sinistra.
 
-use dioxus::desktop::{WindowEvent, tao::event::Event, use_window, use_wry_event_handler};
+use dioxus::desktop::{
+    WindowEvent,
+    tao::{event::Event, window::ResizeDirection},
+    use_window, use_wry_event_handler,
+};
 use dioxus::prelude::*;
 
 use crate::{
@@ -23,6 +27,10 @@ pub fn Titlebar() -> Element {
         move || window.is_maximized()
     });
     let mut focused = use_signal(|| true);
+    let mut fullscreen = use_signal({
+        let window = window.clone();
+        move || window.fullscreen().is_some()
+    });
 
     // Tiene allineato lo stato «massimizzata» (cambia anche da tastiera o dal
     // window manager) e quello del focus, che attenua la barra.
@@ -41,6 +49,10 @@ pub fn Titlebar() -> Element {
                         let m = window.is_maximized();
                         if *maximized.peek() != m {
                             maximized.set(m);
+                        }
+                        let f = window.fullscreen().is_some();
+                        if *fullscreen.peek() != f {
+                            fullscreen.set(f);
                         }
                     }
                     WindowEvent::Focused(f) => focused.set(*f),
@@ -86,7 +98,14 @@ pub fn Titlebar() -> Element {
         if mac { " mac" } else { "" }
     );
 
+    // Senza decorazioni il bordo per ridimensionare di tao è di soli 5 px: le maniglie
+    // HTML lungo i bordi lo allargano. Su macOS il bordo nativo c'è già.
+    let resizable = !mac && !maximized() && !fullscreen();
+
     rsx! {
+        if resizable {
+            ResizeHandles {}
+        }
         header { class: "{class}",
             onmousedown: move |e| {
                 // Solo tasto sinistro: il destro resta al menu contestuale.
@@ -124,6 +143,42 @@ pub fn Titlebar() -> Element {
                         onclick: move |_| w_close.close(),
                         Icon { name: "x" } }
                 }
+            }
+        }
+    }
+}
+
+/// Bordi e angoli della finestra senza decorazioni: premendo il tasto sinistro il
+/// ridimensionamento passa al window manager (`drag_resize_window`).
+#[component]
+fn ResizeHandles() -> Element {
+    let window = use_window();
+    const EDGES: [(&str, ResizeDirection); 8] = [
+        ("n", ResizeDirection::North),
+        ("s", ResizeDirection::South),
+        ("e", ResizeDirection::East),
+        ("w", ResizeDirection::West),
+        ("ne", ResizeDirection::NorthEast),
+        ("nw", ResizeDirection::NorthWest),
+        ("se", ResizeDirection::SouthEast),
+        ("sw", ResizeDirection::SouthWest),
+    ];
+    rsx! {
+        for (name, dir) in EDGES {
+            div {
+                key: "{name}",
+                class: "resize-handle {name}",
+                "aria-hidden": "true",
+                onmousedown: {
+                    let window = window.clone();
+                    move |e: MouseEvent| {
+                        if e.trigger_button() == Some(dioxus::html::input_data::MouseButton::Primary) {
+                            e.prevent_default();
+                            e.stop_propagation();
+                            let _ = window.drag_resize_window(dir);
+                        }
+                    }
+                },
             }
         }
     }

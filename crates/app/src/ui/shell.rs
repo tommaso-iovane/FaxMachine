@@ -27,6 +27,7 @@ pub fn Shell() -> Element {
     use_hook(move || {
         spawn(crate::ui::call::listen_shortcuts(store));
         spawn(crate::ui::call::listen_tile_menu(store));
+        spawn(crate::ui::call::watch_camera(store));
     });
     use_effect(move || {
         crate::ui::call::sync_in_call_flag(store.call.read().room_id.is_some());

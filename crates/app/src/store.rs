@@ -117,6 +117,9 @@ pub struct Store {
     pub profile: Signal<Option<String>>,
     /// Menu contestuale di un utente aperto (clic destro su avatar o nome).
     pub user_menu: Signal<Option<crate::ui::user::UserMenuAt>>,
+    /// C'è almeno una webcam: senza, i comandi della camera spariscono. Vero finché non
+    /// si sa (`ui::call::watch_camera`).
+    pub has_camera: Signal<bool>,
     preview_inflight: Signal<HashSet<String>>,
     tasks: Signal<Vec<Task>>,
 }
@@ -156,6 +159,7 @@ impl Store {
             pending_invite: Signal::new(None),
             profile: Signal::new(None),
             user_menu: Signal::new(None),
+            has_camera: Signal::new(true),
             preview_inflight: Signal::new(HashSet::new()),
             tasks: Signal::new(Vec::new()),
         }

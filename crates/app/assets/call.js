@@ -634,13 +634,76 @@
     const a = track.attach();
     a.dataset.sid = track.sid;
     a.dataset.user = participant ? mxid(participant) : "";
-    a.volume = (prefs().volume / 100) * userGain(a.dataset.user);
     audioHost.appendChild(a);
+    setElementGain(a, (prefs().volume / 100) * userGain(a.dataset.user));
+  }
+
+  // ---------- amplificazione oltre il 100% ----------
+  // `<audio>.volume` arriva al massimo a 1: oltre, l'audio passa da un GainNode e da un
+  // secondo elemento (che segue l'uscita audio scelta), mentre l'originale resta muto.
+  // L'originale va comunque tenuto in riproduzione: Chrome passa a Web Audio un flusso
+  // WebRTC remoto solo se un elemento lo sta riproducendo.
+  const MAX_USER_VOLUME = 200;
+  let boostCtx = null;
+  const boosts = new Map(); // <audio> di LiveKit → { src, gain, out }
+  function setElementGain(a, g) {
+    if (!(g > 1)) {
+      dropBoost(a);
+      a.muted = false;
+      a.volume = Math.max(0, Math.min(1, g || 0));
+      return;
+    }
+    const b = boosts.get(a) || makeBoost(a);
+    if (!b) { a.muted = false; a.volume = 1; return; }
+    a.muted = true;
+    a.volume = 1;
+    b.gain.gain.value = g;
+  }
+  function makeBoost(a) {
+    const stream = a.srcObject;
+    if (!stream || !stream.getAudioTracks || !stream.getAudioTracks().length) return null;
+    try {
+      if (!boostCtx) boostCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (boostCtx.state === "suspended") boostCtx.resume().catch(() => {});
+      const src = boostCtx.createMediaStreamSource(stream);
+      const gain = boostCtx.createGain();
+      const dst = boostCtx.createMediaStreamDestination();
+      src.connect(gain);
+      gain.connect(dst);
+      const out = document.createElement("audio");
+      out.autoplay = true;
+      out.dataset.boost = "1";
+      out.srcObject = dst.stream;
+      const sink = prefs().audioOutput;
+      if (sink && out.setSinkId) out.setSinkId(sink).catch(() => {});
+      audioHost.appendChild(out);
+      out.play().catch(() => {});
+      const b = { src, gain, out };
+      boosts.set(a, b);
+      return b;
+    } catch (e) {
+      console.warn("faxCall: amplificazione", e);
+      return null;
+    }
+  }
+  function dropBoost(a) {
+    const b = boosts.get(a);
+    if (!b) return;
+    boosts.delete(a);
+    try { b.src.disconnect(); b.gain.disconnect(); } catch (_) {}
+    b.out.srcObject = null;
+    b.out.remove();
+  }
+  function dropAllBoosts() {
+    for (const a of [...boosts.keys()]) dropBoost(a);
+  }
+  function sinkBoosts(id) {
+    for (const b of boosts.values()) if (b.out.setSinkId) b.out.setSinkId(id || "").catch(() => {});
   }
 
   // ---------- volume per persona (solo per sé, come su Discord) ----------
   const USER_AUDIO_KEY = "fax-call-user-audio";
-  // MXID → { volume: 0-100, muted }. Si salvano solo le persone diverse dal predefinito.
+  // MXID → { volume: 0-200, muted }. Si salvano solo le persone diverse dal predefinito.
   function userAudio() {
     try { return JSON.parse(localStorage.getItem(USER_AUDIO_KEY) || "{}") || {}; } catch (_) { return {}; }
   }
@@ -648,17 +711,17 @@
     const u = userAudio()[user];
     if (!u) return 1;
     if (u.muted) return 0;
-    return Math.max(0, Math.min(100, u.volume == null ? 100 : u.volume)) / 100;
+    return Math.max(0, Math.min(MAX_USER_VOLUME, u.volume == null ? 100 : u.volume)) / 100;
   }
   function applyVolumes() {
     if (!audioHost) return;
     const g = prefs().volume / 100;
-    for (const a of audioHost.querySelectorAll("audio")) a.volume = g * userGain(a.dataset.user || "");
+    for (const a of audioHost.querySelectorAll("audio:not([data-boost])")) setElementGain(a, g * userGain(a.dataset.user || ""));
   }
   function setUserAudio(user, patch) {
     const all = userAudio();
     const cur = Object.assign({ volume: 100, muted: false }, all[user] || {}, patch || {});
-    cur.volume = Math.max(0, Math.min(100, Math.round(Number(cur.volume) || 0)));
+    cur.volume = Math.max(0, Math.min(MAX_USER_VOLUME, Math.round(Number(cur.volume) || 0)));
     if (cur.volume === 100 && !cur.muted) delete all[user]; else all[user] = cur;
     try { localStorage.setItem(USER_AUDIO_KEY, JSON.stringify(all)); } catch (_) {}
     applyVolumes();
@@ -794,7 +857,7 @@
         if (topic !== SB_TOPIC) return;
         try { playSound(JSON.parse(new TextDecoder().decode(payload))); } catch (_) {}
       }))
-      .on(E.TrackUnsubscribed, guard((t) => { t.detach().forEach((e) => e.remove()); changed(); }))
+      .on(E.TrackUnsubscribed, guard((t) => { t.detach().forEach((e) => { dropBoost(e); e.remove(); }); changed(); }))
       .on(E.ParticipantConnected, guard(changed))
       .on(E.ParticipantDisconnected, guard(changed))
       .on(E.TrackMuted, guard(changed))
@@ -870,6 +933,7 @@
     pin = null;
     hd = { cam: false, screen: false };
     render();
+    dropAllBoosts();
     if (audioHost) audioHost.innerHTML = "";
     stopSounds();
     exitFull();
@@ -1220,7 +1284,10 @@
       try {
         if (next.audioInput !== before.audioInput) await r.switchActiveDevice("audioinput", next.audioInput || "default");
         if (next.videoInput !== before.videoInput && next.videoInput) await r.switchActiveDevice("videoinput", next.videoInput);
-        if (next.audioOutput !== before.audioOutput) await r.switchActiveDevice("audiooutput", next.audioOutput || "default");
+        if (next.audioOutput !== before.audioOutput) {
+          await r.switchActiveDevice("audiooutput", next.audioOutput || "default");
+          sinkBoosts(next.audioOutput);
+        }
       } catch (e) { console.warn("faxCall: cambio dispositivo", e); }
       if (next.bgEffect !== before.bgEffect || next.bgImage !== before.bgImage) {
         try { await applyEffect(); } catch (e) {
@@ -1252,7 +1319,7 @@
   // Dispositivi disponibili. Senza permessi i nomi sono vuoti: `ask` li chiede.
   async function devices(ask) {
     const md = navigator.mediaDevices;
-    if (!md || !md.enumerateDevices) return { supported: false, labels: false, sinks: false, audioinput: [], videoinput: [], audiooutput: [] };
+    if (!md || !md.enumerateDevices) return { supported: false, labels: false, sinks: false, hasCamera: false, audioinput: [], videoinput: [], audiooutput: [] };
     if (ask) {
       for (const c of [{ audio: true }, { video: true }]) {
         try { (await md.getUserMedia(c)).getTracks().forEach((t) => t.stop()); } catch (_) {}
@@ -1264,6 +1331,8 @@
       labels: list.some((d) => d.label),
       sinks: typeof HTMLMediaElement !== "undefined" && "setSinkId" in HTMLMediaElement.prototype,
       audioinput: [], videoinput: [], audiooutput: [],
+      // Prima del permesso le voci non hanno id né nome, ma ci sono: basta contarle.
+      hasCamera: list.some((d) => d.kind === "videoinput"),
     };
     // WebKitGTK può elencare lo stesso dispositivo più volte: un id compare una volta sola.
     const seen = new Set();

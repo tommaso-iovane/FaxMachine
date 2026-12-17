@@ -300,6 +300,14 @@ pub async fn devices() -> serde_json::Value {
         .unwrap_or_else(|| serde_json::json!({ "supported": false }))
 }
 
+/// C'è almeno una webcam V4L2. Non passa dal motore: elencare l'audio aprirebbe ogni
+/// volta un nuovo modulo audio di WebRTC.
+pub async fn has_camera() -> bool {
+    tokio::task::spawn_blocking(|| !camera::list().is_empty())
+        .await
+        .unwrap_or(true)
+}
+
 pub fn subscribe() -> watch::Receiver<MediaState> {
     engine().state.clone()
 }
