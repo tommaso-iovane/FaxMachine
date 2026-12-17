@@ -257,6 +257,15 @@ fn pasted_name(name: &str, content_type: &str, stamp: &str) -> String {
 }
 
 /// Carica i file nella cartella `__chat` della stanza e li annuncia in chat.
+/// Immagine negli appunti letta dall'app, per le webview che non la danno alla pagina
+/// (solo WebKitGTK sul desktop Linux; altrove la pagina basta e qui non arriva niente).
+async fn native_clipboard_image() -> Option<Vec<u8>> {
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    return crate::webview::clipboard_image().await;
+    #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+    None
+}
+
 async fn upload_files(
     store: Store,
     room_id: String,
@@ -878,6 +887,7 @@ fn Composer(
         let rid = paste_rid.clone();
         let token = token.clone();
         spawn(async move {
+            let native = cfg!(all(feature = "desktop", target_os = "linux"));
             let mut ev = document::eval(&format!(
                 r#"const token = {token:?};
 if (!window.__faxPaste) {{
@@ -888,10 +898,14 @@ if (!window.__faxPaste) {{
     if (!send) return;
     const files = [...((e.clipboardData && e.clipboardData.items) || [])]
       .filter((i) => i.kind === "file").map((i) => i.getAsFile()).filter(Boolean);
-    if (!files.length) return;
-    e.preventDefault();
     const d = new Date(), p = (n) => String(n).padStart(2, "0");
     const stamp = `${{d.getFullYear()}}-${{p(d.getMonth() + 1)}}-${{p(d.getDate())}} ${{p(d.getHours())}}.${{p(d.getMinutes())}}.${{p(d.getSeconds())}}`;
+    if (!files.length) {{
+      // WebKitGTK non passa le immagini: senza file né testo le legge l'app dagli appunti.
+      if ({native} && !(e.clipboardData && e.clipboardData.getData("text/plain"))) send({{ native: true, stamp }});
+      return;
+    }}
+    e.preventDefault();
     for (const f of files) {{
       const buf = new Uint8Array(await f.arrayBuffer());
       let bin = "";
@@ -905,11 +919,18 @@ await new Promise(() => {{}});"#
             ));
             while let Ok(v) = ev.recv::<serde_json::Value>().await {
                 use base64::Engine;
-                let ty = v["type"].as_str().unwrap_or_default().to_string();
-                let Ok(bytes) = base64::engine::general_purpose::STANDARD
-                    .decode(v["data"].as_str().unwrap_or_default())
-                else {
-                    continue;
+                let (ty, bytes) = if v["native"].as_bool() == Some(true) {
+                    let Some(png) = native_clipboard_image().await else {
+                        continue;
+                    };
+                    ("image/png".to_string(), png)
+                } else {
+                    let Ok(bytes) = base64::engine::general_purpose::STANDARD
+                        .decode(v["data"].as_str().unwrap_or_default())
+                    else {
+                        continue;
+                    };
+                    (v["type"].as_str().unwrap_or_default().to_string(), bytes)
                 };
                 let name = pasted_name(
                     v["name"].as_str().unwrap_or_default(),
