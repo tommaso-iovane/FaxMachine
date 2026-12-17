@@ -6,6 +6,13 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Stato attuale (aggiornato 2026-12-17)
 
+- **2026-12-17: aggiornamento Android, «App non installata»**. Verificato con `apksigner`
+  sugli APK delle release: v0.2.2 e v0.2.3 firmati con certificati diversi (secret
+  `ANDROID_DEBUG_KEYSTORE` mai impostato su GitHub) e `versionCode` sempre 1. Workflow ora
+  fallisce senza secret; `versionCode` dalla versione (sostituzione provata sul template
+  di dx 0.7.11, build Android completa **non** rifatta). **Da fare dall'utente**: impostare
+  il secret; chi ha già un APK installato deve disinstallarlo una volta.
+
 - **2026-12-17: 6 richieste** (resize finestra, menu Impostazioni, reazioni sotto il
   messaggio precedente, aggiungi alla chiamata, volume oltre il 100%, camera assente).
   Verificato con Chrome headless (puppeteer-core, `admin` + `admtest` in «Progetto Test»,
@@ -441,8 +448,10 @@ le date sono assolute (AAAA-MM-GG).
   spegnerlo); repo cambiabile a compile time con `FAX_UPDATE_REPO`.
 - **2026-12-17 — Release: versione mai più bassa dell'ultimo tag** (`release.yml`), e
   formato `X.Y.Z` obbligatorio. APK firmato con la debug.keystore del secret
-  `ANDROID_DEBUG_KEYSTORE` (base64) se presente: senza, ogni runner ha una chiave diversa
-  e Android rifiuta l'aggiornamento sopra l'app installata.
+  `ANDROID_DEBUG_KEYSTORE` (base64), **obbligatorio** dal 2026-12-17: senza il job Android
+  fallisce (prima era solo un warning e v0.2.2/v0.2.3 sono uscite con chiavi diverse →
+  «App non installata»). `versionCode` = MAGGIORE·10⁶ + MINORE·10³ + PATCH, scritto da
+  `scripts/build.sh` nel `build.gradle.kts` di dx (il template lo fissa a 1).
 - **2026-12-17 — Pulsanti del riquadro a schermo intero guidati da JS** (classe `full`,
   `idle` dopo 2,5 s senza movimento, anche il puntatore sparisce) invece che da `:hover`;
   il pulsante diventa «Esci dallo schermo intero».

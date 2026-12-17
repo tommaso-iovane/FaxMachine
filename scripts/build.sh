@@ -230,6 +230,19 @@ build_android() {
   sed -i.bak 's/Theme\.AppCompat\.Light\.NoActionBar/Theme.AppCompat.DayNight.NoActionBar/' \
     "$res/values/styles.xml" && rm -f "$res/values/styles.xml.bak"
 
+  # versionCode: il template di dx lo fissa a 1. Lo ricaviamo dalla versione
+  # (MAGGIORE*1000000 + MINORE*1000 + PATCH) così Android vede ogni release come più nuova.
+  local version code
+  version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
+  if [[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    code=$((BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 1000 + BASH_REMATCH[3]))
+    sed -i.bak "s/versionCode = [0-9]*/versionCode = $code/" "$project/app/build.gradle.kts" \
+      && rm -f "$project/app/build.gradle.kts.bak"
+    info "android: versionCode $code"
+  else
+    warn "android: versione «$version» non nel formato X.Y.Z, versionCode lasciato a 1"
+  fi
+
   # Come dx: assembleRelease solo se c'è una firma in [bundle.android], altrimenti l'APK
   # è firmato con la chiave di debug (installabile, ma non pubblicabile sul Play Store).
   local task=assembleDebug variant=debug
@@ -239,10 +252,9 @@ build_android() {
   info "gradle $task"
   (cd "$project" && chmod +x gradlew && ./gradlew --quiet "$task") || return 1
 
-  local apk version
+  local apk
   apk="$(ls "$project/app/build/outputs/apk/$variant"/*.apk 2>/dev/null | head -1)"
   [[ -n $apk ]] || { err "android: APK non trovato in $project/app/build/outputs/apk/$variant"; return 1; }
-  version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
   cp "$apk" "$out/fax-machine-${version:-dev}-$variant.apk"
   info "APK: $out/fax-machine-${version:-dev}-$variant.apk"
 }

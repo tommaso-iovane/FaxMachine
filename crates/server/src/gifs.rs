@@ -60,7 +60,7 @@ pub async fn search(
         ("per_page", per_page.as_str()),
         ("customer_id", customer.as_str()),
         ("locale", "it"),
-        ("content_filter", "medium"),
+        ("content_filter", "off"),
         ("format_filter", "gif,webp"),
     ];
     let endpoint = if term.is_empty() {
