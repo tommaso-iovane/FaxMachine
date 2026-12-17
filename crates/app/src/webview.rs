@@ -34,3 +34,15 @@ pub fn enable_media() {
         }
     });
 }
+
+/// Immagine negli appunti di sistema, in PNG. WebKitGTK non mette le immagini incollate
+/// in `clipboardData` (niente file nell'evento `paste`), quindi il composer le chiede qui.
+/// Va chiamata dal thread principale (quello del ciclo GTK, dove gira il VirtualDom).
+pub async fn clipboard_image() -> Option<Vec<u8>> {
+    let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+    let (tx, rx) = futures::channel::oneshot::channel();
+    clipboard.request_image(move |_, pixbuf| {
+        let _ = tx.send(pixbuf.and_then(|p| p.save_to_bufferv("png", &[]).ok()));
+    });
+    rx.await.ok().flatten()
+}

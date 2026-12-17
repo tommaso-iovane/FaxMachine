@@ -11,7 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 web = ["dioxus/web"]
-desktop = ["dioxus/desktop", "dep:webkit2gtk", "dep:webview2-com", "dep:livekit", "dep:v4l", "dep:zune-jpeg", "dep:jpeg-encoder", "dep:tract-tflite", "tokio/rt-multi-thread", "tokio/time", "tokio/macros"]
+desktop = ["dioxus/desktop", "dep:webkit2gtk", "dep:gtk", "dep:webview2-com", "dep:livekit", "dep:v4l", "dep:zune-jpeg", "dep:jpeg-encoder", "dep:tract-tflite", "tokio/rt-multi-thread", "tokio/time", "tokio/macros"]
 mobile = ["dioxus/mobile"]
 
 [dependencies]
@@ -50,6 +50,9 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] 
 # La versione deve coincidere con quella usata da wry.
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "=2.0.1", features = ["v2_38"], optional = true }
+# Immagini incollate nel composer: WebKitGTK non le passa alla pagina (`clipboardData` senza
+# file), quindi si leggono dagli appunti di GTK (`webview::clipboard_image`). Come wry.
+gtk = { version = "0.18", optional = true }
 # Chiamate native sul desktop Linux: la WebKitGTK delle distro non ha WebRTC, quindi il
 # media passa dal SDK Rust di LiveKit (libwebrtc), camera da V4L2, video alla webview in MJPEG.
 livekit = { version = "0.13", features = ["rustls-tls-native-roots"], optional = true }

@@ -6,6 +6,13 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Stato attuale (aggiornato 2026-12-17)
 
+- **2026-12-17: incolla immagini sul desktop Linux** (segnalato: funzionava solo sul web).
+  Se l'evento `paste` non ha file né testo, la pagina chiede all'app, che legge l'immagine
+  dagli appunti GTK (`webview::clipboard_image`, `request_image` → PNG). Clippy 0 warning
+  su desktop, nativo e wasm. Lettura GTK provata con una sonda gjs: con `GDK_BACKEND=x11`
+  legge il PNG messo con `wl-copy`; su Wayland nativo la sonda (senza finestra a fuoco) non
+  riceve nulla, com'è normale. **Non provato** dentro l'app vera.
+
 - **2026-12-17: 3 punti di `TODO.md`** (schermo intero, versione della release,
   aggiornamento automatico). Verificato: compilazione e clippy a 0 warning su nativo,
   desktop Linux, wasm, Windows (`x86_64-pc-windows-gnu`) e Android (`aarch64-linux-android`,
@@ -872,6 +879,11 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Lezioni apprese / insidie
 
+- 2026-12-17: WebKitGTK non mette le immagini incollate in `clipboardData` (nessun item
+  `file`), quindi sul desktop Linux le legge Rust dagli appunti GTK. Su Wayland GTK dà gli
+  appunti solo a una finestra a fuoco: va bene durante un incolla, ma non per provarlo da
+  uno script.
+
 - **2026-12-17 — v0.1.1 pubblicata dopo la v0.1.9**: il commit `f7b1ea5` aveva
   `version = "0.1.1"` in `Cargo.toml` (al posto di 0.1.10/0.1.11). Il workflow l'ha
   rilasciata perché il tag non esisteva; ora la guardia lo impedisce. La release e il tag
@@ -1179,7 +1191,7 @@ le date sono assolute (AAAA-MM-GG).
 - [ ] Confermare sulla piattaforma dell'utente che il pulsante a schermo intero ora resta.
 - [ ] Provare la rimozione del rumore con una voce vera (RNNoise/GTCRN) e misurare la CPU
       di GTCRN; portarla sul desktop Linux nativo (vedi decisioni 2026-12-16).
-- [ ] Provare l'incolla di immagini su desktop Linux (WebKitGTK), Windows e Android.
+- [ ] Provare l'incolla di immagini su desktop Linux (lettura dagli appunti GTK, 2026-12-17; X11 e Wayland), Windows e Android.
 - [ ] Provare la qualità HD in una chiamata vera (2026-12-11): nitidezza a 1080p, CPU con
       effetti webcam a 1080p, rampa della banda, ripubblicazione dello schermo al volo;
       sul desktop Linux nativo anche camera a 1080p (V4L2) e schermo 4K ridotto.
