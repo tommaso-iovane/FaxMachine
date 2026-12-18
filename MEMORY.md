@@ -4,7 +4,14 @@ Diario delle decisioni, dello stato e delle lezioni apprese. Va **aggiornato a f
 sessione di lavoro** (vedi `AGENTS.md`). Le voci più recenti vanno in cima a ogni sezione;
 le date sono assolute (AAAA-MM-GG).
 
-## Stato attuale (aggiornato 2026-12-17)
+## Stato attuale (aggiornato 2026-12-18)
+
+- **2026-12-18: AppImage bianco su Ubuntu 26.04** (v0.2.3). Causa trovata (vedi insidie);
+  `scripts/build.sh linux` ora alleggerisce l'AppImage (`slim_appimage`) e le note della
+  release consigliano il `.deb`. Verificato sul file 0.2.3 dell'utente: 131 → 53 MB, resta
+  solo `libxdo.so.3`, l'app parte e gira senza i messaggi dconf/gvfs/ibus, processi web e
+  interfaccia con la stessa WebKit 2.52.6. **Non provati**: la finestra vista dall'utente,
+  il passo nel workflow (squashfs-tools 4.5 di Ubuntu 22.04), altre distro.
 
 - **2026-12-18: canali vocali**. Verificato con Chrome headless (`admin` + `admtest`,
   «Canali E2E …», media finti): dialogo con tipo Testuale/Vocale, `admin` crea «riunioni»
@@ -447,6 +454,13 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+
+- **2026-12-18 — AppImage senza GLib/GTK/WebKitGTK incluse**: dopo `dx bundle` si estrae il
+  squashfs (offset = fine della tabella delle sezioni ELF del runtime), si tolgono le
+  librerie di `usr/lib` tranne `APPIMAGE_KEEP_LIBS` (`libxdo.so.3`) e si rimette insieme col
+  runtime originale (`mksquashfs -comp gzip`), senza appimagetool. Requisito per l'utente:
+  `libwebkit2gtk-4.1-0` di sistema, come il `.deb`. Scartato il bundle completo alla Tauri
+  (helper WebKit + percorso patchato): WebKit vecchia, pacchetto grande, fragile coi driver.
 
 - **2026-12-18 — Canali = stanze Matrix figlie** (richiesta dell'utente, «come Discord»):
   `m.space.child` nella stanza, `m.space.parent` + join rule `restricted` nel canale;
@@ -994,6 +1008,13 @@ le date sono assolute (AAAA-MM-GG).
   dal tema dell'Activity.
 
 ## Lezioni apprese / insidie
+
+- **2026-12-18 — AppImage di dx = WebKit mista**: linuxdeploy (senza plugin gtk) include
+  libwebkit2gtk/GLib di Ubuntu 22.04 (WebKit 2.50.4, GLib 2.72.4) ma non gli helper;
+  libwebkit avvia `/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitWebProcess` di sistema
+  (2.52.6 su 26.04) → finestra bianca. Visto da `/proc/<pid>/maps` dei processi figli.
+  Variabili `WEBKIT_DISABLE_*`, `GDK_BACKEND` e AppArmor non c'entrano. Se mai si torna a
+  includere WebKit, vanno inclusi anche gli helper.
 
 - **2026-12-18 — ICE di rustc sulla cache incrementale** con due sessioni che compilano
   insieme nello stesso `target/`: `CARGO_INCREMENTAL=0` per ripartire.
