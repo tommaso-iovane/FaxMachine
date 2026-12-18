@@ -1371,6 +1371,12 @@ le date sono assolute (AAAA-MM-GG).
   perché termina la shell. Usare `kill $(pgrep -x fax-server)`.
 
 ## Da fare
+- [ ] Release 0.4.2 (2026-12-18, prima con i pacchetti del 2026-12-18; la 0.4.1 è uscita prima
+      del merge della PR #1): controllare il workflow (squashfs-tools/`unsquashfs -o` e
+      `dpkg-shlibdeps` in CI, `+crt-static` e bootstrapper WebView2, plist macOS) e provare
+      l'AppImage pubblicato su Ubuntu 26.04.
+- [ ] Condivisione schermo scattosa sul desktop Linux nativo (segnalata 2026-12-18, rispetto
+      a Windows/WebView2): misurare fps e CPU della catena libwebrtc → JPEG → MJPEG `<img>`.
 - [ ] Cancellare release e tag v0.1.1 su GitHub (pubblicati per errore il 2026-12-16).
 - [ ] Creare il secret `ANDROID_DEBUG_KEYSTORE` (`base64 -w0 ~/.android/debug.keystore`)
       perché gli APK delle release si installino uno sopra l'altro.
