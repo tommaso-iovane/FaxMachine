@@ -295,6 +295,102 @@ impl Homeserver {
         Err(ApiError::Upstream(format!("invite: {status} {body}")))
     }
 
+    // ---------------- canali ----------------
+
+    /// Crea un canale della stanza `parent`: una stanza Matrix creata dal bot, figlia di
+    /// `parent` (`m.space.parent`), in cui entra liberamente chi è membro di `parent`
+    /// (join rule `restricted`). I membri attuali vengono invitati; ruoli, regole degli
+    /// ospiti e cifratura si copiano da `parent`. Il creatore è il bot, così chi crea il
+    /// canale non diventa un proprietario intoccabile (stanze v12). Il collegamento
+    /// `m.space.child` nella stanza lo aggiunge il client: il bot non ha i permessi.
+    pub async fn create_channel(&self, parent: &str, name: &str) -> ApiResult<String> {
+        let state = |room: &str, kind: &str| {
+            format!("/_matrix/client/v3/rooms/{}/state/{kind}/", enc(room))
+        };
+        let create = self
+            .bot_json(
+                reqwest::Method::GET,
+                &format!("{}?format=event", state(parent, "m.room.create")),
+                None,
+            )
+            .await?;
+        let levels = self
+            .bot_json(
+                reqwest::Method::GET,
+                &state(parent, "m.room.power_levels"),
+                None,
+            )
+            .await?;
+        let encryption = self
+            .bot_json(
+                reqwest::Method::GET,
+                &state(parent, "m.room.encryption"),
+                None,
+            )
+            .await
+            .ok();
+        let members = self.joined_members(parent).await?.unwrap_or_default();
+        let server = self
+            .bot_user_id
+            .split_once(':')
+            .map(|(_, s)| s.to_string())
+            .unwrap_or_default();
+        let mut initial = vec![
+            json!({ "type": "m.room.join_rules", "state_key": "", "content": {
+                "join_rule": "restricted",
+                "allow": [{ "type": "m.room_membership", "room_id": parent }],
+            }}),
+            json!({ "type": "m.space.parent", "state_key": parent,
+                "content": { "via": [server], "canonical": true } }),
+        ];
+        if let Some(enc) = encryption {
+            initial.push(json!({ "type": "m.room.encryption", "state_key": "", "content": enc }));
+        }
+        let invite: Vec<&String> = members.iter().filter(|m| **m != self.bot_user_id).collect();
+        let created = self
+            .bot_json(
+                reqwest::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some(&json!({
+                    "name": name,
+                    "preset": "private_chat",
+                    "visibility": "private",
+                    "initial_state": initial,
+                    "invite": invite,
+                })),
+            )
+            .await?;
+        let room_id = created["room_id"]
+            .as_str()
+            .ok_or_else(|| ApiError::Upstream("createRoom senza room_id".into()))?
+            .to_string();
+        // Ruoli: quelli della stanza, più i suoi creatori come proprietari. Il bot resta
+        // com'è (creatore nelle v12, già a 100 nelle versioni precedenti).
+        let mut pl = self
+            .bot_json(
+                reqwest::Method::GET,
+                &state(&room_id, "m.room.power_levels"),
+                None,
+            )
+            .await?;
+        let pl_users = channel_users(&pl, &levels, &create, &self.bot_user_id);
+        pl["users"] = Value::Object(pl_users);
+        pl["events_default"] = levels["events_default"].clone();
+        if pl["events_default"].is_null() {
+            pl["events_default"] = json!(0);
+        }
+        if let Some(post) = levels["events"].get(shared::BOARD_POST_EVENT_TYPE) {
+            pl["events"][shared::BOARD_POST_EVENT_TYPE] = post.clone();
+        }
+        self.bot_json(
+            reqwest::Method::PUT,
+            &state(&room_id, "m.room.power_levels"),
+            Some(&pl),
+        )
+        .await?;
+        Ok(room_id)
+    }
+
     async fn admin_room(&self) -> ApiResult<String> {
         if let Some(id) = self.admin_room_id.read().await.clone() {
             return Ok(id);
@@ -616,9 +712,41 @@ fn is_creator(create: &Value, sender: Option<&str>, user_id: &str) -> bool {
             .is_some_and(|a| a.iter().any(|c| c.as_str() == Some(user_id))))
 }
 
+/// Utenti del `m.room.power_levels` di un canale nuovo: quelli del canale (il bot),
+/// quelli della stanza madre e i suoi creatori come proprietari.
+fn channel_users(
+    channel: &Value,
+    parent: &Value,
+    create: &Value,
+    bot: &str,
+) -> serde_json::Map<String, Value> {
+    let mut users = channel["users"].as_object().cloned().unwrap_or_default();
+    if let Some(p) = parent["users"].as_object() {
+        for (u, l) in p {
+            if u != bot {
+                users.insert(u.clone(), l.clone());
+            }
+        }
+    }
+    let content = &create["content"];
+    let creators = create["sender"].as_str().into_iter().chain(
+        content["additional_creators"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str),
+    );
+    for c in creators {
+        if c != bot {
+            users.insert(c.to_string(), json!(shared::OWNER_POWER));
+        }
+    }
+    users
+}
+
 #[cfg(test)]
 mod power_tests {
-    use super::{is_creator, power_of};
+    use super::{channel_users, is_creator, power_of};
     use serde_json::json;
 
     #[test]
@@ -641,5 +769,18 @@ mod power_tests {
             Some("@a:x"),
             "@a:x"
         ));
+    }
+
+    #[test]
+    fn ruoli_del_canale() {
+        let channel = json!({ "users": { "@bot:x": 100 } });
+        let parent = json!({ "users": { "@bot:x": 0, "@m:x": 50, "@g:x": -10 } });
+        let create = json!({ "sender": "@o:x", "content": { "additional_creators": ["@o2:x"] } });
+        let u = channel_users(&channel, &parent, &create, "@bot:x");
+        assert_eq!(u["@bot:x"], 100);
+        assert_eq!(u["@m:x"], 50);
+        assert_eq!(u["@g:x"], -10);
+        assert_eq!(u["@o:x"], 100);
+        assert_eq!(u["@o2:x"], 100);
     }
 }

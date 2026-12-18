@@ -231,7 +231,7 @@ html.dark {
 .ctl:active .ctl-icon { transform: scale(.94); }
 .ctl.off .ctl-icon { background: var(--call-off-bg); color: var(--call-off-fg); }
 .ctl.off:hover .ctl-icon { background: var(--call-off-hover); }
-.ctl.on .ctl-icon { background: var(--primary); color: #fff; }
+.ctl.on .ctl-icon { background: var(--primary); color: var(--on-primary); }
 .ctl.on.hand .ctl-icon { background: var(--hand); color: #1c1917; }
 .ctl.danger .ctl-icon { background: var(--danger); color: #fff; width: 3.75rem; border-radius: 1.5rem; }
 .ctl.danger:hover .ctl-icon { background: var(--danger-hover); }

@@ -88,6 +88,15 @@ pub struct Store {
     pub call_view: Signal<bool>,
     /// Messaggi diretti e menzioni non letti per stanza (badge nella barra laterale).
     pub unread: Signal<HashMap<String, u32>>,
+    /// Canale aperto per ogni stanza (id della stanza Matrix del canale; manca = General).
+    pub channel: Signal<HashMap<String, String>>,
+    /// Canale vocale mostrato nella scheda «Chiamata» di ogni stanza (manca = General).
+    pub voice: Signal<HashMap<String, String>>,
+    /// Bacheche segnate come lette in questa sessione (ms), in attesa che gli account
+    /// data arrivino con la sync.
+    board_seen: Signal<HashMap<String, u64>>,
+    /// Menu contestuale di una stanza o di un canale (clic destro nella barra laterale).
+    pub room_menu: Signal<Option<crate::ui::shell::RoomMenuAt>>,
     /// Chiamata in arrivo (banner globale con suoneria), vedi `notify`.
     pub incoming: Signal<Option<crate::notify::IncomingCall>>,
     /// Verifica di una sessione in corso (dialogo globale).
@@ -147,6 +156,10 @@ impl Store {
             incoming: Signal::new(None),
             verification: Signal::new(None),
             unread: Signal::new(HashMap::new()),
+            channel: Signal::new(HashMap::new()),
+            voice: Signal::new(HashMap::new()),
+            board_seen: Signal::new(HashMap::new()),
+            room_menu: Signal::new(None),
             display_name: Signal::new(None),
             dark: Signal::new(false),
             avatars: Signal::new(HashMap::new()),
@@ -410,6 +423,139 @@ impl Store {
         self.paginating.write().remove(&key);
     }
 
+    /// Istante fino al quale la bacheca della stanza (o canale) è letta.
+    fn board_read_ts(&self, room_id: &str) -> u64 {
+        let synced = self
+            .rooms
+            .read()
+            .iter()
+            .find(|r| r.room_id == room_id)
+            .and_then(|r| r.board_read)
+            .unwrap_or(0);
+        let local = self.board_seen.read().get(room_id).copied().unwrap_or(0);
+        synced.max(local)
+    }
+
+    /// Post della bacheca di altri utenti non ancora letti (badge accanto al canale).
+    pub fn board_unread(&self, room_id: &str) -> u32 {
+        let read = self.board_read_ts(room_id);
+        let me = self
+            .client
+            .peek()
+            .as_ref()
+            .and_then(|c| c.user_id().map(|u| u.to_string()))
+            .unwrap_or_default();
+        self.timelines
+            .read()
+            .get(room_id)
+            .map(|list| {
+                list.iter()
+                    .filter(|i| {
+                        matches!(i.kind, matrix::ItemKind::Post { .. })
+                            && i.sender != me
+                            && i.ts > read
+                    })
+                    .count() as u32
+            })
+            .unwrap_or(0)
+    }
+
+    /// Non letti di un canale: post della bacheca più messaggi diretti e menzioni.
+    pub fn channel_unread(&self, room_id: &str) -> u32 {
+        self.board_unread(room_id) + self.unread.read().get(room_id).copied().unwrap_or(0)
+    }
+
+    /// Non letti di una stanza: i suoi e quelli di tutti i suoi canali.
+    pub fn room_unread(&self, room: &RoomInfo) -> u32 {
+        self.channel_unread(&room.room_id)
+            + room
+                .children
+                .iter()
+                .map(|c| self.channel_unread(c))
+                .sum::<u32>()
+    }
+
+    /// Segna letta la bacheca fino a `ts` (di default l'ultimo post caricato), anche sugli
+    /// altri dispositivi.
+    pub fn mark_board_read(mut self, room_id: &str, ts: Option<u64>) {
+        let ts = ts.unwrap_or_else(|| {
+            self.timelines
+                .peek()
+                .get(room_id)
+                .and_then(|l| {
+                    l.iter()
+                        .filter(|i| matches!(i.kind, matrix::ItemKind::Post { .. }))
+                        .map(|i| i.ts)
+                        .max()
+                })
+                .unwrap_or(0)
+                .max(crate::net::now_ms())
+        });
+        if self
+            .board_seen
+            .peek()
+            .get(room_id)
+            .is_some_and(|t| *t >= ts)
+        {
+            return;
+        }
+        self.board_seen.write().insert(room_id.to_string(), ts);
+        let Some(client) = self.client.peek().clone() else {
+            return;
+        };
+        let rid = room_id.to_string();
+        spawn_forever(async move {
+            if let Ok(room) = matrix::room(&client, &rid)
+                && let Err(e) = crate::channels::set_board_read(&room, ts).await
+            {
+                tracing::warn!("bacheca non segnata come letta: {e:#}");
+            }
+        });
+    }
+
+    /// «Segna come letto» dal menu: bacheca, menzioni e ricevuta di lettura della stanza
+    /// (o canale) e, per una stanza, di tutti i suoi canali.
+    pub fn mark_read(mut self, room_id: &str, with_channels: bool) {
+        let mut ids = vec![room_id.to_string()];
+        if with_channels && let Some(r) = self.rooms.peek().iter().find(|r| r.room_id == room_id) {
+            ids.extend(r.children.iter().cloned());
+        }
+        for id in &ids {
+            if self.unread.peek().contains_key(id) {
+                self.unread.write().remove(id);
+            }
+            self.mark_board_read(id, None);
+        }
+        let Some(client) = self.client.peek().clone() else {
+            return;
+        };
+        spawn_forever(async move {
+            for id in ids {
+                if let Ok(room) = matrix::room(&client, &id) {
+                    let _ = matrix::mark_read(&room).await;
+                }
+            }
+        });
+    }
+
+    /// Canale aperto della stanza (la stanza stessa per «General»).
+    pub fn open_channel(&self, room_id: &str) -> String {
+        self.channel
+            .read()
+            .get(room_id)
+            .cloned()
+            .unwrap_or_else(|| room_id.to_string())
+    }
+
+    /// Canale vocale della scheda «Chiamata» (la stanza stessa per «General»).
+    pub fn open_voice(&self, room_id: &str) -> String {
+        self.voice
+            .read()
+            .get(room_id)
+            .cloned()
+            .unwrap_or_else(|| room_id.to_string())
+    }
+
     /// Apre (o crea) il messaggio diretto con `user_id` e lo seleziona.
     pub async fn open_dm(mut self, user_id: &str) -> bool {
         let bot = self.bot();
@@ -518,6 +664,36 @@ impl Store {
                                 spawn_forever(async move {
                                     let _ = room.join().await;
                                 });
+                            }
+                        }
+                        // Canali delle stanze in cui si è entrati: come su Discord se ne fa
+                        // parte da soli (invito del backend o join rule `restricted`).
+                        for parent in list.iter().filter(|r| !r.invited && r.parent.is_none()) {
+                            for child in &parent.children {
+                                let joined = list.iter().any(|r| &r.room_id == child && !r.invited);
+                                if !joined && joining.insert(child.clone()) {
+                                    let (c, child) = (client.clone(), child.clone());
+                                    spawn_forever(async move {
+                                        if let Err(e) =
+                                            crate::channels::join_channel(&c, &child).await
+                                        {
+                                            tracing::warn!("canale {child} non raggiunto: {e:#}");
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        // Bacheca mai segnata come letta: per le stanze già esistenti vale
+                        // «letta fino ad ora» (niente badge per tutti i post vecchi), per i
+                        // canali nuovi conta tutto.
+                        for r in list.iter().filter(|r| {
+                            !r.invited
+                                && r.dm.is_none()
+                                && r.parent.is_none()
+                                && r.board_read.is_none()
+                        }) {
+                            if !self.board_seen.peek().contains_key(&r.room_id) {
+                                self.mark_board_read(&r.room_id, Some(crate::net::now_ms()));
                             }
                         }
                         // Prima la stanza aperta, poi le altre.
@@ -672,6 +848,10 @@ impl Store {
         self.display_name.set(None);
         crate::notify::dismiss(self);
         self.unread.set(HashMap::new());
+        self.channel.set(HashMap::new());
+        self.voice.set(HashMap::new());
+        self.board_seen.set(HashMap::new());
+        self.room_menu.set(None);
         self.verification.set(None);
         self.view.set(View::Rooms);
     }

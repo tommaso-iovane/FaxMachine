@@ -204,6 +204,20 @@ pub fn Board(room_id: String) -> Element {
         }
     });
     let loaded = store.is_loaded(&room_id, crate::store::History::Board);
+    // Gli ospiti leggono e commentano, ma non pubblicano.
+    let can_post = store
+        .rooms
+        .read()
+        .iter()
+        .find(|r| r.room_id == room_id)
+        .is_none_or(|r| r.can_post);
+    // Aprendo la bacheca i post nuovi risultano letti (badge nella barra laterale).
+    let read_rid = room_id.clone();
+    use_effect(move || {
+        if store.board_unread(&read_rid) > 0 {
+            store.mark_board_read(&read_rid, None);
+        }
+    });
 
     let items: Vec<TimelineItem> = store
         .timelines
@@ -236,9 +250,12 @@ pub fn Board(room_id: String) -> Element {
             div { class: "page-head",
                 div {
                     h2 { "Bacheca" }
-                    p { class: "muted", "Annunci e discussioni della stanza." }
+                    p { class: "muted",
+                        if can_post { "Annunci e discussioni del canale." }
+                        else { "Annunci e discussioni del canale. Come ospite puoi leggere e commentare." }
+                    }
                 }
-                if !composing() {
+                if !composing() && can_post {
                     button { class: "btn primary", onclick: move |_| composing.set(true),
                         Icon { name: "plus" }
                         "Nuovo post"

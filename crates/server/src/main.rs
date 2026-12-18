@@ -2,6 +2,7 @@ mod admin;
 mod admin_reply;
 mod auth;
 mod calls;
+mod channels;
 mod config;
 mod error;
 mod files;
@@ -120,6 +121,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/rooms/{room_id}/call-token", post(calls::call_token))
         .route("/rooms/{room_id}/call/mute", post(calls::mute_participant))
         .route("/rooms/{room_id}/invites", post(invites::create))
+        .route("/rooms/{room_id}/channels", post(channels::create))
         .route("/invites/{token}", get(invites::info))
         .route("/invites/{token}/accept", post(invites::accept))
         .route(

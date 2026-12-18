@@ -661,6 +661,20 @@ impl Api {
         .await
     }
 
+    /// Crea un canale della stanza (solo moderatori): restituisce l'id della stanza Matrix
+    /// del canale, ancora da collegare alla stanza con `m.space.child`.
+    pub async fn create_channel(&self, room_id: &str, name: &str) -> anyhow::Result<String> {
+        let r: shared::ChannelCreated = self
+            .post(
+                &format!("/rooms/{}/channels", enc(room_id)),
+                &shared::CreateChannelRequest {
+                    name: name.to_string(),
+                },
+            )
+            .await?;
+        Ok(r.room_id)
+    }
+
     /// Anteprima di un link d'invito.
     pub async fn invite_info(&self, token: &str) -> anyhow::Result<InviteInfo> {
         self.get(&format!("/invites/{}", enc(token))).await

@@ -32,14 +32,46 @@ pub fn Shell() -> Element {
     use_effect(move || {
         crate::ui::call::sync_in_call_flag(store.call.read().room_id.is_some());
     });
-    // Aprendo una stanza i suoi DM e menzioni non letti si azzerano.
+    // Aprendo una stanza (o un canale) i suoi DM e menzioni non letti si azzerano.
     use_effect(move || {
         let selected = store.selected.read().clone();
         if *store.view.read() == View::Rooms
             && let Some(rid) = selected
-            && store.unread.peek().contains_key(&rid)
         {
-            store.unread.write().remove(&rid);
+            let open = store.open_channel(&rid);
+            for id in [rid, open] {
+                if store.unread.peek().contains_key(&id) {
+                    store.unread.write().remove(&id);
+                }
+            }
+        }
+    });
+    // Un canale selezionato direttamente (ricerca, notifica, ultimo aperto) si apre
+    // dentro la sua stanza.
+    use_effect(move || {
+        let selected = store.selected.read().clone();
+        let Some(sel) = selected else { return };
+        let parent = {
+            let rooms = store.rooms.read();
+            rooms
+                .iter()
+                .find(|r| r.room_id == sel)
+                .and_then(|r| r.parent.as_ref())
+                .and_then(|p| {
+                    rooms
+                        .iter()
+                        .find(|r| &r.room_id == p && r.children.contains(&sel))
+                })
+                .map(|p| (p.room_id.clone(), p.voice.contains(&sel)))
+        };
+        if let Some((p, voice)) = parent {
+            if voice {
+                store.voice.write().insert(p.clone(), sel);
+                store.call_focus.set(true);
+            } else {
+                store.channel.write().insert(p.clone(), sel);
+            }
+            store.selected.set(Some(p));
         }
     });
     // Ricorda l'ultima stanza aperta, per riaprirla al prossimo accesso.
@@ -67,10 +99,26 @@ pub fn Shell() -> Element {
         .and_then(|c| c.user_id().map(|u| u.to_string()))
         .unwrap_or_default();
     let q = filter().trim().to_lowercase();
+    // I canali stanno sotto la loro stanza, non nell'elenco (anche da invitati, in attesa
+    // dell'ingresso automatico).
+    let channel_ids: std::collections::HashSet<String> = {
+        let rooms = store.rooms.read();
+        rooms
+            .iter()
+            .flat_map(|r| r.children.iter().cloned())
+            .chain(rooms.iter().filter_map(|r| {
+                r.parent
+                    .as_ref()
+                    .filter(|p| rooms.iter().any(|x| &x.room_id == *p))
+                    .map(|_| r.room_id.clone())
+            }))
+            .collect()
+    };
     let matching: Vec<_> = store
         .rooms
         .read()
         .iter()
+        .filter(|r| !channel_ids.contains(&r.room_id))
         .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q))
         .cloned()
         .collect();
@@ -83,8 +131,7 @@ pub fn Shell() -> Element {
     let invites = rooms.iter().filter(|r| r.invited).count();
     let selected = store.selected.read().clone();
     let view = *store.view.read();
-    let unread = store.unread.read().clone();
-    let archived_unread: u32 = archived.iter().filter_map(|r| unread.get(&r.room_id)).sum();
+    let archived_unread: u32 = archived.iter().map(|r| store.room_unread(r)).sum();
     // Cercando, le archiviate che corrispondono si vedono subito; così anche se quella
     // aperta è archiviata.
     let show_archived = archive_open()
@@ -133,7 +180,7 @@ pub fn Shell() -> Element {
                         ul { class: "room-list",
                             for r in pinned {
                                 RoomItem { key: "{r.room_id}", active: view == View::Rooms && selected.as_deref() == Some(r.room_id.as_str()),
-                                    unread: unread.get(&r.room_id).copied(), room: r, on_select: move |_| sidebar_open.set(false) }
+                                    unread: store.room_unread(&r), room: r, on_select: move |_| sidebar_open.set(false) }
                             }
                         }
                     }
@@ -151,7 +198,7 @@ pub fn Shell() -> Element {
                         }
                         for r in rooms {
                             RoomItem { key: "{r.room_id}", active: view == View::Rooms && selected.as_deref() == Some(r.room_id.as_str()),
-                                unread: unread.get(&r.room_id).copied(), room: r, on_select: move |_| sidebar_open.set(false) }
+                                unread: store.room_unread(&r), room: r, on_select: move |_| sidebar_open.set(false) }
                         }
                     }
                     div { class: "nav-label",
@@ -167,7 +214,7 @@ pub fn Shell() -> Element {
                         }
                         for r in dms {
                             RoomItem { key: "{r.room_id}", active: view == View::Rooms && selected.as_deref() == Some(r.room_id.as_str()),
-                                unread: unread.get(&r.room_id).copied(), room: r, on_select: move |_| sidebar_open.set(false) }
+                                unread: store.room_unread(&r), room: r, on_select: move |_| sidebar_open.set(false) }
                         }
                     }
                     if !archived.is_empty() {
@@ -182,7 +229,7 @@ pub fn Shell() -> Element {
                             ul { class: "room-list archived",
                                 for r in archived {
                                     RoomItem { key: "{r.room_id}", active: view == View::Rooms && selected.as_deref() == Some(r.room_id.as_str()),
-                                        unread: unread.get(&r.room_id).copied(), room: r, on_select: move |_| sidebar_open.set(false) }
+                                        unread: store.room_unread(&r), room: r, on_select: move |_| sidebar_open.set(false) }
                                 }
                             }
                         }
@@ -271,6 +318,7 @@ pub fn Shell() -> Element {
             CallNoticeToast {}
             crate::ui::chat::ImageViewer {}
             crate::ui::user::UserMenu {}
+            RoomMenu {}
             crate::ui::user::ProfileDialog {}
             crate::ui::invite::PendingInviteDialog {}
             crate::ui::search::SearchPanel {}
@@ -291,7 +339,7 @@ pub fn Shell() -> Element {
 fn RoomItem(
     room: matrix::RoomInfo,
     active: bool,
-    unread: Option<u32>,
+    unread: u32,
     on_select: EventHandler<()>,
 ) -> Element {
     let mut store = use_context::<Store>();
@@ -336,12 +384,17 @@ fn RoomItem(
     };
     rsx! {
         li { class: "room-item",
+            div { class: "room-row",
             button {
                 class,
                 title: room.dm.clone().unwrap_or_default(),
                 oncontextmenu: {
-                    let dm = room.dm.clone();
-                    move |e: MouseEvent| if let Some(d) = &dm { crate::ui::user::open_menu(store, d, &e) }
+                    let (dm, rid, invited) = (room.dm.clone(), room.room_id.clone(), room.invited);
+                    move |e: MouseEvent| match &dm {
+                        Some(d) => crate::ui::user::open_menu(store, d, &e),
+                        None if !invited => open_room_menu(store, &rid, false, &e),
+                        None => {}
+                    }
                 },
                 onclick: move |_| {
                     store.selected.set(Some(id.clone()));
@@ -354,8 +407,8 @@ fn RoomItem(
                     Avatar { seed: room.room_id.clone(), label: room.name.clone(), size: "sm", square: true }
                 }
                 span { class: "nav-text", "{room.name}" }
-                if let Some(n) = unread {
-                    span { class: "badge", title: if room.dm.is_some() { "Messaggi non letti" } else { "Menzioni non lette" }, "{n}" }
+                if unread > 0 {
+                    span { class: "badge", title: if room.dm.is_some() { "Messaggi non letti" } else { "Post e menzioni non letti" }, "{unread}" }
                 }
                 if room.invited {
                     span { class: "dot", title: if room.dm.is_some() { "Nuova conversazione" } else { "Invito in attesa" } }
@@ -380,6 +433,459 @@ fn RoomItem(
                             archive(unpin, Some(!archived));
                         },
                         Icon { name: "archive" }
+                    }
+                }
+            }
+            }
+            if active && room.dm.is_none() && !room.invited {
+                ChannelList { room: room.clone(), on_select }
+            }
+        }
+    }
+}
+
+/// Canali della stanza aperta, sotto la sua voce (come la colonna dei canali di Discord):
+/// i testuali («General», cioè la stanza stessa, e poi gli altri in ordine alfabetico) e i
+/// vocali, con chi è collegato.
+#[component]
+fn ChannelList(room: matrix::RoomInfo, on_select: EventHandler<()>) -> Element {
+    let mut store = use_context::<Store>();
+    // Dialogo «Nuovo canale» aperto: `Some(true)` per un canale vocale.
+    let mut creating = use_signal(|| None::<bool>);
+    let mut voice_users = use_signal(std::collections::HashMap::<String, Vec<String>>::new);
+    // Chi è nei canali vocali della stanza: aggiornato ogni 8 secondi finché è aperta.
+    let poll_rid = room.room_id.clone();
+    use_future(move || {
+        let rid = poll_rid.clone();
+        async move {
+            loop {
+                let ids: Vec<String> = std::iter::once(rid.clone())
+                    .chain(
+                        store
+                            .rooms
+                            .peek()
+                            .iter()
+                            .find(|r| r.room_id == rid)
+                            .map(|r| r.voice.clone())
+                            .unwrap_or_default(),
+                    )
+                    .collect();
+                let api = store.api.peek().clone();
+                if let Some(api) = api {
+                    let mut found = std::collections::HashMap::new();
+                    for id in ids {
+                        if let Ok(users) = api.call_participants(&id).await
+                            && !users.is_empty()
+                        {
+                            found.insert(id, users);
+                        }
+                    }
+                    if *voice_users.peek() != found {
+                        voice_users.set(found);
+                    }
+                }
+                matrix_sdk::sleep::sleep(std::time::Duration::from_secs(8)).await;
+            }
+        }
+    });
+
+    let open = store.open_channel(&room.room_id);
+    let parent = room.room_id.clone();
+    let names = |ids: &[String]| -> Vec<(String, String)> {
+        let rooms = store.rooms.read();
+        let mut v: Vec<(String, String)> = ids
+            .iter()
+            .filter_map(|c| {
+                rooms
+                    .iter()
+                    .find(|r| &r.room_id == c && !r.invited)
+                    .map(|r| (c.clone(), r.name.clone()))
+            })
+            .collect();
+        v.sort_by_key(|(_, n)| n.to_lowercase());
+        v
+    };
+    let text_ids: Vec<String> = room
+        .children
+        .iter()
+        .filter(|c| !room.voice.contains(c))
+        .cloned()
+        .collect();
+    let mut texts = names(&text_ids);
+    texts.insert(0, (parent.clone(), crate::channels::GENERAL.to_string()));
+    let mut voices = names(&room.voice);
+    voices.insert(0, (parent.clone(), crate::channels::GENERAL.to_string()));
+
+    // Nella chiamata in corso i partecipanti si vedono subito, con microfono e voce.
+    let call = store.call.read().clone();
+    let live: Vec<(String, String, bool, bool)> = {
+        let mut seen = std::collections::HashSet::new();
+        call.media
+            .participants
+            .iter()
+            .filter(|p| seen.insert(p.user.clone()))
+            .map(|p| (p.user.clone(), p.name.clone(), p.mic, p.speaking))
+            .collect()
+    };
+    let users_of = |id: &str| -> Vec<(String, String, bool, bool)> {
+        if call.is_in(id) && !call.connecting {
+            return live.clone();
+        }
+        voice_users
+            .read()
+            .get(id)
+            .map(|u| {
+                u.iter()
+                    .map(|uid| (uid.clone(), crate::ui::short_name(uid), true, false))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let can = room.can_channels;
+    rsx! {
+        div { class: "channel-section",
+            div { class: "channel-label",
+                span { "Canali testuali" }
+                if can {
+                    button { r#type: "button", class: "icon-btn ghost xs", title: "Nuovo canale testuale",
+                        onclick: move |_| creating.set(Some(false)), Icon { name: "plus" } }
+                }
+            }
+            ul { class: "channel-list", role: "list",
+                for (id, name) in texts {
+                    {
+                        let unread = store.channel_unread(&id);
+                        let general = id == parent;
+                        let mut class = String::from("channel-item");
+                        if open == id { class.push_str(" active"); }
+                        if unread > 0 { class.push_str(" unread"); }
+                        rsx! {
+                            li { key: "{id}",
+                                button { r#type: "button", class,
+                                    onclick: {
+                                        let (id, parent) = (id.clone(), parent.clone());
+                                        move |_| {
+                                            if general {
+                                                store.channel.write().remove(&parent);
+                                            } else {
+                                                store.channel.write().insert(parent.clone(), id.clone());
+                                            }
+                                            store.selected.set(Some(parent.clone()));
+                                            store.view.set(View::Rooms);
+                                            on_select.call(());
+                                        }
+                                    },
+                                    oncontextmenu: {
+                                        let id = id.clone();
+                                        move |e: MouseEvent| open_room_menu(store, &id, general, &e)
+                                    },
+                                    Icon { name: "hash" }
+                                    span { class: "nav-text", "{name}" }
+                                    if unread > 0 { span { class: "badge", title: "Post e menzioni non letti", "{unread}" } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "channel-label",
+                span { "Canali vocali" }
+                if can {
+                    button { r#type: "button", class: "icon-btn ghost xs", title: "Nuovo canale vocale",
+                        onclick: move |_| creating.set(Some(true)), Icon { name: "plus" } }
+                }
+            }
+            ul { class: "channel-list", role: "list",
+                for (id, name) in voices {
+                    {
+                        let general = id == parent;
+                        let here = call.is_in(&id);
+                        let users = users_of(&id);
+                        let class = if here { "channel-item voice active" } else { "channel-item voice" };
+                        let title = if here { "Torna alla chiamata" } else { "Entra nel canale vocale" };
+                        rsx! {
+                            li { key: "v-{id}",
+                                button { r#type: "button", class, title,
+                                    onclick: {
+                                        let (id, parent) = (id.clone(), parent.clone());
+                                        move |_| {
+                                            on_select.call(());
+                                            let (id, parent) = (id.clone(), parent.clone());
+                                            open_voice(store, &parent, &id);
+                                            if !store.call.peek().is_in(&id) {
+                                                spawn(async move {
+                                                    let res = crate::ui::call::join_with_prefs(store, id).await;
+                                                    store.report(res);
+                                                });
+                                            }
+                                        }
+                                    },
+                                    oncontextmenu: {
+                                        let id = id.clone();
+                                        move |e: MouseEvent| open_room_menu(store, &id, general, &e)
+                                    },
+                                    Icon { name: "volume" }
+                                    span { class: "nav-text", "{name}" }
+                                    if !users.is_empty() { span { class: "voice-count", title: "Persone collegate", "{users.len()}" } }
+                                }
+                                if !users.is_empty() {
+                                    ul { class: "voice-users",
+                                        for (uid, uname, mic, speaking) in users {
+                                            li { key: "{uid}", class: if speaking { "voice-user speaking" } else { "voice-user" },
+                                                oncontextmenu: {
+                                                    let uid = uid.clone();
+                                                    move |e: MouseEvent| crate::ui::user::open_menu(store, &uid, &e)
+                                                },
+                                                crate::ui::user::UserAvatar { user_id: uid.clone(), label: uname.clone(), size: "sm", interactive: false }
+                                                span { class: "nav-text", "{uname}" }
+                                                if !mic { span { class: "voice-muted", title: "Microfono spento", Icon { name: "mic-off" } } }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(voice) = creating() {
+            CreateChannelDialog { parent: room.room_id.clone(), voice, on_close: move |_| creating.set(None) }
+        }
+    }
+}
+
+/// Mostra nella scheda «Chiamata» della stanza `parent` il canale vocale `id` (la stanza
+/// stessa per «General») e la apre.
+pub fn open_voice(mut store: Store, parent: &str, id: &str) {
+    if id == parent {
+        if store.voice.peek().contains_key(parent) {
+            store.voice.write().remove(parent);
+        }
+    } else {
+        store
+            .voice
+            .write()
+            .insert(parent.to_string(), id.to_string());
+    }
+    store.selected.set(Some(parent.to_string()));
+    store.view.set(View::Rooms);
+    store.call_focus.set(true);
+}
+
+fn channel_icon(voice: bool) -> &'static str {
+    if voice { "volume" } else { "hash" }
+}
+
+/// Dove aprire il menu contestuale di una stanza o di un canale.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomMenuAt {
+    pub room_id: String,
+    /// Voce «General»: riguarda solo la stanza, non i suoi canali.
+    pub general: bool,
+    pub x: f64,
+    pub y: f64,
+}
+
+fn open_room_menu(mut store: Store, room_id: &str, general: bool, e: &MouseEvent) {
+    e.prevent_default();
+    e.stop_propagation();
+    let p = e.client_coordinates();
+    store.room_menu.set(Some(RoomMenuAt {
+        room_id: room_id.to_string(),
+        general,
+        x: p.x,
+        y: p.y,
+    }));
+}
+
+/// Menu contestuale di stanze e canali: «Segna come letto» e, per i moderatori,
+/// «Elimina canale».
+#[component]
+fn RoomMenu() -> Element {
+    let mut store = use_context::<Store>();
+    let mut confirm = use_signal(|| false);
+    let Some(at) = store.room_menu.read().clone() else {
+        return rsx! {};
+    };
+    let (info, parent) = {
+        let rooms = store.rooms.read();
+        let info = rooms.iter().find(|r| r.room_id == at.room_id).cloned();
+        let parent = info
+            .as_ref()
+            .and_then(|i| i.parent.as_ref())
+            .and_then(|p| {
+                rooms
+                    .iter()
+                    .find(|r| &r.room_id == p && r.children.contains(&at.room_id))
+            })
+            .cloned();
+        (info, parent)
+    };
+    let Some(info) = info else {
+        return rsx! {};
+    };
+    let mut close = move || {
+        confirm.set(false);
+        store.room_menu.set(None);
+    };
+    let is_channel = parent.is_some();
+    let title = if at.general {
+        crate::channels::GENERAL.to_string()
+    } else if is_channel {
+        let voice = parent
+            .as_ref()
+            .is_some_and(|p| p.voice.contains(&info.room_id));
+        format!("{} {}", if voice { "🔊" } else { "#" }, info.name)
+    } else {
+        info.name.clone()
+    };
+    let unread = if at.general || is_channel {
+        store.channel_unread(&info.room_id)
+    } else {
+        store.room_unread(&info)
+    };
+    let can_delete = parent.as_ref().is_some_and(|p| p.can_channels);
+    let style = format!(
+        "left: min({}px, calc(100vw - 15rem)); top: max(.5rem, min({}px, calc(100vh - 10rem)));",
+        at.x, at.y
+    );
+    let rid = info.room_id.clone();
+    let general = at.general;
+    rsx! {
+        div { class: "menu-backdrop",
+            onclick: move |_| close(),
+            oncontextmenu: move |e| { e.prevent_default(); close(); },
+        }
+        div { class: "context-menu", role: "menu", style: "{style}",
+            onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { close() },
+            div { class: "context-menu-head",
+                div { class: "list-meta",
+                    strong { "{title}" }
+                    span { if unread > 0 { "{unread} non letti" } else { "Tutto letto" } }
+                }
+            }
+            button { r#type: "button", class: "menu-item", role: "menuitem",
+                onmounted: move |e| async move { let _ = e.set_focus(true).await; },
+                onclick: {
+                    let rid = rid.clone();
+                    move |_| { close(); store.mark_read(&rid, !general); }
+                },
+                Icon { name: "check" } "Segna come letto"
+            }
+            if can_delete && let Some(p) = parent.clone() {
+                button { r#type: "button", class: "menu-item danger", role: "menuitem",
+                    onclick: {
+                        let rid = rid.clone();
+                        move |_| {
+                            if !confirm() { confirm.set(true); return; }
+                            close();
+                            let (rid, pid) = (rid.clone(), p.room_id.clone());
+                            if store.channel.peek().get(&pid) == Some(&rid) {
+                                store.channel.write().remove(&pid);
+                            }
+                            dioxus::core::spawn_forever(async move {
+                                if let Some(room) = store.report(matrix::room(&store.client(), &pid)) {
+                                    store.report(crate::channels::unlink_channel(&room, &rid).await);
+                                }
+                            });
+                        }
+                    },
+                    Icon { name: "trash" }
+                    if confirm() { "Conferma eliminazione" } else { "Elimina canale" }
+                }
+            }
+        }
+    }
+}
+
+/// Crea un canale nella stanza: il backend crea la stanza Matrix, il client la collega
+/// alla stanza (`m.space.child`), ci entra e la apre.
+#[component]
+fn CreateChannelDialog(parent: String, voice: bool, on_close: EventHandler<()>) -> Element {
+    let mut store = use_context::<Store>();
+    let mut name = use_signal(String::new);
+    let mut voice = use_signal(move || voice);
+    let mut busy = use_signal(|| false);
+    let submit = move |evt: FormEvent| {
+        evt.prevent_default();
+        let parent = parent.clone();
+        let n = name().trim().to_string();
+        if n.is_empty() {
+            return;
+        }
+        busy.set(true);
+        let is_voice = voice();
+        spawn(async move {
+            let res: anyhow::Result<String> = async {
+                let client = store.client();
+                let id = store.api().create_channel(&parent, &n).await?;
+                let room = matrix::room(&client, &parent)?;
+                crate::channels::link_channel(&room, &id, is_voice).await?;
+                crate::channels::join_channel(&client, &id).await?;
+                Ok(id)
+            }
+            .await;
+            if let Some(id) = store.report(res) {
+                if is_voice {
+                    // Come su Discord, il canale vocale appena creato non fa entrare in
+                    // chiamata: se ne apre l'anteprima.
+                    open_voice(store, &parent, &id);
+                } else {
+                    store.channel.write().insert(parent.clone(), id);
+                    store.selected.set(Some(parent.clone()));
+                    store.view.set(View::Rooms);
+                }
+                on_close.call(());
+            }
+            busy.set(false);
+        });
+    };
+    rsx! {
+        div { class: "modal-backdrop", onclick: move |_| on_close.call(()),
+            form { class: "modal", onclick: move |e| e.stop_propagation(), onsubmit: submit,
+                div { class: "modal-head",
+                    div {
+                        h2 { "Nuovo canale" }
+                        p { class: "muted", "File e membri restano della stanza." }
+                    }
+                    button { r#type: "button", class: "icon-btn ghost sm", title: "Chiudi",
+                        onclick: move |_| on_close.call(()), Icon { name: "x" } }
+                }
+                div { class: "modal-body",
+                    div { class: "field", role: "radiogroup", aria_label: "Tipo di canale",
+                        label { "Tipo di canale" }
+                        button { r#type: "button", class: if voice() { "kind-option" } else { "kind-option active" },
+                            role: "radio", aria_checked: !voice(), onclick: move |_| voice.set(false),
+                            Icon { name: "hash" }
+                            span { class: "kind-text",
+                                strong { "Testuale" }
+                                span { class: "muted", "Chat e bacheca, per messaggi, post e allegati." }
+                            }
+                        }
+                        button { r#type: "button", class: if voice() { "kind-option active" } else { "kind-option" },
+                            role: "radio", aria_checked: voice(), onclick: move |_| voice.set(true),
+                            Icon { name: "volume" }
+                            span { class: "kind-text",
+                                strong { "Vocale" }
+                                span { class: "muted", "Chiamata con voce, video e condivisione schermo." }
+                            }
+                        }
+                    }
+                    div { class: "field",
+                        label { r#for: "cn", "Nome del canale" }
+                        div { class: "input-icon",
+                            Icon { name: channel_icon(voice()) }
+                            input { id: "cn", class: "input", value: "{name}", required: true, maxlength: 80,
+                                autofocus: true, placeholder: "es. annunci",
+                                oninput: move |e| name.set(e.value()) }
+                        }
+                    }
+                }
+                div { class: "modal-foot",
+                    button { r#type: "button", class: "btn", onclick: move |_| on_close.call(()), "Annulla" }
+                    button { r#type: "submit", class: "btn primary", disabled: busy() || name().trim().is_empty(),
+                        if busy() { Icon { name: "loader", class: "spin" } "Creazione…" } else { "Crea canale" }
                     }
                 }
             }

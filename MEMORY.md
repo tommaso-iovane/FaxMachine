@@ -6,6 +6,34 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Stato attuale (aggiornato 2026-12-17)
 
+- **2026-12-18: canali vocali**. Verificato con Chrome headless (`admin` + `admtest`,
+  «Canali E2E …», media finti): dialogo con tipo Testuale/Vocale, `admin` crea «riunioni»
+  (si apre la sua anteprima, nessuna chiamata), `admtest` lo vede; clic → si entra subito;
+  sotto il canale compaiono `admin` e poi `admin` + `admtest` (l'altro lo vede entro 8 s);
+  pannello «Canali E2E · riunioni»; intestazione «🔊 riunioni» nella scheda Chiamata, «#
+  General» in chat. Clippy 0 warning nativo/desktop/wasm, test 37 + 31. **Non provati**:
+  audio vero tra due persone in un canale vocale, desktop Linux nativo, mobile, eliminazione
+  di un canale vocale con gente dentro.
+
+- **2026-12-18: canali, ruoli e badge della bacheca**. Verificato con Chrome headless
+  (puppeteer-core, `admin` + `admtest`, stanza nuova «Canali E2E …», build web di sviluppo,
+  backend `:8090`): `admtest` promosso Moderatore dal select in Membri, crea «annunci»;
+  `admin` ci entra da solo e lo vede nell'elenco; post di `admtest` → badge «1» su
+  «annunci» e sulla stanza; tasto destro → «Segna come letto» toglie entrambi e resta letto
+  dopo un nuovo login; `admtest` Ospite: niente «Nuovo post» né «Nuovo canale», ma scrive in
+  chat. Clippy 0 warning su nativo, desktop e wasm; test server 31, app 37. **Non provati**:
+  «Elimina canale» (solo visto nel menu), stanze cifrate con canali, un utente che entra
+  nella stanza dopo la creazione del canale (join `restricted` automatico), mobile.
+
+- **2026-12-17: tavolozze di colori** (Impostazioni → Aspetto). Predefinita (Chiaro/Scuro/
+  Sistema), Catppuccin Latte/Frappé/Macchiato/Mocha, Dracula, Nord, Gruvbox, Tokyo Night,
+  Solarized e «I tuoi colori» (sfondo, testo, primario). Verificato in Chrome headless con
+  pagina di prova (main.css + call.css + theme.js, senza l'app): colori applicati, tema
+  predefinito invariato, testo scuro sul primario pastello, passaggi tra tavolozze e
+  `toggle()`. Clippy senza warning nei file toccati su nativo, wasm e desktop. **Non
+  provati**: la scheda Impostazioni dentro l'app vera, `<input type=color>` su WebKitGTK,
+  WebView2 e Android.
+
 - **2026-12-17: aggiornamento Android, «App non installata»**. Verificato con `apksigner`
   sugli APK delle release: v0.2.2 e v0.2.3 firmati con certificati diversi (secret
   `ANDROID_DEBUG_KEYSTORE` mai impostato su GitHub) e `versionCode` sempre 1. Workflow ora
@@ -419,6 +447,46 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+
+- **2026-12-18 — Canali = stanze Matrix figlie** (richiesta dell'utente, «come Discord»):
+  `m.space.child` nella stanza, `m.space.parent` + join rule `restricted` nel canale;
+  «General» è la stanza stessa (nessuna migrazione). Chat e bacheca sono del canale; file,
+  chiamata e membri della stanza. Il canale lo crea il **bot** (`POST
+  /api/rooms/{id}/channels`, moderatori), così chi lo crea non ne diventa creatore
+  intoccabile (v12): ruoli, `events_default` e livello dei post copiati dalla stanza, membri
+  invitati; il client poi scrive `m.space.child` (il bot non ha potere nella stanza) ed entra.
+  I client entrano da soli nei canali mancanti a ogni `RoomsChanged` (`channels::join_channel`).
+  Elimina = `m.space.child` vuoto. Kick/uscita/ruoli dalla scheda Membri valgono anche nei canali.
+- **2026-12-18 — Canali vocali** (richiesta dell'utente): canali figli come i testuali, con
+  `"it.faxmachine.kind": "voice"` nel contenuto di `m.space.child` (`RoomInfo::voice`); la
+  chiamata LiveKit è quella della stanza Matrix del canale, quindi token, mute e partecipanti
+  funzionano senza cambi al server. «General» vocale = la chiamata della stanza di sempre.
+  `Store::voice` dice quale canale vocale mostra la scheda «Chiamata» (`shell::open_voice`,
+  usato anche da `focus_room_call`). Clic sul canale = entra subito (`join_with_prefs`), come
+  Discord; entrare in un canale vocale non invia l'avviso di chiamata. Chi è dentro:
+  `call-participants` ogni 8 s per i vocali della stanza aperta, dal vivo (microfono, voce)
+  per la propria chiamata.
+- **2026-12-18 — Ruoli per stanza = power level** (`shared::*_POWER`): Proprietario 100
+  (o creatore v12), Moderatore 50, Membro 0, Ospite −10. Al primo cambio di ruolo la stanza
+  riceve `events_default: -10` e `it.faxmachine.board.post: 0`: gli ospiti scrivono, reagiscono
+  e commentano ma non pubblicano post, non invitano, non creano canali. Solo i proprietari
+  cambiano ruoli (`m.room.power_levels` richiede 100).
+- **2026-12-18 — Post non letti** = post di altri con `ts` > account data di stanza
+  `it.faxmachine.board_read` `{ts}` (vale su tutti i dispositivi), calcolati dalle bacheche
+  già precaricate. Assente: stanza = «letta fino ad ora» (scritto subito, niente badge per i
+  post vecchi), canale = 0. Aprire la bacheca o «Segna come letto» (tasto destro su stanza o
+  canale; sulla stanza vale per tutti i canali) aggiorna il valore; il badge somma anche
+  menzioni/DM di `Store::unread`.
+
+- **2026-12-17 — Tavolozze in `theme.js`**: ogni tavolozza ha ~12 colori base; `vars()` ne
+  ricava tutte le variabili CSS (anche `--call-*`) e le scrive come stile inline su `<html>`,
+  che vince su `:root`/`html.dark` senza toccare i fogli di stile. La tavolozza decide anche
+  la classe `dark`. Chiavi localStorage: `fax-palette` (id; assente = predefinita, che usa
+  ancora `fax-theme`) e `fax-palette-custom` (JSON `{bg,text,primary}`, il resto derivato).
+  `--on-primary` (bianco o scuro, il più contrastato) sostituisce `#fff` sopra il primario;
+  con testo scuro si aggiunge la classe `primary-light` (colori della sintassi nelle bolle
+  proprie). `toggle()` della barra laterale torna alla tavolozza predefinita. Per aggiungere
+  una tavolozza basta una voce in `PRESETS`: la UI la legge da `faxTheme.palettes()`.
 
 - **2026-12-17 — Volume per persona fino al 200%**: oltre 1 `<audio>.volume` non basta.
   `call.js` (`setElementGain`) fa passare l'audio da `MediaStreamSource → GainNode →
@@ -926,6 +994,13 @@ le date sono assolute (AAAA-MM-GG).
   dal tema dell'Activity.
 
 ## Lezioni apprese / insidie
+
+- **2026-12-18 — ICE di rustc sulla cache incrementale** con due sessioni che compilano
+  insieme nello stesso `target/`: `CARGO_INCREMENTAL=0` per ripartire.
+
+- **2026-12-17 — rsx: niente `if` come valore di una prop di componente**
+  (`Icon { name: if x { "a" } else { "b" } }` dà «expected `&str`, found `String`» su tutto
+  il blocco `rsx!`). Usare un metodo o una variabile calcolata fuori.
 
 - 2026-12-17: **un'animazione CSS con `fill-mode: both` su transform/opacity crea uno
   stacking context per sempre**. Le righe della chat ne avevano uno a testa e, in

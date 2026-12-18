@@ -24,10 +24,7 @@ use matrix_sdk::{
         api::error::ErrorKind,
         events::{
             AnyMessageLikeEventContent, AnySyncTimelineEvent, Mentions,
-            room::{
-                message::{FormattedBody, RoomMessageEventContent},
-                power_levels::UserPowerLevel,
-            },
+            room::message::{FormattedBody, RoomMessageEventContent},
         },
         presence::PresenceState,
         serde::Raw,
@@ -269,6 +266,20 @@ pub struct RoomInfo {
     pub pinned: bool,
     /// Archiviata: nascosta dagli elenchi principali (tag [`ARCHIVED_TAG`]).
     pub archived: bool,
+    /// Canale di questa stanza (vedi `channels`): non compare da solo nella barra laterale.
+    pub parent: Option<String>,
+    /// Canali della stanza, oltre a «General» (la stanza stessa), testuali e vocali.
+    pub children: Vec<String>,
+    /// I canali vocali tra i `children` (la chiamata di «General» è quella della stanza).
+    pub voice: Vec<String>,
+    /// Livello di potere dell'utente corrente (`i64::MAX` per i creatori v12).
+    pub power: i64,
+    /// L'utente può creare ed eliminare canali.
+    pub can_channels: bool,
+    /// L'utente può pubblicare post in bacheca (gli ospiti no).
+    pub can_post: bool,
+    /// Ultimo post della bacheca letto (ms), dagli account data della stanza.
+    pub board_read: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1130,6 +1141,7 @@ pub async fn room_list(client: &Client, bot: Option<&str>) -> Vec<RoomInfo> {
                 .map(|n| n.to_string())
                 .unwrap_or_else(|_| room.room_id().to_string()),
         };
+        let meta = crate::channels::room_meta(&room).await;
         out.push(RoomInfo {
             room_id: room.room_id().to_string(),
             name,
@@ -1138,6 +1150,13 @@ pub async fn room_list(client: &Client, bot: Option<&str>) -> Vec<RoomInfo> {
             dm,
             pinned: room.is_favourite(),
             archived,
+            parent: meta.parent,
+            children: meta.children,
+            voice: meta.voice,
+            power: meta.power,
+            can_channels: meta.can_channels,
+            can_post: meta.can_post,
+            board_read: meta.board_read,
         });
     }
     out.sort_by(|a, b| {
@@ -1624,10 +1643,8 @@ pub async fn members(room: &Room) -> anyhow::Result<Vec<MemberInfo>> {
                 .display_name()
                 .unwrap_or(m.user_id().localpart())
                 .to_string(),
-            power: match m.power_level() {
-                UserPowerLevel::Int(i) => i.into(),
-                _ => i64::MAX, // creatore della stanza (room v12+)
-            },
+            // I creatori delle stanze v12+ valgono `i64::MAX`.
+            power: crate::channels::power_value(m.power_level()),
         })
         .collect();
     out.sort_by(|a, b| b.power.cmp(&a.power).then(a.name.cmp(&b.name)));

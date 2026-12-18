@@ -49,17 +49,43 @@ pub fn RoomView(room_id: String) -> Element {
             store.call_focus.set(false);
         }
     });
-    // Un risultato della ricerca apre la scheda giusta.
+    // Un risultato della ricerca apre il canale e la scheda giusti.
     let jump_rid = room_id.clone();
     use_effect(move || {
-        if let Some(j) = store.jump.read().as_ref().filter(|j| j.room_id == jump_rid) {
-            tab.set(match j.kind {
-                crate::store::History::Chat => Tab::Chat,
-                crate::store::History::Board => Tab::Board,
-            });
+        let jump = store.jump.read().clone();
+        let Some(j) = jump else { return };
+        let is_child = store
+            .rooms
+            .peek()
+            .iter()
+            .any(|r| r.room_id == jump_rid && r.children.contains(&j.room_id));
+        if j.room_id != jump_rid && !is_child {
+            return;
         }
+        if is_child {
+            if store.channel.peek().get(&jump_rid) != Some(&j.room_id) {
+                store
+                    .channel
+                    .write()
+                    .insert(jump_rid.clone(), j.room_id.clone());
+            }
+        } else if store.channel.peek().contains_key(&jump_rid) {
+            store.channel.write().remove(&jump_rid);
+        }
+        tab.set(match j.kind {
+            crate::store::History::Chat => Tab::Chat,
+            crate::store::History::Board => Tab::Board,
+        });
     });
-    let in_call = store.call.read().is_in(&room_id);
+    // In chiamata qui o in uno dei canali vocali della stanza.
+    let in_call = store.call.read().room_id.as_ref().is_some_and(|c| {
+        *c == room_id
+            || store
+                .rooms
+                .read()
+                .iter()
+                .any(|r| r.room_id == room_id && r.voice.contains(c))
+    });
     let mut busy = use_signal(|| false);
     let info = store
         .rooms
@@ -133,9 +159,48 @@ pub fn RoomView(room_id: String) -> Element {
 
     let current = tab();
     let tabs: &[(Tab, &str, &str)] = if info.dm.is_some() { &DM_TABS } else { &TABS };
+    // Canale aperto: chat e bacheca sono sue. Un canale eliminato riporta a General.
+    let channel = Some(store.open_channel(&room_id))
+        .filter(|c| info.children.contains(c) && !info.voice.contains(c))
+        .unwrap_or_else(|| room_id.clone());
+    // Canale vocale della scheda «Chiamata» («General» = la chiamata della stanza).
+    let voice = Some(store.open_voice(&room_id))
+        .filter(|c| info.voice.contains(c))
+        .unwrap_or_else(|| room_id.clone());
+    let name_of = |id: &str| {
+        if id == room_id {
+            crate::channels::GENERAL.to_string()
+        } else {
+            store
+                .rooms
+                .read()
+                .iter()
+                .find(|r| r.room_id == id)
+                .map(|r| r.name.clone())
+                .unwrap_or_default()
+        }
+    };
+    // Nella scheda «Chiamata» l'intestazione mostra il canale vocale, altrove il testuale.
+    let channel_name = if current == Tab::Call {
+        format!("🔊 {}", name_of(&voice))
+    } else {
+        format!("# {}", name_of(&channel))
+    };
+    let board_unread = if info.dm.is_none() {
+        store.board_unread(&channel)
+    } else {
+        0
+    };
     let (seed, square, subtitle) = match &info.dm {
         Some(uid) => (uid.clone(), false, Some(uid.clone())),
-        None => (info.room_id.clone(), true, info.topic.clone()),
+        None => (
+            info.room_id.clone(),
+            true,
+            Some(match &info.topic {
+                Some(t) => format!("{channel_name} · {t}"),
+                None => channel_name,
+            }),
+        ),
     };
     rsx! {
         div { class: "room",
@@ -166,6 +231,9 @@ pub fn RoomView(room_id: String) -> Element {
                             Icon { name: icon }
                             span { class: "seg-label", "{label}" }
                             if t == Tab::Call && in_call { span { class: "dot", title: "Sei in questa chiamata" } }
+                            if t == Tab::Board && board_unread > 0 && current != Tab::Board {
+                                span { class: "dot", title: "Post non letti" }
+                            }
                         }
                     }
                 }
@@ -173,10 +241,10 @@ pub fn RoomView(room_id: String) -> Element {
             }
             div { class: if current == Tab::Chat || current == Tab::Call { "room-body flush" } else { "room-body" },
                 match current {
-                    Tab::Chat => rsx! { Chat { room_id: room_id.clone() } },
-                    Tab::Board => rsx! { Board { room_id: room_id.clone() } },
+                    Tab::Chat => rsx! { Chat { key: "{channel}", room_id: channel.clone() } },
+                    Tab::Board => rsx! { Board { key: "{channel}", room_id: channel.clone() } },
                     Tab::Files => rsx! { Files { room_id: room_id.clone() } },
-                    Tab::Call => rsx! { CallPanel { room_id: room_id.clone() } },
+                    Tab::Call => rsx! { CallPanel { key: "{voice}", room_id: voice.clone() } },
                     Tab::Members => rsx! { Members { room_id: room_id.clone() } },
                 }
             }

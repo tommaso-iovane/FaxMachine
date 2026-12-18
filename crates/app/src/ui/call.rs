@@ -179,13 +179,19 @@ fn pick(cond: bool, yes: &'static str, no: &'static str) -> &'static str {
 }
 
 fn room_name(store: &Store, room_id: &str) -> String {
-    store
-        .rooms
-        .read()
-        .iter()
-        .find(|r| r.room_id == room_id)
-        .map(|r| r.name.clone())
-        .unwrap_or_else(|| "Chiamata".into())
+    let rooms = store.rooms.read();
+    let Some(r) = rooms.iter().find(|r| r.room_id == room_id) else {
+        return "Chiamata".into();
+    };
+    // Canale vocale: «Stanza · canale», come nel pannello vocale di Discord.
+    match r
+        .parent
+        .as_ref()
+        .and_then(|p| rooms.iter().find(|x| &x.room_id == p))
+    {
+        Some(p) => format!("{} · {}", p.name, r.name),
+        None => r.name.clone(),
+    }
 }
 
 // ---------- azioni ----------
@@ -216,7 +222,14 @@ pub async fn join_call(store: Store, room_id: String, mic: bool, cam: bool) -> a
         .unwrap_or(true);
     crate::notify::dismiss(store);
     spawn_forever(connect(store, room_id.clone(), token, mic, cam));
-    if alone {
+    // Come su Discord, entrare in un canale vocale non avvisa nessuno: chi vuole vede
+    // dalla barra laterale chi c'è.
+    let voice = store
+        .rooms
+        .peek()
+        .iter()
+        .any(|r| r.voice.contains(&room_id));
+    if alone && !voice {
         let dm = store
             .rooms
             .peek()
@@ -624,6 +637,17 @@ pub fn focus_call(store: Store) {
 /// Apre la scheda «Chiamata» della stanza `rid` (anche se la connessione, avviata in un
 /// altro task, non ha ancora impostato `Store::call`).
 pub fn focus_room_call(mut store: Store, rid: String) {
+    // Canale vocale: si apre la scheda «Chiamata» della sua stanza.
+    let parent = store
+        .rooms
+        .peek()
+        .iter()
+        .find(|r| r.voice.contains(&rid))
+        .map(|r| r.room_id.clone());
+    if let Some(p) = parent {
+        crate::ui::shell::open_voice(store, &p, &rid);
+        return;
+    }
     store.selected.set(Some(rid));
     store.view.set(View::Rooms);
     store.call_focus.set(true);

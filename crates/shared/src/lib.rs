@@ -212,6 +212,28 @@ pub struct MuteParticipantRequest {
     pub identity: String,
 }
 
+// ---------- Canali ----------
+
+/// Nuovo canale di una stanza (solo moderatori e proprietari).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateChannelRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelCreated {
+    pub room_id: String,
+}
+
+/// Livello di potere dei ruoli di una stanza (come i ruoli di un server Discord).
+/// I creatori delle stanze v12 hanno potere illimitato e contano come proprietari.
+pub const OWNER_POWER: i64 = 100;
+pub const MODERATOR_POWER: i64 = 50;
+pub const MEMBER_POWER: i64 = 0;
+/// Gli ospiti leggono, scrivono in chat e commentano, ma non pubblicano post, non
+/// invitano e non creano canali.
+pub const GUEST_POWER: i64 = -10;
+
 /// Tipo di evento Matrix custom usato per i post della bacheca.
 pub const BOARD_POST_EVENT_TYPE: &str = "it.faxmachine.board.post";
 

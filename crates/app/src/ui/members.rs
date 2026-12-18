@@ -1,6 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::{
+    channels::Role,
     matrix,
     matrix::Mx,
     store::Store,
@@ -74,6 +75,22 @@ pub fn Members(room_id: String) -> Element {
         .unwrap_or(0);
     let invite_rid = room_id.clone();
     let leave_rid = room_id.clone();
+    // Canali della stanza: kick, uscita e ruoli valgono anche lì.
+    let channels: Vec<String> = store
+        .rooms
+        .read()
+        .iter()
+        .find(|r| r.room_id == room_id)
+        .map(|r| r.children.clone())
+        .unwrap_or_default();
+    let rooms_of = move |rid: &str, channels: &[String]| -> Vec<matrix_sdk::Room> {
+        let client = store.client();
+        std::iter::once(rid.to_string())
+            .chain(channels.iter().cloned())
+            .filter_map(|id| matrix::room(&client, &id).ok())
+            .collect()
+    };
+    let can_roles = my_power >= shared::OWNER_POWER;
 
     rsx! {
         div { class: "page narrow",
@@ -81,10 +98,13 @@ pub fn Members(room_id: String) -> Element {
                 div {
                     h2 { "Membri" span { class: "pill", "{count}" } }
                     if online > 0 { span { class: "pill success", "{online} online" } }
-                    p { class: "muted", "Chi fa parte della stanza e con quale ruolo." }
+                    p { class: "muted",
+                        if can_roles { "Chi fa parte della stanza e con quale ruolo. Come proprietario puoi cambiare i ruoli." }
+                        else { "Chi fa parte della stanza e con quale ruolo." }
+                    }
                 }
             }
-            form { class: "inline-form",
+            if my_power >= shared::MEMBER_POWER { form { class: "inline-form",
                 onsubmit: move |evt: FormEvent| {
                     evt.prevent_default();
                     let (rid, uid) = (invite_rid.clone(), invitee().trim().to_string());
@@ -101,7 +121,7 @@ pub fn Members(room_id: String) -> Element {
                     input { class: "input", value: "{invitee}", placeholder: "@utente:server", oninput: move |e| invitee.set(e.value()) }
                 }
                 button { r#type: "submit", class: "btn primary", disabled: invitee().trim().is_empty(), "Invita" }
-            }
+            } }
             div { class: "list-card",
                 match sorted {
                     Some(list) => rsx! {
@@ -125,8 +145,35 @@ pub fn Members(room_id: String) -> Element {
                                     }
                                 }
                                 if m.user_id == bot { span { class: "pill", "Servizio" } }
-                                else if m.power >= 100 { span { class: "pill primary", "Admin" } }
-                                else if m.power >= 50 { span { class: "pill success", "Moderatore" } }
+                                else if can_roles && m.user_id != me && m.power < my_power {
+                                    select { class: "input sm role-select", title: "Ruolo di {short_name(&m.user_id)}",
+                                        value: Role::of(m.power).key(),
+                                        onchange: {
+                                            let (uid, channels) = (m.user_id.clone(), channels.clone());
+                                            let rid = room_id.clone();
+                                            move |e: FormEvent| {
+                                                let Some(role) = Role::from_key(&e.value()) else { return };
+                                                let rooms = rooms_of(&rid, &channels);
+                                                let uid = uid.clone();
+                                                spawn(async move {
+                                                    store.report(crate::channels::set_role(&rooms, &uid, role).await);
+                                                    members.restart();
+                                                });
+                                            }
+                                        },
+                                        for r in Role::ALL {
+                                            option { key: "{r.key()}", value: r.key(), selected: Role::of(m.power) == r, "{r.label()}" }
+                                        }
+                                    }
+                                }
+                                else {
+                                    match Role::of(m.power) {
+                                        Role::Owner => rsx! { span { class: "pill primary", "Proprietario" } },
+                                        Role::Moderator => rsx! { span { class: "pill success", "Moderatore" } },
+                                        Role::Guest => rsx! { span { class: "pill", "Ospite" } },
+                                        Role::Member => rsx! {},
+                                    }
+                                }
                                 if m.user_id != me && m.user_id != bot {
                                     button { class: "icon-btn ghost sm", title: "Messaggio diretto a {short_name(&m.user_id)}",
                                         onclick: {
@@ -139,13 +186,21 @@ pub fn Members(room_id: String) -> Element {
                                 if my_power >= 50 && m.user_id != me && m.power < my_power && m.user_id != bot {
                                     button { class: "icon-btn ghost sm danger-hover", title: "Rimuovi {short_name(&m.user_id)}",
                                         onclick: {
-                                            let (rid, uid) = (room_id.clone(), m.user_id.clone());
-                                            move |_| { let (rid, uid) = (rid.clone(), uid.clone()); async move {
-                                                if let Some(room) = store.report(matrix::room(&store.client(), &rid)) {
-                                                    store.report(matrix::kick(&room, &uid).await);
-                                                    members.restart();
+                                            let (rid, uid, channels) = (room_id.clone(), m.user_id.clone(), channels.clone());
+                                            move |_| {
+                                                let rooms = rooms_of(&rid, &channels);
+                                                let uid = uid.clone();
+                                                async move {
+                                                    // Prima i canali: dalla stanza poi non si rientrerebbe più.
+                                                    for room in rooms.iter().skip(1) {
+                                                        let _ = matrix::kick(room, &uid).await;
+                                                    }
+                                                    if let Some(room) = rooms.first() {
+                                                        store.report(matrix::kick(room, &uid).await);
+                                                        members.restart();
+                                                    }
                                                 }
-                                            }}
+                                            }
                                         },
                                         Icon { name: "user-x" }
                                     }
@@ -169,12 +224,18 @@ pub fn Members(room_id: String) -> Element {
                     div { class: "row",
                         button { class: "btn ghost", onclick: move |_| confirm_leave.set(false), "Annulla" }
                         button { class: "btn danger",
-                            onclick: move |_| { let rid = leave_rid.clone(); async move {
-                                if let Some(room) = store.report(matrix::room(&store.client(), &rid))
-                                    && store.report(room.leave().await.mx()).is_some() {
-                                        store.selected.set(None);
+                            onclick: move |_| {
+                                let rooms = rooms_of(&leave_rid, &channels);
+                                async move {
+                                    for room in rooms.iter().skip(1) {
+                                        let _ = room.leave().await;
                                     }
-                            }},
+                                    if let Some(room) = rooms.first()
+                                        && store.report(room.leave().await.mx()).is_some() {
+                                            store.selected.set(None);
+                                        }
+                                }
+                            },
                             "Conferma uscita"
                         }
                     }
