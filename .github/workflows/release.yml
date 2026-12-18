@@ -84,7 +84,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev clang file libfuse2 squashfs-tools \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev clang file libfuse2 squashfs-tools dpkg-dev \
             libdrm-dev libgbm-dev libx11-dev libxext-dev libxfixes-dev libxdamage-dev \
             libxrandr-dev libxcomposite-dev libpulse-dev libasound2-dev
           # webrtc-sys (livekit) porta una libc++ che vuole clang ≥ 21; la 22.04 ha clang 14.
@@ -165,8 +165,9 @@ jobs:
               done < <(find "$d" -maxdepth 3 -name '*.app' -type d | head -1)
               ;;
             *)
-              find "$d" -maxdepth 3 -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.exe' \
-                -o -name '*.msi' -o -name '*.apk' \) -exec cp {} release/ \;
+              # Windows: solo l'installer NSIS (`*-setup.exe`), niente .msi (vedi scripts/build.sh).
+              find "$d" -maxdepth 3 -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*-setup.exe' \
+                -o -name '*.apk' \) -exec cp {} release/ \;
               ;;
           esac
           # GitHub cambia gli spazi dei nomi degli allegati: meglio nomi senza spazi.
@@ -217,13 +218,14 @@ jobs:
             echo "| Piattaforma | Pacchetti |"
             echo "|---|---|"
             row "Linux" "*.deb" "*.AppImage"
-            row "Windows" "*.exe" "*.msi"
+            row "Windows" "*-setup.exe"
             row "macOS" "*.dmg" "*.app.zip"
             row "Android" "*.apk"
             row "Web" "*-web.tar.gz"
             echo
             echo "Note:"
-            echo "- Linux: su Debian e Ubuntu meglio il \`.deb\`. L'AppImage usa la WebKitGTK di sistema: serve \`libwebkit2gtk-4.1-0\` (Ubuntu 22.04+, Debian 12+; Fedora: \`webkit2gtk4.1\`)."
+            echo "- Linux: su Debian e Ubuntu meglio il \`.deb\` (\`sudo apt install ./fax-machine_*.deb\` o doppio clic): installa da solo le dipendenze. L'AppImage usa WebKitGTK e GStreamer di sistema; se mancano, al primo avvio propone di installarle con apt. Distribuzioni supportate: Debian 12+ e Ubuntu 22.04+."
+            echo "- Windows: l'installer scarica WebView2 solo se manca (Windows 11 lo ha già)."
             echo "- Android: APK firmato con la chiave di debug, da installare a mano (non dal Play Store)."
             echo "- macOS: app non firmata; al primo avvio clic destro → Apri."
             echo "- Web: sito statico da servire con Caddy (vedi \`deploy/\`)."

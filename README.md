@@ -201,6 +201,15 @@ il sito web viene copiato anche in `deploy/web/`. Le piattaforme che l'host non 
 compilare (mac/ios fuori da macOS, Windows senza mingw + makensis, Android senza
 SDK/NDK) vengono saltate con il motivo.
 
+Dopo `dx bundle` lo script sistema i pacchetti perché installino da soli ciò che serve:
+
+| Pacchetto | Dipendenze |
+|---|---|
+| `.deb` | `Depends` calcolate con `dpkg-shlibdeps` dal binario più quelle aperte a runtime (`[bundle.deb]` in `Dioxus.toml`): `apt install ./…deb` installa tutto. Serve `dpkg-dev` sull'host. |
+| AppImage | Senza GLib/GTK/WebKitGTK incluse (usa quelle di sistema). L'avvio (`crates/app/linux/AppRun`) controlla le librerie e, se mancano, su Debian/Ubuntu propone di installarle con apt (altrove dice quali mancano). Runtime statico di [type2-runtime](https://github.com/AppImage/type2-runtime) (versione e SHA-256 fissati in `build.sh`): non serve `libfuse2`. Serve `squashfs-tools`. |
+| Windows (NSIS) | WebView2 col bootstrapper (scaricato solo se manca); runtime Visual C++ dentro l'exe (`+crt-static` in `.cargo/config.toml`). Niente `.msi`. |
+| macOS | `Info.plist` generato in `target/macos/` con i testi dei permessi per camera e microfono. |
+
 L'APK Android contiene le ABI `arm64-v8a` (telefoni) e `x86_64` (emulatore) e l'icona
 del logo (niente `armeabi-v7a`: dioxus 0.7 non supporta Android a 32 bit); per restringerle:
 `ANDROID_TARGETS="aarch64-linux-android" scripts/build.sh android`. Senza una firma in
