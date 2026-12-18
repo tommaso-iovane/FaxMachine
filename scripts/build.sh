@@ -169,8 +169,211 @@ bundle_each() {
   return 1
 }
 
-build_linux()   { bundle_each "$DIST/linux"   "deb appimage" --platform linux; }
-build_mac()     { bundle_each "$DIST/mac"     "macos dmg"    --platform macos; }
+build_linux() {
+  local out="$DIST/linux" rc deb img
+  bundle_each "$out" "deb appimage" --platform linux
+  rc=$?
+  # Un pacchetto che non si riesce a sistemare si toglie: un .deb senza dipendenze o un
+  # AppImage con la WebKit inclusa si installano ma non partono.
+  deb="$(find "$out" -maxdepth 3 -type f -name '*.deb' | head -1)"
+  if [[ -n $deb ]] && ! deb_add_shlibdeps "$deb"; then
+    err "deb: dipendenze non calcolate, .deb tolto"
+    rm -f "$deb"
+  fi
+  img="$(find "$out" -maxdepth 3 -type f -name '*.AppImage' | head -1)"
+  if [[ -n $img ]]; then
+    info "AppImage: tolgo GLib, GTK e WebKitGTK incluse (si usano quelle di sistema)"
+    if ! slim_appimage "$img"; then
+      err "appimage: alleggerimento non riuscito, AppImage tolto"
+      rm -f "$img"
+    fi
+  fi
+  deb="$(find "$out" -maxdepth 3 -type f -name '*.deb' | head -1)"
+  img="$(find "$out" -maxdepth 3 -type f -name '*.AppImage' | head -1)"
+  [[ -n $deb && -n $img ]] && return $rc
+  [[ -n $deb || -n $img ]] && return 2   # parziale
+  return 1
+}
+
+# .deb con tutte le dipendenze. dx scrive in Depends solo `[bundle.deb] depends` di
+# Dioxus.toml, senza le librerie collegate al binario: il .deb 0.2.3 si installava ma non
+# partiva senza libxdo3. `dpkg-shlibdeps` le ricava dal binario, con la versione minima
+# della distro di build (glibc compresa), e si mettono davanti a quelle di Dioxus.toml (le
+# librerie aperte a runtime, che non vede). Così `apt install ./*.deb`, App Center e
+# l'aggiornamento automatico (`apt-get install`) installano tutto.
+deb_add_shlibdeps() {
+  local deb="$1" work f bins=() shl deps all
+  if ! have dpkg-deb || ! have dpkg-shlibdeps; then
+    err "deb: servono dpkg-deb e dpkg-shlibdeps (pacchetto dpkg-dev)"
+    return 1
+  fi
+  work="$(mktemp -d)"
+  dpkg-deb -R "$deb" "$work/root" || { rm -rf "$work"; return 1; }
+  for f in "$work/root/usr/bin"/*; do
+    [[ -f $f ]] && file -b "$f" | grep -q '^ELF' && bins+=("-e$f")
+  done
+  ((${#bins[@]})) || { err "deb: nessun eseguibile in usr/bin"; rm -rf "$work"; return 1; }
+  # dpkg-shlibdeps vuole un debian/control nella cartella corrente, anche vuoto.
+  mkdir -p "$work/src/debian" && : > "$work/src/debian/control"
+  if ! shl="$(cd "$work/src" && dpkg-shlibdeps -O "${bins[@]}" 2>"$work/err")"; then
+    err "deb: dpkg-shlibdeps non riuscito:"; cat "$work/err" >&2
+    rm -rf "$work"; return 1
+  fi
+  shl="${shl#shlibs:Depends=}"
+  deps="$(sed -n 's/^Depends: //p' "$work/root/DEBIAN/control")"
+  all="$shl${deps:+, $deps}"
+  awk -v d="$all" '/^Depends:/ { next } { print } /^Architecture:/ { print "Depends: " d }' \
+    "$work/root/DEBIAN/control" > "$work/control" && mv "$work/control" "$work/root/DEBIAN/control"
+  info "deb: Depends: $all"
+  # xz: lo leggono tutte le dpkg supportate (zstd solo da Debian 12 / Ubuntu 21.10).
+  if ! dpkg-deb --root-owner-group -Zxz --build "$work/root" "$work/new.deb" >/dev/null; then
+    err "deb: dpkg-deb --build non riuscito"
+    rm -rf "$work"; return 1
+  fi
+  mv -f "$work/new.deb" "$deb"
+  rm -rf "$work"
+}
+
+# AppImage «leggero». dx (linuxdeploy) ci mette GLib, GTK e WebKitGTK della distro di build
+# (Ubuntu 22.04), ma non gli helper di WebKit: libwebkit avvia WebKitWebProcess e
+# WebKitNetworkProcess dal percorso di sistema scritto al suo interno. Su una distro più
+# nuova l'interfaccia (WebKit incluso) e il processo web (WebKit di sistema) hanno versioni
+# diverse e la finestra resta bianca; in più la GLib inclusa non carica i moduli GIO/GTK di
+# sistema (dconf, gvfs, ibus: «undefined symbol»). Si tolgono tutte le librerie tranne
+# quelle che le distro di solito non hanno: l'AppImage usa la WebKitGTK di sistema come il
+# .deb.
+# L'AppImage non ha una fase d'installazione: al posto del link al binario va
+# `crates/app/linux/AppRun`, che all'avvio installa le librerie mancanti con apt (col
+# consenso dell'utente). Il runtime in testa al file però parte prima di AppRun: quello di
+# dx carica libfuse.so.2, che Ubuntu 22.04+ non installa di serie («AppImages require FUSE
+# to run»). Lo si sostituisce col runtime statico ufficiale (AppImage/type2-runtime), che non
+# ha dipendenze e usa fusermount3 (pacchetto fuse3, presente nei desktop Debian/Ubuntu).
+APPIMAGE_KEEP_LIBS=(libxdo.so.3)
+# Release di https://github.com/AppImage/type2-runtime; lo SHA-256 è quello del file firmato
+# (firma GPG della chiave «AppImage type 2 runtime», verificata il 2026-12-18).
+APPIMAGE_RUNTIME_VERSION=20251108
+APPIMAGE_RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+
+# Scarica (una volta, in target/) e controlla il runtime; stampa il percorso.
+appimage_runtime() {
+  local rt="$ROOT/target/appimage/runtime-x86_64-$APPIMAGE_RUNTIME_VERSION"
+  local url="https://github.com/AppImage/type2-runtime/releases/download/$APPIMAGE_RUNTIME_VERSION/runtime-x86_64"
+  if [[ ! -f $rt ]]; then
+    mkdir -p "$(dirname "$rt")"
+    curl -fsSL -o "$rt.part" "$url" || { err "appimage: download del runtime non riuscito ($url)"; return 1; }
+    mv "$rt.part" "$rt"
+  fi
+  if [[ "$(sha256sum "$rt" | cut -d' ' -f1)" != "$APPIMAGE_RUNTIME_SHA256" ]]; then
+    err "appimage: SHA-256 del runtime diverso da quello atteso, file tolto"
+    rm -f "$rt"; return 1
+  fi
+  echo "$rt"
+}
+
+slim_appimage() {
+  local img="$1" work shoff shentsize shnum off lib name k keep missing runtime
+  if ! have unsquashfs || ! have mksquashfs; then
+    err "appimage: servono unsquashfs e mksquashfs (pacchetto squashfs-tools)"
+    return 1
+  fi
+  runtime="$(appimage_runtime)" || return 1
+  # L'AppImage è il runtime ELF seguito dal filesystem squashfs, che comincia dove finisce la
+  # tabella delle sezioni dell'ELF (lo stesso calcolo di `--appimage-offset`).
+  shoff="$(od -An -t u8 -j 40 -N 8 "$img" | tr -d ' ')"
+  shentsize="$(od -An -t u2 -j 58 -N 2 "$img" | tr -d ' ')"
+  shnum="$(od -An -t u2 -j 60 -N 2 "$img" | tr -d ' ')"
+  off=$((shoff + shentsize * shnum))
+  work="$(mktemp -d)"
+  if ! unsquashfs -n -o "$off" -d "$work/AppDir" "$img" >/dev/null; then
+    err "appimage: estrazione non riuscita (offset $off)"
+    rm -rf "$work"; return 1
+  fi
+
+  for lib in "$work/AppDir/usr/lib"/*.so*; do
+    [[ -e $lib || -L $lib ]] || continue
+    name="$(basename "$lib")" keep=0
+    for k in "${APPIMAGE_KEEP_LIBS[@]}"; do [[ $name == "$k" ]] && keep=1; done
+    ((keep)) || rm -f "$lib"
+  done
+  info "appimage: librerie rimaste: $(cd "$work/AppDir/usr/lib" && ls -- *.so* 2>/dev/null | tr '\n' ' ')"
+  # Sull'host di build le librerie di sistema ci sono tutte: se ne manca una qui, mancherebbe
+  # anche agli utenti.
+  missing="$(ldd "$work/AppDir/usr/bin/fax-machine" 2>/dev/null | grep 'not found')"
+  if [[ -n $missing ]]; then
+    err "appimage: librerie non trovate senza quelle incluse:"; err "$missing"
+    rm -rf "$work"; return 1
+  fi
+  rm -f "$work/AppDir/AppRun"
+  install -m 755 "$APP_DIR/linux/AppRun" "$work/AppDir/AppRun" || { rm -rf "$work"; return 1; }
+
+  # Runtime statico + squashfs: il runtime trova il filesystem subito dopo la sua tabella
+  # delle sezioni ELF. Compressione gzip, come il filesystem generato da dx.
+  cat "$runtime" > "$work/slim.AppImage"
+  if ! mksquashfs "$work/AppDir" "$work/fs.squashfs" -comp gzip -all-root -noappend -no-xattrs \
+    -no-progress >/dev/null; then
+    err "appimage: mksquashfs non riuscito"
+    rm -rf "$work"; return 1
+  fi
+  cat "$work/fs.squashfs" >> "$work/slim.AppImage"
+  chmod 755 "$work/slim.AppImage"
+  info "appimage: $(du -h "$img" | cut -f1) → $(du -h "$work/slim.AppImage" | cut -f1)"
+  mv -f "$work/slim.AppImage" "$img"
+  rm -rf "$work"
+}
+
+build_mac() {
+  write_macos_plist || return 1
+  bundle_each "$DIST/mac" "macos dmg" --platform macos
+}
+
+# Info.plist del bundle macOS (Dioxus.toml → `[bundle.macos] info_plist_path`). dx lo copia
+# così com'è al posto del suo, quindi contiene anche le chiavi che dx metterebbe (con la
+# versione di Cargo.toml) più i testi dei permessi: dx non trasforma `[permissions]` nelle
+# chiavi NS*UsageDescription, e senza macOS chiude l'app al primo accesso a camera o
+# microfono. Build solo arm64, quindi almeno macOS 11.
+write_macos_plist() {
+  local version plist="$ROOT/target/macos/Info.plist"
+  version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
+  [[ -n $version ]] || { err "mac: versione non trovata in Cargo.toml"; return 1; }
+  mkdir -p "$(dirname "$plist")"
+  cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleDisplayName</key>
+	<string>FaxMachine</string>
+	<key>CFBundleExecutable</key>
+	<string>fax-machine</string>
+	<key>CFBundleIconFile</key>
+	<string>FaxMachine.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>it.faxmachine.app</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>FaxMachine</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$version</string>
+	<key>CFBundleVersion</key>
+	<string>$version</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Fax Machine usa la fotocamera nelle videochiamate.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Fax Machine usa il microfono nelle chiamate.</string>
+</dict>
+</plist>
+EOF
+  info "mac: Info.plist $version → $plist"
+}
 build_ios()     { bundle_each "$DIST/ios"     "ipa"          --platform ios; }
 
 # Android: un solo APK con tutte le ABI di ANDROID_TARGETS e l'icona del logo.
@@ -270,7 +473,26 @@ android_abi() {
 
 build_windows() {
   if [[ $HOST == windows ]]; then
-    bundle_each "$DIST/windows" "nsis msi" --platform windows
+    # Niente .msi: il modello WiX di dx non installa WebView2, e l'aggiornamento automatico
+    # usa solo l'installer NSIS.
+    local stamp rc exe
+    stamp="$(mktemp)"
+    bundle_each "$DIST/windows" "nsis" --platform windows
+    rc=$?
+    # Il runtime Visual C++ deve essere dentro l'exe (`+crt-static` in .cargo/config.toml):
+    # VCRUNTIME140.dll non c'è su un Windows appena installato e l'installer non la porta.
+    exe="$(find "$ROOT/target" -name fax-machine.exe -newer "$stamp" -type f 2>/dev/null | head -1)"
+    rm -f "$stamp"
+    if [[ -z $exe ]]; then
+      warn "windows: fax-machine.exe non trovato in target/, runtime C non controllato"
+    elif grep -aqF 'VCRUNTIME140.dll' "$exe"; then
+      err "windows: $exe importa VCRUNTIME140.dll (+crt-static non applicato?): installer tolto"
+      find "$DIST/windows" -name '*.exe' -delete
+      return 1
+    else
+      info "windows: runtime C statico, nessun import di VCRUNTIME140.dll"
+    fi
+    return $rc
   else
     # dx passa sempre i flag MSVC /SUBSYSTEM e /ENTRY: il wrapper li traduce per mingw.
     CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$ROOT/scripts/mingw-linker.sh" \
