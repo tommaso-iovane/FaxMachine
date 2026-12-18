@@ -16,7 +16,7 @@ use crate::{
 const MIN_PASSWORD: usize = 10;
 
 /// Sezioni della pagina, nell'ordine: (id dell'ancora, icona, etichetta nel menu).
-const SECTIONS: [(&str, &str, &str); 8] = [
+const SECTIONS: [(&str, &str, &str); 9] = [
     ("set-profile", "user", "Profilo"),
     ("set-appearance", "palette", "Aspetto"),
     ("set-calls", "phone", "Chiamate"),
@@ -25,6 +25,7 @@ const SECTIONS: [(&str, &str, &str); 8] = [
     ("set-password", "key", "Password"),
     ("set-sessions", "monitor", "Sessioni attive"),
     ("set-logout", "logout", "Esci"),
+    ("set-version", "logo", "Versione"),
 ];
 
 #[component]
@@ -120,6 +121,7 @@ await new Promise(() => {});"#,
                     section { id: "set-password", class: "settings-section", PasswordCard {} }
                     section { id: "set-sessions", class: "settings-section", SessionsCard {} }
                     section { id: "set-logout", class: "settings-section", LogoutCard {} }
+                    section { id: "set-version", class: "settings-section", VersionCard {} }
                 }
             }
         }
@@ -1670,6 +1672,80 @@ fn LogoutCard() -> Element {
             button { class: "btn danger-outline", onclick: move |_| async move { store.logout().await },
                 "Esci dall'account"
             }
+        }
+    }
+}
+
+/// Versione in uso e, dove l'app si aggiorna da sola, il controllo manuale.
+#[component]
+fn VersionCard() -> Element {
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+    rsx! {
+        div { class: "card row-card",
+            div { class: "card-head",
+                h3 { Icon { name: "logo" } " Versione" }
+                p { class: "muted", "Fax Machine {VERSION}" }
+                {update_line()}
+            }
+            {update_button()}
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn update_line() -> Element {
+    rsx! { p { class: "hint", "Sul web si usa sempre l'ultima versione pubblicata." } }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn update_button() -> Element {
+    rsx! {}
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn update_line() -> Element {
+    use crate::update::{CHECK, Check, STATUS, Status};
+    if !crate::update::enabled() {
+        return rsx! { p { class: "hint", "Aggiornamenti automatici spenti in questa build." } };
+    }
+    let (text, danger) = match (&*CHECK.read(), &*STATUS.read()) {
+        (Check::Running, _) => ("Controllo in corso…".to_string(), false),
+        (_, Status::Installing { version }) => {
+            (format!("Aggiornamento a {version} in corso…"), false)
+        }
+        (_, Status::Installed { version }) => (
+            format!("Versione {version} installata: riavvia l'app per usarla."),
+            false,
+        ),
+        (_, Status::Available { version }) => {
+            (format!("Versione {version} pronta da installare."), false)
+        }
+        (_, Status::Failed { version, error }) => (
+            format!("Aggiornamento a {version} non riuscito: {error}"),
+            true,
+        ),
+        (Check::Never, _) => (
+            "Gli aggiornamenti si controllano da soli ogni 6 ore.".to_string(),
+            false,
+        ),
+        (Check::UpToDate, _) => ("È la versione più recente.".to_string(), false),
+        (Check::Found, _) => ("Nuova versione trovata.".to_string(), false),
+        (Check::Error(e), _) => (format!("Controllo non riuscito: {e}"), true),
+    };
+    rsx! { p { class: if danger { "hint danger" } else { "hint" }, "{text}" } }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn update_button() -> Element {
+    use crate::update::{CHECK, Check};
+    if !crate::update::enabled() {
+        return rsx! {};
+    }
+    let running = *CHECK.read() == Check::Running;
+    rsx! {
+        button { class: "btn", disabled: running,
+            onclick: move |_| { spawn(crate::update::check_now()); },
+            if running { "Controllo…" } else { "Controlla aggiornamenti" }
         }
     }
 }
