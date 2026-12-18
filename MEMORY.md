@@ -6,12 +6,22 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Stato attuale (aggiornato 2026-12-18)
 
-- **2026-12-18: AppImage bianco su Ubuntu 26.04** (v0.2.3). Causa trovata (vedi insidie);
-  `scripts/build.sh linux` ora alleggerisce l'AppImage (`slim_appimage`) e le note della
-  release consigliano il `.deb`. Verificato sul file 0.2.3 dell'utente: 131 → 53 MB, resta
-  solo `libxdo.so.3`, l'app parte e gira senza i messaggi dconf/gvfs/ibus, processi web e
-  interfaccia con la stessa WebKit 2.52.6. **Non provati**: la finestra vista dall'utente,
-  il passo nel workflow (squashfs-tools 4.5 di Ubuntu 22.04), altre distro.
+- **2026-12-18: pacchetti che installano da soli le dipendenze** (dopo l'AppImage bianco
+  su Ubuntu 26.04, v0.2.3; vedi decisioni e insidie). Verificato in container puliti con i
+  pacchetti 0.2.3 ripassati da `scripts/build.sh`: `.deb` con le `Depends` di
+  `dpkg-shlibdeps` (calcolate in ubuntu:22.04 come in CI) + `Dioxus.toml` → `apt install`
+  riuscito su ubuntu:22.04, debian:12 e ubuntu:26.04, `ldd` senza «not found», WebKitGTK e
+  plugin GStreamer (anche libav) installati. AppImage leggero (131 → 53 MB, solo
+  `libxdo.so.3`) con `AppRun` nuovo: su ubuntu:26.04 pulito chiede, installa con apt e avvia
+  il binario (che si ferma solo per la mancanza del display); stesso esito su debian:12, e con
+  risposta «n» o senza terminale esce col comando da lanciare. Runtime dell'AppImage
+  sostituito con type2-runtime 20251108 statico: su ubuntu:26.04 con `fuse3` e senza
+  `libfuse2` il file AppImage vero parte (lo 0.2.3 dava «AppImages require FUSE to run»);
+  sul desktop dell'utente parte. Sul desktop dell'utente
+  l'AppImage leggero parte senza i messaggi dconf/gvfs/ibus. **Non provati**: Windows
+  (`+crt-static`, bootstrapper WebView2, controllo di `VCRUNTIME140.dll` in `build.sh`),
+  macOS (plist generato), il workflow di release, le finestre zenity/kdialog e pkexec su un
+  desktop vero, la finestra dell'app vista a occhio.
 
 - **2026-12-18: canali vocali**. Verificato con Chrome headless (`admin` + `admtest`,
   «Canali E2E …», media finti): dialogo con tipo Testuale/Vocale, `admin` crea «riunioni»
@@ -450,6 +460,16 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Decisioni di architettura
 
+- **2026-12-18 — Dipendenze installate dai pacchetti** (richiesta dell'utente: «automatiche
+  per i sistemi operativi mantenuti»): `.deb` con `dpkg-shlibdeps` dopo `dx bundle` (dx
+  scrive solo la lista di `Dioxus.toml`, che ora ha solo ciò che si apre con dlopen);
+  AppImage con `crates/app/linux/AppRun` che installa le librerie mancanti via
+  pkexec/sudo con apt, col consenso dell'utente (solo Debian/Ubuntu, le distro supportate: l'utente ha chiesto di togliere dnf/pacman/zypper, 2026-12-18); Windows solo NSIS con
+  WebView2 `EmbedBootstrapper` (283 MB → installer piccolo) e CRT statico; `.msi` tolto
+  (WiX di dx non installa WebView2, l'updater usa NSIS); macOS con `Info.plist` generato
+  (`write_macos_plist`). Scartati: AppImage del tutto autonomo, `.rpm`, macOS Intel.
+  Runtime dell'AppImage: type2-runtime statico (`APPIMAGE_RUNTIME_VERSION`/`_SHA256` in
+  `build.sh`, firma GPG verificata a mano), scaricato in `target/appimage/`.
 - **2026-12-18 — AppImage senza GLib/GTK/WebKitGTK incluse**: dopo `dx bundle` si estrae il
   squashfs (offset = fine della tabella delle sezioni ELF del runtime), si tolgono le
   librerie di `usr/lib` tranne `APPIMAGE_KEEP_LIBS` (`libxdo.so.3`) e si rimette insieme col
@@ -1003,6 +1023,24 @@ le date sono assolute (AAAA-MM-GG).
   dal tema dell'Activity.
 
 ## Lezioni apprese / insidie
+
+- **2026-12-18 — Pacchetti di dx senza dipendenze**: il `.deb` 0.2.3 dichiarava solo
+  GStreamer e non partiva senza `libxdo3` (assente su Ubuntu 26.04 di serie); l'exe
+  Windows (MSVC) importava `VCRUNTIME140.dll`/`VCRUNTIME140_1.dll` e nessun installer le
+  porta; il `.msi` non installa WebView2; `[permissions]` di `Dioxus.toml` non finisce
+  nell'`Info.plist` macOS. Per ispezionare: `dpkg-deb -I`, `7z x` sull'msi (7zip da
+  `apt download 7zip`) + `objdump -p`. Nei test in container con tty finto (`script`)
+  serve `DEBIAN_FRONTEND=noninteractive`, altrimenti apt resta fermo sulla domanda di tzdata.
+- **2026-12-18 — Il runtime AppImage di dx/linuxdeploy carica `libfuse.so.2`**, assente di
+  serie su Ubuntu 22.04+: fallisce prima di AppRun, quindi AppRun non può rimediare. Per
+  provare un AppImage bisogna avviare il file, non `squashfs-root/AppRun` (salta il
+  runtime). In docker: `--device /dev/fuse --cap-add SYS_ADMIN --security-opt
+  apparmor:unconfined` + `fuse3`.
+- **2026-12-18 — Distro supportate per Linux: solo Debian 12+ e Ubuntu 22.04+** (deciso
+  dall'utente). Provato e scartato l'aiuto all'installazione per le altre: Fedora 45 e Arch
+  sono già su OpenSSL 4 (`libssl.so.3` in pacchetti di compatibilità con nomi diversi),
+  openSUSE Tumbleweed minimale non ha `ldd`. Quando Debian/Ubuntu passeranno a OpenSSL 4,
+  ricontrollare la dipendenza `libssl3` del .deb e di AppRun.
 
 - **2026-12-18 — AppImage di dx = WebKit mista**: linuxdeploy (senza plugin gtk) include
   libwebkit2gtk/GLib di Ubuntu 22.04 (WebKit 2.50.4, GLib 2.72.4) ma non gli helper;
