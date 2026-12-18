@@ -33,7 +33,7 @@ const REPO: &str = match option_env!("FAX_UPDATE_REPO") {
     Some(r) => r,
     None => "tommaso-iovane/FaxMachine",
 };
-const CURRENT: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// Primo controllo dopo l'avvio (la sessione ha la precedenza sulla rete) e intervallo.
 const FIRST_CHECK_MS: u32 = 20_000;
 const CHECK_EVERY_MS: u32 = 6 * 60 * 60 * 1000;
@@ -62,6 +62,22 @@ pub enum Status {
 }
 
 pub static STATUS: GlobalSignal<Status> = Signal::global(Status::default);
+
+/// Esito dell'ultimo controllo, mostrato in Impostazioni → Versione.
+#[derive(Clone, PartialEq, Default)]
+pub enum Check {
+    #[default]
+    Never,
+    Running,
+    /// Nessuna versione più nuova di quella in uso.
+    UpToDate,
+    /// Trovata una versione più nuova: lo stato preciso è in [`STATUS`].
+    Found,
+    /// Controllo non riuscito, o installazione che non si aggiorna da sola.
+    Error(String),
+}
+
+pub static CHECK: GlobalSignal<Check> = Signal::global(Check::default);
 /// Il banner è stato chiuso (vale fino al prossimo cambio di stato).
 pub static DISMISSED: GlobalSignal<bool> = Signal::global(|| false);
 
@@ -89,7 +105,8 @@ fn set_status(s: Status) {
     *STATUS.write() = s;
 }
 
-fn enabled() -> bool {
+/// Gli aggiornamenti automatici sono attivi in questa build.
+pub fn enabled() -> bool {
     match std::env::var("FAX_UPDATE").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
@@ -105,16 +122,50 @@ pub fn start() {
         return;
     }
     spawn(async move {
-        crate::ui::call::sleep_ms(FIRST_CHECK_MS).await;
+        // Timer nativo: un `setTimeout` della WebView può restare fermo per ore quando la
+        // finestra è ridotta a icona o coperta (WebView2 rallenta le pagine nascoste).
+        sleep_ms(FIRST_CHECK_MS).await;
         loop {
-            match check().await {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(e) => tracing::warn!("aggiornamento: {e:#}"),
+            if run_check().await {
+                return;
             }
-            crate::ui::call::sleep_ms(CHECK_EVERY_MS).await;
+            sleep_ms(CHECK_EVERY_MS).await;
         }
     });
+}
+
+async fn sleep_ms(ms: u32) {
+    matrix_sdk::sleep::sleep(std::time::Duration::from_millis(ms.into())).await;
+}
+
+/// Controllo chiesto dall'utente (Impostazioni → Versione). Se un aggiornamento è già
+/// stato trovato, rimostra il banner invece di riscaricarlo.
+pub async fn check_now() {
+    if !matches!(*STATUS.read(), Status::Idle | Status::Failed { .. }) {
+        *DISMISSED.write() = false;
+        *CHECK.write() = Check::Found;
+        return;
+    }
+    run_check().await;
+}
+
+/// Un controllo con l'esito in [`CHECK`]. `true` quando non c'è più niente da controllare.
+async fn run_check() -> bool {
+    if *CHECK.peek() == Check::Running {
+        return false;
+    }
+    *CHECK.write() = Check::Running;
+    let (result, done) = match check().await {
+        Ok(Outcome::UpToDate) => (Check::UpToDate, false),
+        Ok(Outcome::Found) => (Check::Found, true),
+        Ok(Outcome::Unsupported(msg)) => (Check::Error(msg), true),
+        Err(e) => {
+            tracing::warn!("aggiornamento: {e:#}");
+            (Check::Error(format!("{e:#}")), false)
+        }
+    };
+    *CHECK.write() = result;
+    done
 }
 
 /// Toglie i resti di un aggiornamento precedente.
@@ -192,24 +243,29 @@ async fn latest() -> anyhow::Result<Option<(String, Vec<Asset>)>> {
     Ok(best.map(|r| (r.tag_name.trim_start_matches('v').to_string(), r.assets)))
 }
 
-/// Controlla e, se serve, aggiorna. `Ok(true)` quando non c'è più niente da controllare
-/// (aggiornamento installato o in attesa dell'utente).
-async fn check() -> anyhow::Result<bool> {
+enum Outcome {
+    UpToDate,
+    /// Aggiornamento installato o in attesa dell'utente.
+    Found,
+    /// C'è una versione nuova ma questa installazione non si aggiorna da sola.
+    Unsupported(String),
+}
+
+/// Controlla e, se serve, aggiorna.
+async fn check() -> anyhow::Result<Outcome> {
     let Some((version, assets)) = latest().await? else {
-        return Ok(false);
+        return Ok(Outcome::UpToDate);
     };
     if !newer(&version, CURRENT) {
-        return Ok(false);
+        return Ok(Outcome::UpToDate);
     }
     let Some(target) = Target::detect() else {
-        tracing::info!(
-            "aggiornamento {version} disponibile, ma questa installazione non si aggiorna da sola"
-        );
-        return Ok(true);
+        return Ok(Outcome::Unsupported(format!(
+            "La versione {version} è disponibile, ma questa installazione non si aggiorna da sola: scaricala dalla pagina delle release."
+        )));
     };
     let Some(asset) = assets.iter().find(|a| target.wants(&a.name)).cloned() else {
-        tracing::warn!("aggiornamento {version}: nessun pacchetto per questa piattaforma");
-        return Ok(false);
+        bail!("la versione {version} non ha un pacchetto per questa piattaforma");
     };
     tracing::info!("aggiornamento {CURRENT} → {version}: {}", asset.name);
     if let Err(e) = target.install(&version, &asset).await {
@@ -219,7 +275,7 @@ async fn check() -> anyhow::Result<bool> {
         });
         return Err(e);
     }
-    Ok(true)
+    Ok(Outcome::Found)
 }
 
 // ---------------------------------------------------------------- download

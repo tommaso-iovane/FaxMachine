@@ -6,6 +6,16 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Stato attuale (aggiornato 2026-12-18)
 
+- **2026-12-18: aggiornamento su Windows non proposto + versione nelle impostazioni**.
+  Causa non confermata (manca un log su Windows: niente console). Sospetti principali:
+  l'attesa dell'updater era un `setTimeout` nella WebView (WebView2 rallenta/ferma i timer
+  con la finestra ridotta a icona o coperta) e gli errori del controllo finivano solo in
+  `tracing`, invisibili. Ora timer nativo (`matrix_sdk::sleep`), esito dell'ultimo
+  controllo in `update::CHECK` e sezione «Versione» in fondo alle impostazioni con versione
+  in uso, stato/errore e «Controlla aggiornamenti» (rimostra il banner se l'aggiornamento
+  era già stato trovato). Clippy 0 warning su nativo, desktop, wasm e Windows; test app 37.
+  **Non provati**: su Windows vero e la resa della sezione nell'app.
+
 - **2026-12-18: 3 punti di `TODO.md`**. Nei messaggi diretti la scheda «Chiamata» diventa
   un tasto «Chiama» (`.seg.call`) che entra subito con le preferenze (`join_with_prefs`) e
   poi apre la scheda; quando si è già in chiamata torna una scheda normale. Rimozione del
@@ -553,6 +563,11 @@ le date sono assolute (AAAA-MM-GG).
   `drag_resize_window`; tao da solo dà un bordo di 5 px. Nascoste se massimizzata, a schermo
   intero e su macOS.
 
+- **2026-12-18 — Updater: niente timer JS, errori visibili**: le attese dell'updater usano
+  `matrix_sdk::sleep` (tokio), non `ui::call::sleep_ms` (`setTimeout` nella WebView, che
+  WebView2 può tenere fermo a finestra nascosta). Un errore del controllo o «questa
+  installazione non si aggiorna da sola» va in `update::CHECK` e si legge in Impostazioni →
+  Versione; anche «nessun pacchetto per la piattaforma» ora è un errore (prima era muto).
 - **2026-12-17 — Aggiornamento automatico (`crates/app/src/update.rs`)**: dalle release
   GitHub del repo pubblico (API senza token, 60 richieste/ora per IP: controllo 20 s dopo
   l'avvio e poi ogni 6 ore). Si prende la versione **più alta**, non la «latest» di GitHub
