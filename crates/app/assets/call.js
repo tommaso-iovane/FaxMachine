@@ -1244,8 +1244,8 @@
     audioInput: "", videoInput: "", audioOutput: "",
     echoCancellation: true, noiseSuppression: true, autoGainControl: true,
     // Rimozione del rumore di fondo con una rete neurale (assets/noise.js), opzionale:
-    // "off", "rnnoise" o "gtcrn".
-    noiseFilter: "off",
+    // "off", "rnnoise" o "gtcrn". Predefinita la leggera.
+    noiseFilter: "rnnoise",
     volume: 100, joinMic: true, joinCam: false,
     // Condivisione schermo: "motion" (fluida, 30 fps) o "detail" (testo nitido, 15 fps).
     screenMode: "motion",
@@ -1255,10 +1255,15 @@
     soundboardMuted: false, soundboardVolume: 80,
   };
 
+  // Versione delle preferenze salvate. 2: «noiseFilter» predefinito passa da "off" a
+  // "rnnoise"; setPrefs salva tutto, quindi un "off" vecchio era quasi sempre il default.
+  const PREFS_VERSION = 2;
+
   function prefs() {
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") || {}; } catch (_) {}
-    return Object.assign({}, DEFAULT_PREFS, saved);
+    if ((saved.version || 1) < 2 && saved.noiseFilter === "off") delete saved.noiseFilter;
+    return Object.assign({}, DEFAULT_PREFS, saved, { version: PREFS_VERSION });
   }
 
   function audioConstraints(pr) {

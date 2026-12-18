@@ -948,7 +948,7 @@ fn CallSettingsCard() -> Element {
                         ("gtcrn", "Avanzata", "GTCRN: voce più pulita anche con rumori forti. Usa più CPU."),
                     ] {
                         button { key: "{kind}", r#type: "button", role: "radio",
-                            class: if p.noise_filter == kind || (p.noise_filter.is_empty() && kind == "off") { "theme-option active" } else { "theme-option" },
+                            class: if p.noise_filter == kind || (p.noise_filter.is_empty() && kind == "rnnoise") { "theme-option active" } else { "theme-option" },
                             "aria-checked": p.noise_filter == kind,
                             onclick: move |_| update(Box::new(move |p| p.noise_filter = kind.to_string())),
                             span { class: "theme-label", Icon { name: "mic" } "{label}" }

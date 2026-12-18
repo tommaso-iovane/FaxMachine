@@ -144,7 +144,6 @@ pub fn Shell() -> Element {
     } else {
         "chevron-right"
     };
-    let theme_icon: &'static str = if dark() { "sun" } else { "moon" };
     let my_name = store
         .display_name
         .read()
@@ -242,15 +241,6 @@ pub fn Shell() -> Element {
                             span { class: "nav-icon", Icon { name: "shield" } }
                             span { class: "nav-text", "Amministrazione" }
                         }
-                    }
-                    button { class: "nav-item",
-                        onclick: move |_| async move {
-                            if let Ok(v) = document::eval("return window.faxTheme.toggle()").await {
-                                dark.set(v.as_bool().unwrap_or(!dark()));
-                            }
-                        },
-                        span { class: "nav-icon", Icon { name: theme_icon } }
-                        span { class: "nav-text", if dark() { "Tema chiaro" } else { "Tema scuro" } }
                     }
                     CallDock {}
                     div { class: if view == View::Settings { "user-card active" } else { "user-card" },
