@@ -19,14 +19,46 @@ icon = [
   "icons/icon.ico",
 ]
 
-# Audio e video di chat e bacheca nella webview WebKitGTK passano da GStreamer.
-# Le chiamate no: sul desktop Linux usano il SDK Rust di LiveKit (`src/rtc`), perché la
-# WebKitGTK delle distro è compilata senza WebRTC.
+# Dipendenze del .deb. Le librerie collegate al binario (WebKitGTK, GTK, libsoup, libssl,
+# libxdo, glibc…) le aggiunge `scripts/build.sh` con `dpkg-shlibdeps` dopo `dx bundle`
+# (dx scrive in Depends solo questa lista). Qui solo ciò che si carica a runtime e quindi
+# `dpkg-shlibdeps` non vede. Nomi pre-t64 (build su Ubuntu 22.04): i pacchetti `*t64` delle
+# distro più nuove li soddisfano con `Provides`.
+# - GStreamer: audio e video di chat e bacheca nella webview WebKitGTK. Le chiamate no: sul
+#   desktop Linux usano il SDK Rust di LiveKit (`src/rtc`), perché la WebKitGTK delle distro
+#   è compilata senza WebRTC.
+# - Il resto lo apre libwebrtc (LiveKit) con dlopen: audio (PulseAudio, o ALSA), cattura
+#   dello schermo (PipeWire su Wayland, X11) e buffer video (GBM/DRM/EGL).
 [bundle.deb]
 depends = [
   "gstreamer1.0-plugins-good",
   "gstreamer1.0-plugins-base",
+  "libpulse0 | libasound2",
+  "libpipewire-0.3-0",
+  "libx11-6",
+  "libxext6",
+  "libxcomposite1",
+  "libxdamage1",
+  "libxfixes3",
+  "libxrandr2",
+  "libgbm1",
+  "libdrm2",
+  "libegl1",
 ]
+# Codec H.264/AAC per i video MP4 in chat: consigliato (apt lo installa di default).
+recommends = ["gstreamer1.0-libav"]
+
+# Installer NSIS: WebView2 col bootstrapper incluso (~2 MB), che scarica il runtime solo se
+# manca. L'installer offline (predefinito di dx) pesava 283 MB a ogni aggiornamento.
+# Il runtime Visual C++ invece è dentro l'exe (`+crt-static`, vedi `.cargo/config.toml`).
+[bundle.windows]
+webview_install_mode = { EmbedBootstrapper = { silent = true } }
+
+# Info.plist generato da `scripts/build.sh mac` (versione + testi dei permessi): dx non
+# trasforma `[permissions]` nelle chiavi NS*UsageDescription, e senza di esse macOS chiude
+# l'app al primo accesso a camera o microfono. Se il file manca dx usa il suo plist.
+[bundle.macos]
+info_plist_path = "../../target/macos/Info.plist"
 
 # Permessi per le chiamate. Su Android finiscono nel manifest: la WebView (wry) li chiede a
 # runtime quando la pagina chiama `getUserMedia`, ma Android li nega senza chiedere se il

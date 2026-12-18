@@ -1,2 +1,9 @@
 [target.wasm32-unknown-unknown]
 rustflags = ['--cfg', 'getrandom_backend="wasm_js"']
+
+# Runtime C statico su Windows: senza, l'exe importa VCRUNTIME140.dll e VCRUNTIME140_1.dll,
+# che un Windows appena installato non ha (nessun installer le porta). dx legge questi
+# flag; con cargo diretto un RUSTFLAGS nell'ambiente li sostituirebbe. `scripts/build.sh
+# windows` controlla comunque l'exe dopo il build.
+[target.x86_64-pc-windows-msvc]
+rustflags = ['-C', 'target-feature=+crt-static']

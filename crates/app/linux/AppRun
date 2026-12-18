@@ -1,0 +1,98 @@
+#!/bin/sh
+# Avvio dell'AppImage di Fax Machine: `scripts/build.sh` (slim_appimage) lo mette al posto
+# del link al binario creato da linuxdeploy.
+#
+# L'AppImage usa GTK, WebKitGTK e GStreamer di sistema (includerle mescolava due versioni di
+# WebKit e la finestra restava bianca). Se mancano, invece di fallire con «cannot open
+# shared object file», su Debian e Ubuntu (le distro supportate) propone di installarle
+# con apt (pkexec, o sudo da terminale) e poi avvia l'app. Sulle altre distro mostra quali
+# librerie mancano.
+#
+# FAX_NO_DEPS_CHECK=1 salta il controllo.
+
+HERE="${APPDIR:-$(dirname "$(readlink -f "$0")")}"
+BIN="$HERE/usr/bin/fax-machine"
+TITLE="Fax Machine"
+
+# Stessi pacchetti delle dipendenze del .deb (vedi `Dioxus.toml`). Nomi pre-t64: su Ubuntu
+# 24.04+ apt sceglie i pacchetti `*t64` che li forniscono.
+PKGS="libwebkit2gtk-4.1-0 libgtk-3-0 libssl3 gstreamer1.0-plugins-base gstreamer1.0-plugins-good"
+CMD="apt-get update && apt-get install -y $PKGS"
+
+# Librerie che il linker dinamico non trova (libxdo è dentro l'AppImage, via RUNPATH).
+missing_libs() {
+  command -v ldd >/dev/null 2>&1 || return 0
+  ldd "$BIN" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' '
+}
+
+on_terminal() { [ -t 0 ] && [ -t 1 ]; }
+
+# Domanda sì/no: da terminale se c'è, altrimenti con una finestra (zenity o kdialog).
+ask() {
+  if on_terminal; then
+    printf '%s\n\nProcedere? [s/N] ' "$1"
+    read -r answer
+    case "$answer" in s | S | si | sì | y | Y) return 0 ;; *) return 1 ;; esac
+  elif command -v zenity >/dev/null 2>&1; then
+    zenity --question --no-markup --title="$TITLE" --width=460 --text="$1" 2>/dev/null
+  elif command -v kdialog >/dev/null 2>&1; then
+    kdialog --title "$TITLE" --yesno "$1" 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+show_error() {
+  printf '%s\n' "$1" >&2
+  on_terminal && return
+  if command -v zenity >/dev/null 2>&1; then
+    zenity --error --no-markup --title="$TITLE" --width=460 --text="$1" 2>/dev/null
+  elif command -v kdialog >/dev/null 2>&1; then
+    kdialog --title "$TITLE" --error "$1" 2>/dev/null
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send "$TITLE" "$1"
+  fi
+}
+
+run_as_root() {
+  if [ "$(id -u)" = 0 ]; then
+    sh -c "$1"
+  elif command -v pkexec >/dev/null 2>&1; then
+    pkexec sh -c "$1"
+  elif on_terminal && command -v sudo >/dev/null 2>&1; then
+    sudo sh -c "$1"
+  else
+    return 1
+  fi
+}
+
+if [ -z "$FAX_NO_DEPS_CHECK" ]; then
+  missing="$(missing_libs)"
+  if [ -n "$missing" ]; then
+    if ! command -v apt-get >/dev/null 2>&1; then
+      show_error "Fax Machine ha bisogno di WebKitGTK 4.1, GTK 3 e GStreamer, che mancano su questo sistema.
+
+Librerie non trovate: $missing
+
+Le distribuzioni supportate sono Debian e Ubuntu; altrove installa queste librerie col gestore di pacchetti della distribuzione."
+      exit 1
+    fi
+    if ask "Per avviarsi Fax Machine ha bisogno di alcune librerie di sistema (WebKitGTK 4.1, GTK 3, GStreamer) che mancano.
+
+Installarle ora con apt? Verrà chiesta la password di amministratore.
+
+Pacchetti: $PKGS"; then
+      run_as_root "$CMD"
+      missing="$(missing_libs)"
+    fi
+    if [ -n "$missing" ]; then
+      show_error "Fax Machine non può avviarsi: mancano $missing
+
+Per installare le dipendenze, da terminale:
+sudo sh -c \"$CMD\""
+      exit 1
+    fi
+  fi
+fi
+
+exec "$BIN" "$@"
