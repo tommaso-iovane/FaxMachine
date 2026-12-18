@@ -17,11 +17,13 @@ le date sono assolute (AAAA-MM-GG).
   risposta «n» o senza terminale esce col comando da lanciare. Runtime dell'AppImage
   sostituito con type2-runtime 20251108 statico: su ubuntu:26.04 con `fuse3` e senza
   `libfuse2` il file AppImage vero parte (lo 0.2.3 dava «AppImages require FUSE to run»);
-  sul desktop dell'utente parte. Sul desktop dell'utente
+  sul desktop dell'utente parte e **l'utente ha confermato che funziona** (finestra
+  normale, video in chat; log: login, sync, messaggio inviato, solo avvisi di WebKit su
+  `fakevideosink`/WebVTT perché manca `gstreamer1.0-plugins-bad`, innocui). Sul desktop dell'utente
   l'AppImage leggero parte senza i messaggi dconf/gvfs/ibus. **Non provati**: Windows
   (`+crt-static`, bootstrapper WebView2, controllo di `VCRUNTIME140.dll` in `build.sh`),
   macOS (plist generato), il workflow di release, le finestre zenity/kdialog e pkexec su un
-  desktop vero, la finestra dell'app vista a occhio.
+  desktop vero.
 
 - **2026-12-18: canali vocali**. Verificato con Chrome headless (`admin` + `admtest`,
   «Canali E2E …», media finti): dialogo con tipo Testuale/Vocale, `admin` crea «riunioni»
