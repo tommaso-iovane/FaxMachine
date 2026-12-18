@@ -169,8 +169,79 @@ bundle_each() {
   return 1
 }
 
-build_linux()   { bundle_each "$DIST/linux"   "deb appimage" --platform linux; }
-build_mac()     { bundle_each "$DIST/mac"     "macos dmg"    --platform macos; }
+build_linux() {
+  local out="$DIST/linux" rc img
+  bundle_each "$out" "deb appimage" --platform linux
+  rc=$?
+  img="$(find "$out" -maxdepth 3 -type f -name '*.AppImage' | head -1)"
+  [[ -n $img ]] || return $rc
+  info "AppImage: tolgo GLib, GTK e WebKitGTK incluse (si usano quelle di sistema)"
+  slim_appimage "$img" && return $rc
+  # Quello completo resta bianco sulle distro più nuove: meglio nessun AppImage.
+  err "appimage: alleggerimento non riuscito, AppImage tolto"
+  rm -f "$img"
+  [[ -n "$(find "$out" -maxdepth 3 -type f -name '*.deb' | head -1)" ]] && return 2
+  return 1
+}
+
+# AppImage «leggero». dx (linuxdeploy) ci mette GLib, GTK e WebKitGTK della distro di build
+# (Ubuntu 22.04), ma non gli helper di WebKit: libwebkit avvia WebKitWebProcess e
+# WebKitNetworkProcess dal percorso di sistema scritto al suo interno. Su una distro più
+# nuova l'interfaccia (WebKit incluso) e il processo web (WebKit di sistema) hanno versioni
+# diverse e la finestra resta bianca; in più la GLib inclusa non carica i moduli GIO/GTK di
+# sistema (dconf, gvfs, ibus: «undefined symbol»). Si tolgono tutte le librerie tranne
+# quelle che le distro di solito non hanno: l'AppImage usa la WebKitGTK di sistema come il
+# .deb (serve libwebkit2gtk-4.1-0). Il runtime ELF in testa resta quello generato da dx.
+APPIMAGE_KEEP_LIBS=(libxdo.so.3)
+
+slim_appimage() {
+  local img="$1" work shoff shentsize shnum off lib name k keep missing
+  if ! have unsquashfs || ! have mksquashfs; then
+    err "appimage: servono unsquashfs e mksquashfs (pacchetto squashfs-tools)"
+    return 1
+  fi
+  # L'AppImage è il runtime ELF seguito dal filesystem squashfs, che comincia dove finisce la
+  # tabella delle sezioni dell'ELF (lo stesso calcolo di `--appimage-offset`).
+  shoff="$(od -An -t u8 -j 40 -N 8 "$img" | tr -d ' ')"
+  shentsize="$(od -An -t u2 -j 58 -N 2 "$img" | tr -d ' ')"
+  shnum="$(od -An -t u2 -j 60 -N 2 "$img" | tr -d ' ')"
+  off=$((shoff + shentsize * shnum))
+  work="$(mktemp -d)"
+  if ! unsquashfs -n -o "$off" -d "$work/AppDir" "$img" >/dev/null; then
+    err "appimage: estrazione non riuscita (offset $off)"
+    rm -rf "$work"; return 1
+  fi
+
+  for lib in "$work/AppDir/usr/lib"/*.so*; do
+    [[ -e $lib || -L $lib ]] || continue
+    name="$(basename "$lib")" keep=0
+    for k in "${APPIMAGE_KEEP_LIBS[@]}"; do [[ $name == "$k" ]] && keep=1; done
+    ((keep)) || rm -f "$lib"
+  done
+  info "appimage: librerie rimaste: $(cd "$work/AppDir/usr/lib" && ls -- *.so* 2>/dev/null | tr '\n' ' ')"
+  # Sull'host di build le librerie di sistema ci sono tutte: se ne manca una qui, mancherebbe
+  # anche agli utenti.
+  missing="$(ldd "$work/AppDir/usr/bin/fax-machine" 2>/dev/null | grep 'not found')"
+  if [[ -n $missing ]]; then
+    err "appimage: librerie non trovate senza quelle incluse:"; err "$missing"
+    rm -rf "$work"; return 1
+  fi
+
+  # Stessa compressione (gzip) del filesystem originale: il runtime di dx la supporta.
+  head -c "$off" "$img" > "$work/slim.AppImage"
+  if ! mksquashfs "$work/AppDir" "$work/fs.squashfs" -comp gzip -all-root -noappend -no-xattrs \
+    -no-progress >/dev/null; then
+    err "appimage: mksquashfs non riuscito"
+    rm -rf "$work"; return 1
+  fi
+  cat "$work/fs.squashfs" >> "$work/slim.AppImage"
+  chmod 755 "$work/slim.AppImage"
+  info "appimage: $(du -h "$img" | cut -f1) → $(du -h "$work/slim.AppImage" | cut -f1)"
+  mv -f "$work/slim.AppImage" "$img"
+  rm -rf "$work"
+}
+
+build_mac()    { bundle_each "$DIST/mac"     "macos dmg"    --platform macos; }
 build_ios()     { bundle_each "$DIST/ios"     "ipa"          --platform ios; }
 
 # Android: un solo APK con tutte le ABI di ANDROID_TARGETS e l'icona del logo.
