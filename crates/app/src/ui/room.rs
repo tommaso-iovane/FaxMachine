@@ -87,6 +87,8 @@ pub fn RoomView(room_id: String) -> Element {
                 .any(|r| r.room_id == room_id && r.voice.contains(c))
     });
     let mut busy = use_signal(|| false);
+    // Chiamata in avvio dal tasto «Chiama» dei messaggi diretti.
+    let mut calling = use_signal(|| false);
     let info = store
         .rooms
         .read()
@@ -158,7 +160,8 @@ pub fn RoomView(room_id: String) -> Element {
     }
 
     let current = tab();
-    let tabs: &[(Tab, &str, &str)] = if info.dm.is_some() { &DM_TABS } else { &TABS };
+    let is_dm = info.dm.is_some();
+    let tabs: &[(Tab, &str, &str)] = if is_dm { &DM_TABS } else { &TABS };
     // Canale aperto: chat e bacheca sono sue. Un canale eliminato riporta a General.
     let channel = Some(store.open_channel(&room_id))
         .filter(|c| info.children.contains(c) && !info.voice.contains(c))
@@ -222,12 +225,33 @@ pub fn RoomView(room_id: String) -> Element {
                 }
                 nav { class: "segmented", role: "tablist",
                     for &(t, icon, label) in tabs {
+                        // Nei messaggi diretti la scheda «Chiamata» è un tasto che chiama
+                        // subito, senza passare dalla lobby.
+                        {let dm_call = is_dm && t == Tab::Call && !in_call;
+                        let label = if dm_call { "Chiama" } else { label };
+                        let rid = room_id.clone();
+                        rsx! {
                         button {
-                            key: "{label}",
+                            key: "{icon}",
                             role: "tab",
-                            class: if current == t { "seg active" } else { "seg" },
+                            class: if current == t { "seg active" } else if dm_call { "seg call" } else { "seg" },
                             title: "{label}",
-                            onclick: move |_| tab.set(t),
+                            disabled: dm_call && calling(),
+                            onclick: move |_| {
+                                if !dm_call {
+                                    tab.set(t);
+                                    return;
+                                }
+                                let rid = rid.clone();
+                                calling.set(true);
+                                spawn(async move {
+                                    match crate::ui::call::join_with_prefs(store, rid).await {
+                                        Ok(()) => tab.set(Tab::Call),
+                                        Err(e) => store.set_error(format!("Impossibile avviare la chiamata: {e:#}")),
+                                    }
+                                    calling.set(false);
+                                });
+                            },
                             Icon { name: icon }
                             span { class: "seg-label", "{label}" }
                             if t == Tab::Call && in_call { span { class: "dot", title: "Sei in questa chiamata" } }
@@ -235,6 +259,7 @@ pub fn RoomView(room_id: String) -> Element {
                                 span { class: "dot", title: "Post non letti" }
                             }
                         }
+                        }}
                     }
                 }
                 }

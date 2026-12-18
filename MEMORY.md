@@ -6,6 +6,16 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Stato attuale (aggiornato 2026-12-18)
 
+- **2026-12-18: 3 punti di `TODO.md`**. Nei messaggi diretti la scheda «Chiamata» diventa
+  un tasto «Chiama» (`.seg.call`) che entra subito con le preferenze (`join_with_prefs`) e
+  poi apre la scheda; quando si è già in chiamata torna una scheda normale. Rimozione del
+  rumore predefinita «Leggera» (RNNoise): `DEFAULT_PREFS.noiseFilter` in `call.js`, con
+  migrazione una tantum (`version` 2) che toglie un `"off"` salvato prima, perché
+  `setPrefs` salvava tutte le preferenze e quell'"off" era quasi sempre il vecchio default.
+  Tolto il pulsante tema chiaro/scuro dalla barra laterale (resta in Impostazioni → Aspetto).
+  Clippy 0 warning su nativo, desktop e wasm; test app 37. **Non provati** nell'app vera:
+  il tasto «Chiama», la migrazione su un localStorage esistente.
+
 - **2026-12-18: pacchetti che installano da soli le dipendenze** (dopo l'AppImage bianco
   su Ubuntu 26.04, v0.2.3; vedi decisioni e insidie). Verificato in container puliti con i
   pacchetti 0.2.3 ripassati da `scripts/build.sh`: `.deb` con le `Depends` di
