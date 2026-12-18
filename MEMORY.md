@@ -27,11 +27,13 @@ le date sono assolute (AAAA-MM-GG).
   risposta «n» o senza terminale esce col comando da lanciare. Runtime dell'AppImage
   sostituito con type2-runtime 20251108 statico: su ubuntu:26.04 con `fuse3` e senza
   `libfuse2` il file AppImage vero parte (lo 0.2.3 dava «AppImages require FUSE to run»);
-  sul desktop dell'utente parte. Sul desktop dell'utente
+  sul desktop dell'utente parte e **l'utente ha confermato che funziona** (finestra
+  normale, video in chat; log: login, sync, messaggio inviato, solo avvisi di WebKit su
+  `fakevideosink`/WebVTT perché manca `gstreamer1.0-plugins-bad`, innocui). Sul desktop dell'utente
   l'AppImage leggero parte senza i messaggi dconf/gvfs/ibus. **Non provati**: Windows
   (`+crt-static`, bootstrapper WebView2, controllo di `VCRUNTIME140.dll` in `build.sh`),
   macOS (plist generato), il workflow di release, le finestre zenity/kdialog e pkexec su un
-  desktop vero, la finestra dell'app vista a occhio.
+  desktop vero.
 
 - **2026-12-18: canali vocali**. Verificato con Chrome headless (`admin` + `admtest`,
   «Canali E2E …», media finti): dialogo con tipo Testuale/Vocale, `admin` crea «riunioni»
@@ -1385,6 +1387,12 @@ le date sono assolute (AAAA-MM-GG).
   perché termina la shell. Usare `kill $(pgrep -x fax-server)`.
 
 ## Da fare
+- [ ] Release 0.4.2 (2026-12-18, prima con i pacchetti del 2026-12-18; la 0.4.1 è uscita prima
+      del merge della PR #1): controllare il workflow (squashfs-tools/`unsquashfs -o` e
+      `dpkg-shlibdeps` in CI, `+crt-static` e bootstrapper WebView2, plist macOS) e provare
+      l'AppImage pubblicato su Ubuntu 26.04.
+- [ ] Condivisione schermo scattosa sul desktop Linux nativo (segnalata 2026-12-18, rispetto
+      a Windows/WebView2): misurare fps e CPU della catena libwebrtc → JPEG → MJPEG `<img>`.
 - [ ] Cancellare release e tag v0.1.1 su GitHub (pubblicati per errore il 2026-12-16).
 - [ ] Creare il secret `ANDROID_DEBUG_KEYSTORE` (`base64 -w0 ~/.android/debug.keystore`)
       perché gli APK delle release si installino uno sopra l'altro.
