@@ -10,7 +10,7 @@ use axum::{
 };
 use jsonwebtoken::{EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
-use shared::{CallParticipants, CallToken};
+use shared::{CallParticipants, CallToken, MODERATOR_POWER};
 
 use crate::{
     SharedState,
@@ -180,7 +180,6 @@ pub async fn call_participants(
 }
 
 /// Livello di potere minimo per spegnere il microfono degli altri (moderatore).
-const MODERATOR_POWER: i64 = 50;
 
 #[derive(Deserialize)]
 struct LkTrack {

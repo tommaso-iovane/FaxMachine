@@ -97,8 +97,13 @@ pub fn on_message(store: Store, item: &TimelineItem) {
     } else {
         "room"
     };
+    // Un canale è «davanti» se è aperto nella sua stanza selezionata.
     let in_view = *store.view.peek() == View::Rooms
-        && store.selected.peek().as_deref() == Some(item.room_id.as_str());
+        && store.selected.peek().as_deref().is_some_and(|sel| {
+            sel == item.room_id
+                || (room.parent.as_deref() == Some(sel)
+                    && store.channel.peek().get(sel) == Some(&item.room_id))
+        });
     // Contatore nella barra laterale per DM e menzioni non lette.
     if !in_view && kind != "room" {
         let mut unread = store.unread;
@@ -109,11 +114,21 @@ pub fn on_message(store: Store, item: &TimelineItem) {
         (None, Some(_)) => "GIF".to_string(),
         (None, None) => body.chars().take(140).collect(),
     };
+    let parent_name = room.parent.as_ref().and_then(|p| {
+        store
+            .rooms
+            .peek()
+            .iter()
+            .find(|r| &r.room_id == p)
+            .map(|r| r.name.clone())
+    });
     let (rid, sender) = (item.room_id.clone(), item.sender.clone());
     spawn_forever(async move {
         let who = member_name(store, &rid, &sender).await;
         let title = if room.dm.is_some() {
             who
+        } else if let Some(p) = &parent_name {
+            format!("{who} in {p} #{}", room.name)
         } else {
             format!("{who} in {}", room.name)
         };

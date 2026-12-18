@@ -353,39 +353,163 @@ impl ThemeMode {
     }
 }
 
+/// Tavolozza offerta da `window.faxTheme.palettes()` (colori per la miniatura).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+struct PaletteInfo {
+    id: String,
+    name: String,
+    group: String,
+    dark: bool,
+    shell: String,
+    surface: String,
+    line: String,
+    text: String,
+    primary: String,
+}
+
+impl PaletteInfo {
+    fn icon(&self) -> &'static str {
+        if self.dark { "moon" } else { "sun" }
+    }
+
+    fn swatch(&self) -> String {
+        swatch_style(
+            &self.shell,
+            &self.surface,
+            &self.line,
+            &self.text,
+            &self.primary,
+        )
+    }
+}
+
+/// Colori scelti per la tavolozza personalizzata (il resto lo deriva `theme.js`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CustomColors {
+    bg: String,
+    text: String,
+    primary: String,
+}
+
+impl Default for CustomColors {
+    fn default() -> Self {
+        CustomColors {
+            bg: "#1e1e2e".into(),
+            text: "#cdd6f4".into(),
+            primary: "#cba6f7".into(),
+        }
+    }
+}
+
+/// Stato del tema letto da `window.faxTheme` all'apertura della pagina.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ThemeState {
+    mode: String,
+    palette: String,
+    palettes: Vec<PaletteInfo>,
+    custom: Option<CustomColors>,
+}
+
+/// Stile inline della miniatura: le variabili lette da `.theme-swatch.pal`.
+fn swatch_style(shell: &str, surface: &str, line: &str, text: &str, primary: &str) -> String {
+    format!(
+        "--sw-shell:{shell};--sw-surface:{surface};--sw-line:{line};--sw-text:{text};--sw-accent:{primary}"
+    )
+}
+
 #[component]
 fn AppearanceCard() -> Element {
     let store = use_context::<Store>();
     let mut mode = use_signal(|| ThemeMode::System);
+    let mut palette = use_signal(|| "default".to_string());
+    let mut palettes = use_signal(Vec::<PaletteInfo>::new);
+    let mut custom = use_signal(CustomColors::default);
     use_hook(move || {
         spawn(async move {
-            if let Ok(v) =
-                document::eval("return window.faxTheme ? window.faxTheme.mode() : 'system'").await
-            {
-                mode.set(match v.as_str() {
-                    Some("light") => ThemeMode::Light,
-                    Some("dark") => ThemeMode::Dark,
-                    _ => ThemeMode::System,
-                });
+            let js = "const t = window.faxTheme; return t ? { mode: t.mode(), palette: t.palette(), \
+                      palettes: t.palettes(), custom: t.custom() } : {}";
+            let Ok(v) = document::eval(js).await else {
+                return;
+            };
+            let st: ThemeState = serde_json::from_value(v).unwrap_or_default();
+            mode.set(match st.mode.as_str() {
+                "light" => ThemeMode::Light,
+                "dark" => ThemeMode::Dark,
+                _ => ThemeMode::System,
+            });
+            if !st.palette.is_empty() {
+                palette.set(st.palette);
+            }
+            palettes.set(st.palettes);
+            if let Some(c) = st.custom {
+                custom.set(c);
             }
         });
     });
 
-    let mut pick = move |m: ThemeMode| {
-        mode.set(m);
+    // Esegue `js` (che restituisce se il tema ora è scuro) e aggiorna `Store::dark`.
+    let run = move |js: String| {
         let mut dark = store.dark;
         spawn(async move {
-            let js = format!("return window.faxTheme.set('{}')", m.js());
             if let Ok(v) = document::eval(&js).await {
                 dark.set(v.as_bool().unwrap_or(false));
             }
         });
     };
 
+    let mut pick_mode = move |m: ThemeMode| {
+        mode.set(m);
+        palette.set("default".into());
+        run(format!("return window.faxTheme.set('{}')", m.js()));
+    };
+    let mut pick_palette = move |id: String| {
+        // Gli id vengono da `theme.js`; serde_json li rende comunque una stringa JS valida.
+        let js = format!(
+            "return window.faxTheme.setPalette({})",
+            serde_json::to_string(&id).unwrap_or_default()
+        );
+        palette.set(id);
+        run(js);
+    };
+    let mut set_color = move |field: &'static str, value: String| {
+        let mut c = custom();
+        match field {
+            "bg" => c.bg = value,
+            "text" => c.text = value,
+            _ => c.primary = value,
+        }
+        let js = format!(
+            "return window.faxTheme.setCustom({})",
+            serde_json::to_string(&c).unwrap_or_default()
+        );
+        custom.set(c);
+        palette.set("custom".into());
+        run(js);
+    };
+
     let options = [
         (ThemeMode::Light, "sun", "Chiaro"),
         (ThemeMode::Dark, "moon", "Scuro"),
         (ThemeMode::System, "monitor", "Sistema"),
+    ];
+    let is_default = palette() == "default";
+
+    // Tavolozze raggruppate, nell'ordine in cui le elenca `theme.js`.
+    let mut groups: Vec<(String, Vec<PaletteInfo>)> = Vec::new();
+    for p in palettes() {
+        match groups.iter_mut().find(|(g, _)| *g == p.group) {
+            Some((_, list)) => list.push(p),
+            None => groups.push((p.group.clone(), vec![p])),
+        }
+    }
+    let c = custom();
+    let custom_style = swatch_style(&c.bg, &c.bg, &c.text, &c.text, &c.primary);
+    let color_fields = [
+        ("bg", "Sfondo", c.bg.clone()),
+        ("text", "Testo", c.text.clone()),
+        ("primary", "Colore principale", c.primary.clone()),
     ];
 
     rsx! {
@@ -394,14 +518,69 @@ fn AppearanceCard() -> Element {
                 h3 { Icon { name: "palette" } " Aspetto" }
                 p { class: "muted", "Il tema vale solo su questo dispositivo." }
             }
-            div { class: "theme-picker", role: "radiogroup",
-                for (m, icon, label) in options {
-                    button { key: "{label}", r#type: "button", role: "radio",
-                        class: if mode() == m { "theme-option active" } else { "theme-option" },
-                        "aria-checked": mode() == m,
-                        onclick: move |_| pick(m),
-                        span { class: "theme-swatch {m.js()}" }
-                        span { class: "theme-label", Icon { name: icon } "{label}" }
+            div { class: "palette-group",
+                h4 { class: "settings-sub", "Fax Machine" }
+                div { class: "theme-picker", role: "radiogroup",
+                    for (m, icon, label) in options {
+                        button { key: "{label}", r#type: "button", role: "radio",
+                            class: if is_default && mode() == m { "theme-option active" } else { "theme-option" },
+                            "aria-checked": is_default && mode() == m,
+                            onclick: move |_| pick_mode(m),
+                            span { class: "theme-swatch {m.js()}" }
+                            span { class: "theme-label", Icon { name: icon } "{label}" }
+                        }
+                    }
+                }
+            }
+            for (group, list) in groups {
+                div { key: "{group}", class: "palette-group",
+                    h4 { class: "settings-sub", "{group}" }
+                    div { class: "palette-picker", role: "radiogroup",
+                        for p in list {
+                            button { key: "{p.id}", r#type: "button", role: "radio",
+                                class: if palette() == p.id { "theme-option active" } else { "theme-option" },
+                                "aria-checked": palette() == p.id,
+                                onclick: {
+                                    let id = p.id.clone();
+                                    move |_| pick_palette(id.clone())
+                                },
+                                span { class: "theme-swatch pal",
+                                    style: p.swatch(),
+                                }
+                                span { class: "theme-label",
+                                    Icon { name: p.icon() }
+                                    "{p.name}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "palette-group",
+                h4 { class: "settings-sub", "Personalizzato" }
+                div { class: "palette-picker", role: "radiogroup",
+                    button { r#type: "button", role: "radio",
+                        class: if palette() == "custom" { "theme-option active" } else { "theme-option" },
+                        "aria-checked": palette() == "custom",
+                        onclick: move |_| pick_palette("custom".into()),
+                        span { class: "theme-swatch pal", style: custom_style }
+                        span { class: "theme-label", Icon { name: "palette" } "I tuoi colori" }
+                    }
+                }
+                if palette() == "custom" {
+                    div { class: "palette-custom",
+                        for (field, caption, value) in color_fields {
+                            label { key: "{field}", class: "color-field",
+                                input { r#type: "color", value: "{value}",
+                                    oninput: move |e| set_color(field, e.value()),
+                                }
+                                span { "{caption}" br {} code { "{value}" } }
+                            }
+                        }
+                    }
+                    p { class: "muted small",
+                        "Bordi, superfici e colori secondari si ricavano da questi tre. "
+                        "Lo sfondo decide se il tema è chiaro o scuro."
                     }
                 }
             }

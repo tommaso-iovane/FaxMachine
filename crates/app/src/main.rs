@@ -1,4 +1,5 @@
 mod api;
+mod channels;
 mod highlight;
 mod markdown;
 mod matrix;
