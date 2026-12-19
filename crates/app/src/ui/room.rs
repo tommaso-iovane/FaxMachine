@@ -87,8 +87,8 @@ pub fn RoomView(room_id: String) -> Element {
                 .any(|r| r.room_id == room_id && r.voice.contains(c))
     });
     let mut busy = use_signal(|| false);
-    // Chiamata in avvio dal tasto «Chiama» dei messaggi diretti.
-    let mut calling = use_signal(|| false);
+    // Chiamata in avvio dai tasti dei messaggi diretti: `Some(true)` videochiamata.
+    let mut calling = use_signal(|| None::<bool>);
     let info = store
         .rooms
         .read()
@@ -216,7 +216,40 @@ pub fn RoomView(room_id: String) -> Element {
                     }
                 }
                 div { class: "room-head-actions",
+                // Nei messaggi diretti, come su Discord: due tasti icona che chiamano
+                // subito (voce o video), senza passare dalla lobby. In chiamata torna
+                // la scheda «Chiamata».
+                if is_dm && !in_call {
+                    div { class: "dm-call", role: "group", "aria-label": "Chiamata",
+                        for (video, icon, label) in [(false, "phone", "Avvia una chiamata vocale"), (true, "video", "Avvia una videochiamata")] {
+                            button {
+                                key: "{icon}",
+                                r#type: "button",
+                                class: "icon-btn ghost dm-call-btn",
+                                title: "{label}",
+                                "aria-label": "{label}",
+                                disabled: calling().is_some(),
+                                onclick: {
+                                    let rid = room_id.clone();
+                                    move |_| {
+                                        let rid = rid.clone();
+                                        calling.set(Some(video));
+                                        spawn(async move {
+                                            match crate::ui::call::join_with_camera(store, rid, video).await {
+                                                Ok(()) => tab.set(Tab::Call),
+                                                Err(e) => store.set_error(format!("Impossibile avviare la chiamata: {e:#}")),
+                                            }
+                                            calling.set(None);
+                                        });
+                                    }
+                                },
+                                if calling() == Some(video) { Icon { name: "loader", class: "spin" } } else { Icon { name: icon } }
+                            }
+                        }
+                    }
+                }
                 button { r#type: "button", class: "icon-btn ghost", title: "Cerca messaggi e post",
+                    "aria-label": "Cerca messaggi e post",
                     onclick: {
                         let rid = room_id.clone();
                         move |_| store.search.set(Some(crate::ui::search::SearchOpen { room_id: Some(rid.clone()) }))
@@ -225,41 +258,21 @@ pub fn RoomView(room_id: String) -> Element {
                 }
                 nav { class: "segmented", role: "tablist",
                     for &(t, icon, label) in tabs {
-                        // Nei messaggi diretti la scheda «Chiamata» è un tasto che chiama
-                        // subito, senza passare dalla lobby.
-                        {let dm_call = is_dm && t == Tab::Call && !in_call;
-                        let label = if dm_call { "Chiama" } else { label };
-                        let rid = room_id.clone();
-                        rsx! {
-                        button {
-                            key: "{icon}",
-                            role: "tab",
-                            class: if current == t { "seg active" } else if dm_call { "seg call" } else { "seg" },
-                            title: "{label}",
-                            disabled: dm_call && calling(),
-                            onclick: move |_| {
-                                if !dm_call {
-                                    tab.set(t);
-                                    return;
+                        if !(is_dm && t == Tab::Call && !in_call) {
+                            button {
+                                key: "{icon}",
+                                role: "tab",
+                                class: if current == t { "seg active" } else { "seg" },
+                                title: "{label}",
+                                onclick: move |_| tab.set(t),
+                                Icon { name: icon }
+                                span { class: "seg-label", "{label}" }
+                                if t == Tab::Call && in_call { span { class: "dot", title: "Sei in questa chiamata" } }
+                                if t == Tab::Board && board_unread > 0 && current != Tab::Board {
+                                    span { class: "dot", title: "Post non letti" }
                                 }
-                                let rid = rid.clone();
-                                calling.set(true);
-                                spawn(async move {
-                                    match crate::ui::call::join_with_prefs(store, rid).await {
-                                        Ok(()) => tab.set(Tab::Call),
-                                        Err(e) => store.set_error(format!("Impossibile avviare la chiamata: {e:#}")),
-                                    }
-                                    calling.set(false);
-                                });
-                            },
-                            Icon { name: icon }
-                            span { class: "seg-label", "{label}" }
-                            if t == Tab::Call && in_call { span { class: "dot", title: "Sei in questa chiamata" } }
-                            if t == Tab::Board && board_unread > 0 && current != Tab::Board {
-                                span { class: "dot", title: "Post non letti" }
                             }
                         }
-                        }}
                     }
                 }
                 }

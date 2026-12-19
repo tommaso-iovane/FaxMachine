@@ -259,6 +259,16 @@ pub async fn join_with_prefs(store: Store, room_id: String) -> anyhow::Result<()
     join_call(store, room_id, mic, cam).await
 }
 
+/// Entra col microfono delle impostazioni e la camera scelta dal tasto
+/// (chiamata vocale o videochiamata nei messaggi diretti, come su Discord).
+pub async fn join_with_camera(store: Store, room_id: String, cam: bool) -> anyhow::Result<()> {
+    let p = js("return window.faxCall ? window.faxCall.prefs() : null")
+        .await
+        .unwrap_or_default();
+    let mic = p["joinMic"].as_bool().unwrap_or(true);
+    join_call(store, room_id, mic, cam).await
+}
+
 async fn connect(mut store: Store, room_id: String, t: shared::CallToken, mic: bool, cam: bool) {
     let generation = {
         let mut c = store.call.write();

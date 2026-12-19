@@ -4,7 +4,15 @@ Diario delle decisioni, dello stato e delle lezioni apprese. Va **aggiornato a f
 sessione di lavoro** (vedi `AGENTS.md`). Le voci più recenti vanno in cima a ogni sezione;
 le date sono assolute (AAAA-MM-GG).
 
-## Stato attuale (aggiornato 2026-12-18)
+## Stato attuale (aggiornato 2026-12-19)
+
+- **2026-12-19: tasti di chiamata nei messaggi diretti in stile Discord**. Il tasto
+  «Chiama» dentro il gruppo di schede (`.seg.call`) è sostituito da due tasti icona
+  (`.dm-call-btn`: telefono = chiamata vocale senza camera, videocamera = videochiamata),
+  prima della ricerca e fuori dal gruppo di schede. Il microfono segue le preferenze
+  (`call::join_with_camera`). Durante l'avvio il tasto premuto mostra lo spinner; in chiamata i
+  tasti spariscono e torna la scheda «Chiamata». Clippy 0 warning su nativo e wasm.
+  **Non provato** nell'app vera (ambiente locale spento).
 
 - **2026-12-18: aggiornamento su Windows non proposto + versione nelle impostazioni**.
   Causa non confermata (manca un log su Windows: niente console). Sospetti principali:
@@ -17,8 +25,7 @@ le date sono assolute (AAAA-MM-GG).
   **Non provati**: su Windows vero e la resa della sezione nell'app.
 
 - **2026-12-18: 3 punti di `TODO.md`**. Nei messaggi diretti la scheda «Chiamata» diventa
-  un tasto «Chiama» (`.seg.call`) che entra subito con le preferenze (`join_with_prefs`) e
-  poi apre la scheda; quando si è già in chiamata torna una scheda normale. Rimozione del
+  un tasto che chiama subito (dal 2026-12-19 due tasti icona, vedi sopra). Rimozione del
   rumore predefinita «Leggera» (RNNoise): `DEFAULT_PREFS.noiseFilter` in `call.js`, con
   migrazione una tantum (`version` 2) che toglie un `"off"` salvato prima, perché
   `setPrefs` salvava tutte le preferenze e quell'"off" era quasi sempre il vecchio default.
