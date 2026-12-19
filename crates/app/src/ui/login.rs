@@ -61,7 +61,6 @@ pub fn Login() -> Element {
 
     rsx! {
         div { class: "login",
-            div { class: "login-glow" }
             div { class: "login-wrap",
                 div { class: "brand brand-lg",
                     span { class: "brand-mark", Icon { name: "logo" } }

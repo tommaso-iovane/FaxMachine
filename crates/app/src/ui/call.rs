@@ -851,7 +851,6 @@ fn CallLobby(room_id: String) -> Element {
                 if need_service() {
                     EnableService { room_id: room_id.clone(), on_done: move |_| need_service.set(false) }
                 }
-                div { class: if n > 0 { "lobby-icon live" } else { "lobby-icon" }, Icon { name: "video" } }
                 h2 { if n > 0 { "Chiamata in corso" } else { "Chiamata della stanza" } }
                 if n == 0 {
                     p { class: "muted", "Nessuno è in chiamata. Entra per primo: gli altri membri vedranno che la chiamata è attiva." }

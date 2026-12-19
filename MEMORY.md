@@ -6,6 +6,24 @@ le date sono assolute (AAAA-MM-GG).
 
 ## Stato attuale (aggiornato 2026-12-19)
 
+- **2026-12-19: redesign completo dell'interfaccia** (richiesta: «aspetto moderno e UX
+  comoda», tono caldo e giocoso; restano brand viola e tavolozze). Nuovo sistema in
+  `main.css`/`call.css`: barra laterale e login su una lastra viola del brand, pannello di
+  lavoro bianco caldo con raggio 24 px, titoli Gabarito 800, testo Manrope (font incorporati
+  in fondo a `main.css` come data URI), pesca solo per i contatori dei non letti, schede della
+  stanza a pillola, bolle più morbide; chiamata con barra dei controlli galleggiante
+  («dock»), controlli squadrati, anello pieno per chi parla, pannello laterale incassato,
+  lobby con due tessere grandi per microfono e camera. Etichette in maiuscolo spaziato tolte
+  ovunque. Markup toccato solo in 3 punti: tolti `login-glow` (login.rs) e `lobby-icon`
+  (call.rs); suggerimento sotto il composer in `<span>`/`<kbd>` invece della riga unita da
+  «·» (chat.rs). Verificato con Chrome headless (`admin`, build web di sviluppo): login,
+  chat, bacheca, file, lobby, chiamata con pannello Persone, tema scuro, impostazioni,
+  telefono 390 px e tavolozza Latte (la barra laterale torna ai colori della tavolozza).
+  Clippy 0 warning su nativo, desktop e wasm; test app 37. Confronto prima/dopo in
+  `.hallmark/compare.html` (immagini non versionate). **Non provati**: desktop Linux/Windows
+  nativi (barra del titolo sulla lastra viola, font data URI in WebKitGTK/WebView2), Android,
+  le altre tavolozze oltre a Latte, la tavolozza personalizzata.
+
 - **2026-12-19: tasti di chiamata nei messaggi diretti in stile Discord**. Il tasto
   «Chiama» dentro il gruppo di schede (`.seg.call`) è sostituito da due tasti icona
   (`.dm-call-btn`: telefono = chiamata vocale senza camera, videocamera = videochiamata),
@@ -493,6 +511,16 @@ le date sono assolute (AAAA-MM-GG).
   Room») finché la sync non porta `m.direct`.
 
 ## Decisioni di architettura
+
+- **2026-12-19 — Sistema visivo «Squeeze» sul brand**: i nomi delle variabili restano
+  quelli di theme.js (`--shell`, `--surface`, `--text`, …) così le tavolozze funzionano
+  ancora. Nuovi token `--side-*` per la barra laterale: `.sidebar` ridefinisce in locale i
+  token del pannello con i `--side-*`, e i popup aperti dalla barra (`.modal-backdrop`,
+  `.context-menu`, `.menu-backdrop`) li riportano ai `--root-*`, letti su `<html>`. theme.js
+  imposta anche i `--side-*` (uguali ai colori della tavolozza) e `data-theme` su `<html>`:
+  i blocchi dei token scuri ora sono `html[data-theme="dark"]` (la classe `dark` resta per
+  le regole dei componenti). Font incorporati in base64 perché il CSS deve funzionare
+  offline sul desktop e non è garantito che dx riscriva gli `url()` dentro i CSS.
 
 - **2026-12-18 — Dipendenze installate dai pacchetti** (richiesta dell'utente: «automatiche
   per i sistemi operativi mantenuti»): `.deb` con `dpkg-shlibdeps` dopo `dx bundle` (dx
@@ -1062,6 +1090,10 @@ le date sono assolute (AAAA-MM-GG).
   dal tema dell'Activity.
 
 ## Lezioni apprese / insidie
+
+- **2026-12-19 — Hot reload di rsx dopo aver tolto un elemento**: dopo aver rimosso
+  `lobby-icon` da call.rs, `dx serve` ha continuato a mostrare l'icona senza classe finché
+  non è stato riavviato. Per verificare un cambio di markup riavviare `dx serve`.
 
 - **2026-12-18 — Pacchetti di dx senza dipendenze**: il `.deb` 0.2.3 dichiarava solo
   GStreamer e non partiva senza `libxdo3` (assente su Ubuntu 26.04 di serie); l'exe
