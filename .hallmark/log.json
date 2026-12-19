@@ -1,0 +1,33 @@
+[
+ {
+  "mode": "redesign",
+  "depth": "full",
+  "scope": "app",
+  "shape": "app screen",
+  "theme": "squeeze",
+  "axes": "mid/geometric-sans/warm",
+  "hero": "none (app)",
+  "nav": "kept shell: purple sidebar slab over an inset work panel",
+  "footer": "none (app)",
+  "imagery": "none",
+  "photos": [],
+  "entry": "none",
+  "fingerprint": "sidebar-slab/inset-panel/pill-tabs/floating-call-dock",
+  "sections": [
+   "shell",
+   "chat",
+   "board",
+   "files",
+   "call lobby",
+   "call view",
+   "settings"
+  ],
+  "signature": "brand-purple sidebar slab with peach unread counts; floating call dock",
+  "waived": [
+   "24b",
+   "38iii"
+  ],
+  "prompt": "team chat app with rooms, a post board, shared files and group video calls",
+  "date": "2026-12-19"
+ }
+]

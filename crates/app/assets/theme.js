@@ -127,8 +127,18 @@
       "--text-strong": c.textStrong,
       "--muted": c.muted,
       "--subtle": c.subtle,
+      // Barra laterale: con una tavolozza è il fondo dell'app, come prima del 2026-12-19
+      // (la lastra viola è solo della tavolozza predefinita).
+      "--side-bg": c.shell,
+      "--side-fg": c.text,
+      "--side-strong": c.textStrong,
+      "--side-muted": c.muted,
+      "--side-subtle": c.subtle,
+      "--side-line": c.line,
+      "--side-raised": c.surface,
       "--side-hover": d ? c.surface : c.line,
       "--side-active": c.surface,
+      "--focus": c.primary,
       "--primary": c.primary,
       "--primary-hover": mix(c.primary, d ? "#ffffff" : "#000000", 0.14),
       "--primary-soft": soft(c.primary, d ? 0.18 : 0.12),
@@ -160,6 +170,8 @@
   }
   function setDark(dark) {
     root.classList.toggle("dark", dark);
+    // I token del tema scuro stanno sotto `[data-theme="dark"]` (main.css, call.css).
+    root.dataset.theme = dark ? "dark" : "light";
     root.style.colorScheme = dark ? "dark" : "light";
   }
   function applyPalette(p) {
@@ -246,9 +258,9 @@
       };
       const dark = root.classList.contains("dark");
       return {
-        bg: read("--surface", dark ? "#262626" : "#ffffff"),
-        text: read("--text", dark ? "#d4d4d4" : "#374151"),
-        primary: read("--primary", dark ? "#7b1fa8" : "#5f0082"),
+        bg: read("--surface", dark ? "#2a2130" : "#fdfbf7"),
+        text: read("--text", dark ? "#ddd5de" : "#3e3245"),
+        primary: read("--primary", dark ? "#9a3fc4" : "#5f0082"),
       };
     },
     setCustom: (colors) => {

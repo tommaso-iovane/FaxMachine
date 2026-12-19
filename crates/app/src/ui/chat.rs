@@ -1188,9 +1188,13 @@ await new Promise(() => {{}});"#
             }
             div { class: "composer-hint",
                 if uploading() > 0 && percent().is_none() {
-                    "Caricamento di {uploading} file… · "
+                    span { "Caricamento di {uploading} file…" }
                 }
-                "Invio per inviare · Maiusc+Invio per andare a capo · markdown e `codice` · @ per menzionare · :emoji:"
+                span { kbd { "Invio" } " per inviare" }
+                span { kbd { "Maiusc" } "+" kbd { "Invio" } " per andare a capo" }
+                span { "markdown e " code { "codice" } }
+                span { kbd { "@" } " per menzionare" }
+                span { kbd { ":" } " per le emoji" }
             }
         }
     }
