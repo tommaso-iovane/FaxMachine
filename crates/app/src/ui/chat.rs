@@ -1188,7 +1188,7 @@ await new Promise(() => {{}});"#
             }
             div { class: "composer-hint",
                 if uploading() > 0 && percent().is_none() {
-                    span { "Caricamento di {uploading} file…" }
+                    span { class: "composer-upload", "Caricamento di {uploading} file…" }
                 }
                 span { kbd { "Invio" } " per inviare" }
                 span { kbd { "Maiusc" } "+" kbd { "Invio" } " per andare a capo" }
@@ -1275,6 +1275,7 @@ fn LinkPreviewCard(url: String) -> Element {
                     alt: "{name}",
                     loading: "lazy",
                     referrerpolicy: "no-referrer",
+                    oncontextmenu: move |e| open_image_menu(store, &e, &src, &name, None),
                     onerror: move |_| broken.set(true),
                 }
             }
@@ -1303,6 +1304,10 @@ fn LinkPreviewCard(url: String) -> Element {
                     alt: "",
                     loading: "lazy",
                     referrerpolicy: "no-referrer",
+                    oncontextmenu: {
+                        let (img, name) = (img.clone(), p.title.clone().unwrap_or_else(|| "Immagine".into()));
+                        move |e| open_image_menu(store, &e, &img, &name, None)
+                    },
                     onerror: move |_| broken.set(true),
                 }
             }
@@ -1319,6 +1324,209 @@ pub struct Viewer {
     pub original: Option<String>,
     /// File della stanza (stanza, percorso), per «Scarica».
     pub file: Option<(String, String)>,
+}
+
+/// Menu contestuale di un'immagine (clic destro): stato globale, [`Store::image_menu`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageMenu {
+    pub x: f64,
+    pub y: f64,
+    /// Immagine mostrata (anche solo l'anteprima ridotta).
+    pub src: String,
+    pub name: String,
+    /// File della stanza (stanza, percorso): si copia e si scarica l'originale.
+    pub file: Option<(String, String)>,
+}
+
+/// Apre il menu dell'immagine al posto di quello della webview.
+pub(crate) fn open_image_menu(
+    mut store: Store,
+    e: &MouseEvent,
+    src: &str,
+    name: &str,
+    file: Option<(String, String)>,
+) {
+    e.prevent_default();
+    e.stop_propagation();
+    let p = e.client_coordinates();
+    store.image_menu.set(Some(ImageMenu {
+        x: p.x,
+        y: p.y,
+        src: src.to_string(),
+        name: name.to_string(),
+        file,
+    }));
+}
+
+/// URL dell'immagine a piena risoluzione: per i file della stanza l'originale, non l'anteprima.
+async fn full_image_url(store: Store, m: &ImageMenu) -> Option<String> {
+    match &m.file {
+        Some((rid, path)) => store.media_url(rid, path, false).await,
+        None => Some(m.src.clone()),
+    }
+}
+
+/// Menu «Copia immagine» / «Scarica immagine», montato nella radice della shell (sta
+/// anche sopra il visualizzatore a tutto schermo).
+#[component]
+pub fn ImageContextMenu() -> Element {
+    let mut store = use_context::<Store>();
+    let Some(m) = store.image_menu.read().clone() else {
+        return rsx! {};
+    };
+    let mut close = move || store.image_menu.set(None);
+    let style = format!(
+        "left: min({}px, calc(100vw - 15rem)); top: max(.5rem, min({}px, calc(100vh - 11rem)));",
+        m.x, m.y
+    );
+    let (copy, download) = (m.clone(), m.clone());
+    let external = m.file.is_none().then(|| m.src.clone());
+    rsx! {
+        div { class: "menu-backdrop over-lightbox",
+            onclick: move |_| close(),
+            oncontextmenu: move |e| { e.prevent_default(); close(); },
+        }
+        div { class: "context-menu over-lightbox", role: "menu", style: "{style}",
+            onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { close() },
+            div { class: "context-menu-head",
+                img { class: "image-menu-thumb", src: "{m.src}", alt: "", referrerpolicy: "no-referrer" }
+                span { class: "list-meta",
+                    strong { class: "truncate", "{m.name}" }
+                    span { "Immagine" }
+                }
+            }
+            button { r#type: "button", class: "menu-item", role: "menuitem",
+                onmounted: move |e| async move { let _ = e.set_focus(true).await; },
+                onclick: move |_| {
+                    close();
+                    let m = copy.clone();
+                    // Il menu si smonta chiudendosi: il task non deve dipendere da lui.
+                    dioxus::core::spawn_forever(async move {
+                        let ok = match full_image_url(store, &m).await {
+                            Some(url) => copy_image(&url).await,
+                            None => false,
+                        };
+                        if !ok {
+                            store.error.set(Some("Non è stato possibile copiare l'immagine negli appunti.".into()));
+                        }
+                    });
+                },
+                Icon { name: "copy" } "Copia immagine"
+            }
+            button { r#type: "button", class: "menu-item", role: "menuitem",
+                onclick: move |_| {
+                    close();
+                    let m = download.clone();
+                    dioxus::core::spawn_forever(async move {
+                        let url = match &m.file {
+                            // Come «Scarica» nei file: URL che scarica invece di aprire.
+                            Some((rid, path)) => store.report(store.api().download_url(rid, path, false).await),
+                            None => Some(m.src.clone()),
+                        };
+                        if let Some(u) = url {
+                            open_url(&u);
+                        }
+                    });
+                },
+                Icon { name: "download" } "Scarica immagine"
+            }
+            if let Some(url) = external {
+                button { r#type: "button", class: "menu-item", role: "menuitem",
+                    onclick: move |_| {
+                        close();
+                        let url = url.clone();
+                        dioxus::core::spawn_forever(async move {
+                            if !crate::ui::copy_text(&url).await {
+                                store.error.set(Some("Non è stato possibile copiare l'indirizzo.".into()));
+                            }
+                        });
+                    },
+                    Icon { name: "link" } "Copia indirizzo dell'immagine"
+                }
+            }
+        }
+    }
+}
+
+/// Copia negli appunti l'immagine all'URL `src`. Sul desktop e su mobile la scarica l'app
+/// (niente CORS); sul desktop Linux la mette negli appunti GTK, altrove la pagina la scrive
+/// in PNG con `navigator.clipboard.write`.
+async fn copy_image(src: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use base64::Engine;
+        let bytes = match fetch_image(src).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("copia dell'immagine {src}: {e}");
+                return false;
+            }
+        };
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        if crate::webview::set_clipboard_image(&bytes) {
+            return true;
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        page_copy_image("", &data).await
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        page_copy_image(src, "").await
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn fetch_image(src: &str) -> anyhow::Result<Vec<u8>> {
+    let resp = crate::api::http_client()
+        .get(src)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(resp.bytes().await?.to_vec())
+}
+
+/// Scrive l'immagine negli appunti dalla pagina: da `data` (base64) se c'è, altrimenti
+/// scaricando `src`. Gli appunti accettano solo PNG, quindi gli altri formati passano da
+/// un canvas.
+async fn page_copy_image(src: &str, data: &str) -> bool {
+    let (src, data) = (
+        serde_json::to_string(src).unwrap_or_default(),
+        serde_json::to_string(data).unwrap_or_default(),
+    );
+    let code = format!(
+        r#"const src = {src}, data = {data};
+try {{
+  const png = (async () => {{
+    let b;
+    if (data) {{
+      const bin = atob(data), u = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      b = new Blob([u]);
+    }} else {{
+      const r = await fetch(src, {{ referrerPolicy: "no-referrer" }});
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      b = await r.blob();
+    }}
+    if (b.type === "image/png") return b;
+    const bmp = await createImageBitmap(b);
+    const c = document.createElement("canvas");
+    c.width = bmp.width; c.height = bmp.height;
+    c.getContext("2d").drawImage(bmp, 0, 0);
+    return await new Promise((ok, ko) => c.toBlob((x) => (x ? ok(x) : ko(new Error("toBlob"))), "image/png"));
+  }})();
+  png.catch(() => {{}});
+  await navigator.clipboard.write([new ClipboardItem({{ "image/png": png }})]);
+  return true;
+}} catch (e) {{
+  console.warn("copia dell'immagine", e);
+  return false;
+}}"#
+    );
+    document::eval(&code)
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 /// Visualizzatore globale, montato nella radice della shell: così copre tutta la finestra
@@ -1346,6 +1554,7 @@ pub fn ImageViewer() -> Element {
             src: v.src,
             name: v.name,
             original: v.original,
+            file: v.file,
             on_download: download,
             on_close: move |_| viewer.set(None),
         }
@@ -1361,9 +1570,14 @@ pub(crate) fn Lightbox(
     /// URL da aprire con «Apri originale».
     #[props(default)]
     original: Option<String>,
+    /// File della stanza (stanza, percorso), per copiare e scaricare l'originale.
+    #[props(default)]
+    file: Option<(String, String)>,
     #[props(default)] on_download: Option<EventHandler<()>>,
     on_close: EventHandler<()>,
 ) -> Element {
+    let store = use_context::<Store>();
+    let (menu_src, menu_name) = (src.clone(), name.clone());
     rsx! {
         div { class: "lightbox", role: "dialog", aria_label: "{name}",
             onclick: move |_| on_close.call(()),
@@ -1383,7 +1597,8 @@ pub(crate) fn Lightbox(
                     onclick: move |_| on_close.call(()), Icon { name: "x" } }
             }
             img { class: "lightbox-img", src: "{src}", alt: "{name}", referrerpolicy: "no-referrer",
-                onclick: move |e| e.stop_propagation() }
+                onclick: move |e| e.stop_propagation(),
+                oncontextmenu: move |e| open_image_menu(store, &e, &menu_src, &menu_name, file.clone()) }
         }
     }
 }
@@ -1531,6 +1746,11 @@ pub(crate) fn Attachment(room_id: String, file: ChatFile) -> Element {
                                                 }
                                             }
                                         }
+                                    },
+                                    oncontextmenu: {
+                                        let (u, name) = (u.clone(), file.name.clone());
+                                        let target = Some((room_id.clone(), file.path.clone()));
+                                        move |e| open_image_menu(store, &e, &u, &name, target.clone())
                                     },
                                     onerror: move |_| on_error(),
                                 }

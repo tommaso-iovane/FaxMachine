@@ -636,6 +636,13 @@ html.dark .composer { background: var(--shell); }
 .composer-hint { display: flex; flex-wrap: wrap; gap: var(--space-2xs) var(--space-md); padding: var(--space-xs) var(--space-lg) var(--space-sm); font-size: var(--text-xs); font-weight: 600; color: var(--subtle); }
 .composer-hint kbd, .composer-hint code { font-size: .6875rem; padding: 0 var(--space-2xs); border-radius: 6px; background: var(--surface-2); color: var(--muted); }
 .composer-hint kbd { border-bottom-width: 2px; }
+/* Legenda dei tasti solo se la chat è larga almeno 600 px (anche nel pannello della chiamata);
+   resta l'avviso di caricamento. */
+.chat { container: chat / inline-size; }
+@container chat (max-width: 599.98px) {
+  .composer-hint > :not(.composer-upload) { display: none; }
+  .composer-hint:not(:has(.composer-upload)) { display: none; }
+}
 .composer-hint code { font-family: var(--mono); border: 1px solid var(--line); }
 
 /* Bacheca ----------------------------------------------------------------- */
@@ -1509,6 +1516,11 @@ label.btn { position: relative; overflow: hidden; }
   display: flex; align-items: center; gap: .625rem; width: 100%; padding: .45rem .625rem; border: 0; border-radius: var(--radius-sm);
   background: none; color: inherit; font: inherit; font-size: .875rem; text-align: left; cursor: pointer;
 }
+/* Menu delle immagini: anche sopra il visualizzatore a tutto schermo. */
+.menu-backdrop.over-lightbox { z-index: 101; }
+.context-menu.over-lightbox { z-index: 102; }
+.image-menu-thumb { width: 2.25rem; height: 2.25rem; flex: none; object-fit: cover; border-radius: var(--radius-sm); background: var(--surface-2); }
+.confirm-modal { width: min(26rem, 100%); }
 .menu-item:hover:not(:disabled), .menu-item:focus-visible { background: var(--surface-3); outline: none; }
 .menu-item:disabled { opacity: .55; color: var(--muted); cursor: not-allowed; }
 .menu-item .badge { margin-left: auto; }

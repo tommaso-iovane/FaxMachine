@@ -46,3 +46,19 @@ pub async fn clipboard_image() -> Option<Vec<u8>> {
     });
     rx.await.ok().flatten()
 }
+
+/// Mette un'immagine (qualsiasi formato letto da gdk-pixbuf) negli appunti di sistema.
+/// Falso se il formato non è leggibile: allora ci prova la pagina.
+pub fn set_clipboard_image(bytes: &[u8]) -> bool {
+    use gtk::gdk_pixbuf::prelude::*;
+    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+    let written = loader.write(bytes).is_ok();
+    if loader.close().is_err() || !written {
+        return false;
+    }
+    let Some(pixbuf) = loader.pixbuf() else {
+        return false;
+    };
+    gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_image(&pixbuf);
+    true
+}

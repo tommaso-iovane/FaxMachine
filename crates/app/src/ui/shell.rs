@@ -307,8 +307,10 @@ pub fn Shell() -> Element {
             IncomingCallBanner {}
             CallNoticeToast {}
             crate::ui::chat::ImageViewer {}
+            crate::ui::chat::ImageContextMenu {}
             crate::ui::user::UserMenu {}
             RoomMenu {}
+            JoinVoiceDialog {}
             crate::ui::user::ProfileDialog {}
             crate::ui::invite::PendingInviteDialog {}
             crate::ui::search::SearchPanel {}
@@ -602,11 +604,9 @@ fn ChannelList(room: matrix::RoomInfo, on_select: EventHandler<()>) -> Element {
                                             on_select.call(());
                                             let (id, parent) = (id.clone(), parent.clone());
                                             open_voice(store, &parent, &id);
+                                            // Si entra solo dopo la conferma (intanto si vede l'anteprima).
                                             if !store.call.peek().is_in(&id) {
-                                                spawn(async move {
-                                                    let res = crate::ui::call::join_with_prefs(store, id).await;
-                                                    store.report(res);
-                                                });
+                                                store.voice_join.set(Some(id));
                                             }
                                         }
                                     },
@@ -783,6 +783,65 @@ fn RoomMenu() -> Element {
                     },
                     Icon { name: "trash" }
                     if confirm() { "Conferma eliminazione" } else { "Elimina canale" }
+                }
+            }
+        }
+    }
+}
+
+/// Conferma prima di entrare in un canale vocale ([`Store::voice_join`]). Montato nella
+/// radice della shell: dentro la barra laterale (trasformata su mobile) resterebbe chiuso lì.
+#[component]
+fn JoinVoiceDialog() -> Element {
+    let mut store = use_context::<Store>();
+    let Some(id) = store.voice_join.read().clone() else {
+        return rsx! {};
+    };
+    let name = store
+        .rooms
+        .read()
+        .iter()
+        .find(|r| r.room_id == id)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| "canale vocale".into());
+    // Già in un'altra chiamata: entrando la si lascia.
+    let other = {
+        let call = store.call.read();
+        call.room_id.is_some() && !call.is_in(&id)
+    };
+    let mut close = move || store.voice_join.set(None);
+    let join = move |evt: FormEvent| {
+        evt.prevent_default();
+        close();
+        let id = id.clone();
+        // Il dialogo si smonta chiudendosi: il task non deve dipendere da lui.
+        dioxus::core::spawn_forever(async move {
+            let res = crate::ui::call::join_with_prefs(store, id).await;
+            store.report(res);
+        });
+    };
+    rsx! {
+        div { class: "modal-backdrop", onclick: move |_| close(),
+            form { class: "modal confirm-modal", role: "dialog", aria_label: "Entra nel canale vocale",
+                onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { close() },
+                onsubmit: join,
+                div { class: "modal-head",
+                    div {
+                        h2 { "Entrare in 🔊 {name}?" }
+                        p { class: "muted",
+                            if other { "Lascerai la chiamata in corso." } else { "Gli altri ti sentiranno appena entri." }
+                        }
+                    }
+                    button { r#type: "button", class: "icon-btn ghost sm", title: "Chiudi",
+                        onclick: move |_| close(), Icon { name: "x" } }
+                }
+                div { class: "modal-foot",
+                    button { r#type: "button", class: "btn", onclick: move |_| close(), "Annulla" }
+                    button { r#type: "submit", class: "btn primary",
+                        onmounted: move |e| async move { let _ = e.set_focus(true).await; },
+                        Icon { name: "volume" } "Entra"
+                    }
                 }
             }
         }

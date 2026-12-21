@@ -114,6 +114,10 @@ pub struct Store {
     pub previews: Signal<HashMap<String, Option<shared::LinkPreview>>>,
     /// Immagine aperta a tutto schermo.
     pub viewer: Signal<Option<crate::ui::chat::Viewer>>,
+    /// Menu contestuale di un'immagine (clic destro): copia e scarica.
+    pub image_menu: Signal<Option<crate::ui::chat::ImageMenu>>,
+    /// Canale vocale in cui si chiede conferma prima di entrare.
+    pub voice_join: Signal<Option<String>>,
     /// Presenza degli utenti per MXID (dagli eventi `m.presence` della sync).
     pub presence: Signal<HashMap<String, matrix::Presence>>,
     /// Pannello di ricerca aperto.
@@ -166,6 +170,8 @@ impl Store {
             avatar_inflight: Signal::new(HashSet::new()),
             previews: Signal::new(HashMap::new()),
             viewer: Signal::new(None),
+            image_menu: Signal::new(None),
+            voice_join: Signal::new(None),
             presence: Signal::new(HashMap::new()),
             search: Signal::new(None),
             jump: Signal::new(None),
@@ -838,6 +844,8 @@ impl Store {
         self.avatars.set(HashMap::new());
         self.previews.set(HashMap::new());
         self.viewer.set(None);
+        self.image_menu.set(None);
+        self.voice_join.set(None);
         self.presence.set(HashMap::new());
         self.profile.set(None);
         self.user_menu.set(None);

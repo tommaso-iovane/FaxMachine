@@ -4,7 +4,23 @@ Diario delle decisioni, dello stato e delle lezioni apprese. Va **aggiornato a f
 sessione di lavoro** (vedi `AGENTS.md`). Le voci più recenti vanno in cima a ogni sezione;
 le date sono assolute (AAAA-MM-GG).
 
-## Stato attuale (aggiornato 2026-12-19)
+## Stato attuale (aggiornato 2026-12-21)
+
+- **2026-12-21: menu immagini, legenda della chat, conferma canali vocali**. (1) Clic destro
+  su immagini allegate, immagini da link, anteprime dei link e immagine nel visualizzatore →
+  menu globale `ImageContextMenu` (`Store::image_menu`, montato nella shell, z-index sopra
+  il lightbox): «Copia immagine» (originale, non l'anteprima; su nativo l'app scarica i byte
+  con reqwest, su Linux li mette negli appunti GTK con `webview::set_clipboard_image`, se
+  gdk-pixbuf non legge il formato o altrove la pagina scrive un PNG con
+  `navigator.clipboard.write`; sul web `fetch` dalla pagina, quindi le immagini esterne senza
+  CORS non si copiano), «Scarica immagine» (come «Scarica» nei file), «Copia indirizzo»
+  solo per le immagini esterne. (2) Legenda sotto il composer nascosta con una container
+  query se `.chat` è larga meno di 600 px; l'avviso di caricamento (`.composer-upload`)
+  resta. (3) Clic su un canale vocale: si apre l'anteprima e un dialogo «Entrare in 🔊 …?»
+  (`Store::voice_join`, `JoinVoiceDialog` nella shell), che avvisa se si lascia un'altra
+  chiamata; i tasti di chiamata nei DM restano senza conferma. Clippy 0 warning su nativo,
+  desktop e wasm; test app 37. **Non provato** nell'app vera (backend e web locali spenti):
+  nessuno dei tre punti, in particolare la copia su WebKitGTK/WebView2 e Android.
 
 - **2026-12-19: redesign completo dell'interfaccia** (richiesta: «aspetto moderno e UX
   comoda», tono caldo e giocoso; restano brand viola e tavolozze). Nuovo sistema in
