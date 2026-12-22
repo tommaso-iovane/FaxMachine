@@ -188,6 +188,10 @@ async fn s3(State(f): State<Shared>, m: Method, uri: Uri, h: HeaderMap, body: By
     let q = query(&uri);
     let mut g = f.lock().unwrap();
     match m.as_str() {
+        "DELETE" => {
+            g.objects.remove(&key);
+            StatusCode::NO_CONTENT.into_response()
+        }
         "HEAD" if g.stuck.contains(&key) => StatusCode::FORBIDDEN.into_response(),
         "HEAD" if g.objects.contains_key(&key) => StatusCode::OK.into_response(),
         "HEAD" => StatusCode::NOT_FOUND.into_response(),
@@ -282,6 +286,10 @@ struct Env {
 }
 
 async fn env() -> Env {
+    env_with(|_| {}).await
+}
+
+async fn env_with(change: impl FnOnce(&mut Config)) -> Env {
     let set = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
     let levels = json!({ "users": { "@mod:x": 50, "@ospite:x": -10 }, "events_default": -10 });
     let create = json!({ "sender": "@capo:x", "content": { "room_version": "12" } });
@@ -308,7 +316,7 @@ async fn env() -> Env {
     }));
     let s3_url = serve(Router::new().fallback(s3).with_state(fake.clone())).await;
     let lk_url = serve(Router::new().fallback(livekit).with_state(fake.clone())).await;
-    let cfg = Config {
+    let mut cfg = Config {
         bind_addr: String::new(),
         homeserver_url: serve(Router::new().fallback(homeserver).with_state(fake.clone())).await,
         server_name: "x".into(),
@@ -329,12 +337,18 @@ async fn env() -> Env {
         livekit_api_secret: "s".repeat(32),
         klipy_api_key: None,
         klipy_api_url: String::new(),
+        max_file_bytes: 0,
+        room_quota_bytes: 0,
     };
+    change(&mut cfg);
     let st: SharedState = Arc::new(AppState {
         hs: Arc::new(Homeserver::new(&cfg)),
         storage: Storage::new(&cfg),
         http: reqwest::Client::new(),
         calls: Default::default(),
+        revoked: Default::default(),
+        limits: Default::default(),
+        usage: Default::default(),
         cfg,
     });
     let url = serve(crate::router(st.clone())).await;
@@ -428,7 +442,13 @@ async fn permessi_per_rotta_e_ruolo() {
     let room_routes = [
         ("GET", "/files", None, [401, 403, 200, 200, 200, 403]),
         ("GET", "/files/download-url?path=a.txt", None, [401, 403, 200, 200, 200, 403]),
-        ("POST", "/files/upload-url", Some(json!({ "path": "b" })), [401, 403, 200, 200, 200, 403]),
+        ("POST", "/files/upload-url", Some(json!({ "path": "b" })), [401, 403, 403, 200, 200, 403]),
+        ("POST", "/files/upload-url", Some(json!({ "path": "__chat/b" })), [401, 403, 200, 200, 200, 403]),
+        ("POST", "/files/upload-url", Some(json!({ "path": "__posts/b" })), [401, 403, 403, 200, 200, 403]),
+        ("DELETE", "/files?path=__chat/n", None, [401, 403, 403, 403, 204, 403]),
+        ("DELETE", "/files?path=__posts/", None, [401, 403, 403, 403, 204, 403]),
+        ("DELETE", "/files?path=n", None, [401, 403, 403, 204, 204, 403]),
+        ("POST", "/files/rename", Some(json!({ "from": "manca", "to": "x" })), [401, 403, 403, 404, 404, 403]),
         ("POST", "/call-token", None, [401, 403, 200, 200, 200, 403]),
         ("GET", "/call-participants", None, [401, 403, 200, 200, 200, 403]),
         ("POST", "/invites", Some(json!({ "ttl": 3600 })), [401, 403, 403, 200, 200, 403]),
@@ -696,4 +716,59 @@ async fn homeserver_spento_senza_dettagli() {
     assert!(!err.to_string().contains("tokensegreto") && !err.to_string().contains("127.0.0.1"));
     let body = err.into_response();
     assert_eq!(body.status(), 502);
+}
+
+#[tokio::test]
+async fn sessioni_revocate() {
+    let e = env().await;
+    let (a, m) = (e.login("@admin:x").await, e.login("@membro:x").await);
+    assert_eq!(e.call(&m, "GET", "/users", None).await.0, 200);
+    let body = Some(json!({ "password": PASSWORD, "logout": true }));
+    e.call(&a, "POST", "/admin/users/@membro:x/password", body)
+        .await;
+    assert_eq!(e.call(&m, "GET", "/users", None).await.0, 401);
+    assert_eq!(
+        e.call(&a, "GET", "/users", None).await.0,
+        200,
+        "gli altri no"
+    );
+    // Un token emesso dopo (il secondo seguente) vale.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let m = e.login("@membro:x").await;
+    assert_eq!(e.call(&m, "GET", "/users", None).await.0, 200);
+}
+
+#[tokio::test]
+async fn spazio_e_dimensione_massimi() {
+    let e = env_with(|c| {
+        c.room_quota_bytes = 2; // nel S3 finto ogni oggetto pesa 1 byte
+        c.max_file_bytes = 20 << 20;
+    })
+    .await;
+    let t = e.login("@membro:x").await;
+    let up = || {
+        e.room(
+            &t,
+            "POST",
+            "/files/upload-url",
+            Some(json!({ "path": "c" })),
+        )
+    };
+    e.put_objects(&["a"]);
+    assert_eq!(up().await.0, 200);
+    e.put_objects(&["b", "d"]);
+    let (e, t) = (&e, &t);
+    let del = |p: &str| {
+        let path = format!("/files?path={p}");
+        async move { e.room(t, "DELETE", &path, None).await.0 }
+    };
+    assert_eq!(del("d").await, 204); // azzera anche il conteggio in memoria
+    let res = up().await;
+    assert_eq!(res.0, 400, "{res:?}");
+    assert_eq!(del("b").await, 204);
+    assert_eq!(up().await.0, 200);
+    let parts = |n: i32| json!({ "path": "c", "upload_id": "u", "numbers": [n] });
+    let urls = |n| e.room(t, "POST", "/files/multipart/part-urls", Some(parts(n)));
+    assert_eq!(urls(4).await.0, 200);
+    assert_eq!(urls(6).await.0, 400);
 }

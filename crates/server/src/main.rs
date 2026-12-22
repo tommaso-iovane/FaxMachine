@@ -7,6 +7,7 @@ mod error;
 mod files;
 mod gifs;
 mod invites;
+mod limits;
 mod matrix;
 mod preview;
 #[cfg(test)]
@@ -34,6 +35,9 @@ pub struct AppState {
     /// dei link hanno il loro, che non raggiunge la rete interna.
     pub http: reqwest::Client,
     pub calls: calls::Guard,
+    pub revoked: auth::Revoked,
+    pub limits: limits::Limits,
+    pub usage: files::Usage,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -81,6 +85,9 @@ async fn main() -> anyhow::Result<()> {
         storage,
         http: reqwest::Client::new(),
         calls: Default::default(),
+        revoked: Default::default(),
+        limits: Default::default(),
+        usage: Default::default(),
     });
     tokio::spawn(matrix::sync::run(state.clone()));
     tokio::spawn(calls::run_guard(state.clone()));

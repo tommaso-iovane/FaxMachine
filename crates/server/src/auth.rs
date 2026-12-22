@@ -1,6 +1,6 @@
 //! Sessioni del backend: il client prova la propria identità Matrix con un
 //! OpenID token, il backend emette un JWT di breve durata.
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Mutex};
 
 use axum::{
     Json,
@@ -14,6 +14,7 @@ use shared::{SessionRequest, SessionResponse};
 use crate::{
     SharedState,
     error::{ApiError, ApiResult},
+    limits::Kind,
 };
 
 const SESSION_TTL_SECS: u64 = 3600;
@@ -23,6 +24,32 @@ struct Claims {
     sub: String,
     admin: bool,
     exp: u64,
+    /// Emissione. I token di prima di questo campo valgono come vecchissimi.
+    #[serde(default)]
+    iat: u64,
+}
+
+/// Utenti a cui si sono revocate le sessioni (password reimpostata, account disattivato):
+/// i token emessi fino a quel momento non valgono più. Sta in memoria: un riavvio lo perde,
+/// ma i token durano al massimo [`SESSION_TTL_SECS`].
+#[derive(Default)]
+pub struct Revoked(Mutex<HashMap<String, u64>>);
+
+impl Revoked {
+    pub fn revoke(&self, user_id: &str) {
+        let mut m = self.0.lock().unwrap();
+        let now = now();
+        m.retain(|_, at| *at + SESSION_TTL_SECS >= now);
+        m.insert(user_id.to_string(), now);
+    }
+
+    fn contains(&self, user_id: &str, iat: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(user_id)
+            .is_some_and(|at| iat <= *at)
+    }
 }
 
 fn now() -> u64 {
@@ -42,6 +69,7 @@ pub async fn create_session(
         sub: user_id.clone(),
         admin: is_admin,
         exp: now() + SESSION_TTL_SECS,
+        iat: now(),
     };
     let key = EncodingKey::from_secret(st.cfg.jwt_secret.as_bytes())
         .map_err(|e| ApiError::Internal(e.into()))?;
@@ -77,6 +105,10 @@ impl FromRequestParts<SharedState> for AuthUser {
             .map_err(|e| ApiError::Internal(e.into()))?;
         let data = decode::<Claims>(header, &key, &Validation::default())
             .map_err(|_| ApiError::Unauthorized)?;
+        if st.revoked.contains(&data.claims.sub, data.claims.iat) {
+            return Err(ApiError::Unauthorized);
+        }
+        st.limits.hit(Kind::Any, &data.claims.sub)?;
         Ok(AuthUser {
             user_id: data.claims.sub,
             is_admin: data.claims.admin,
@@ -106,6 +138,14 @@ impl FromRequestParts<SharedState> for RoomMember {
             return Err(ApiError::Forbidden);
         }
         Ok(RoomMember { user, room_id })
+    }
+}
+
+impl RoomMember {
+    /// Livello di potere nella stanza: gli ospiti sono sotto 0, i moderatori da 50 in su.
+    pub async fn power(&self, st: &SharedState) -> ApiResult<i64> {
+        let power = st.hs.room_power(&self.room_id).await?;
+        Ok(power.level(&self.user.user_id))
     }
 }
 

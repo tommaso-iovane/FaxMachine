@@ -89,7 +89,15 @@ pub async fn deactivate_user(
             "non puoi disattivare te stesso".into(),
         ));
     }
-    st.hs.deactivate_user(&user_id).await?;
+    let (task, target) = (st.clone(), user_id.clone());
+    detached(async move {
+        let res = task.hs.deactivate_user(&target).await;
+        // Anche se la risposta non è arrivata: il comando può essere andato a buon fine.
+        task.revoked.revoke(&target);
+        res
+    })
+    .await?;
+    tracing::info!(admin = %user.user_id, target = %user_id, "utente disattivato");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -139,8 +147,14 @@ pub async fn reset_password(
 ) -> ApiResult<StatusCode> {
     check_target(&st, &user_id)?;
     check_password(&req.password)?;
-    let (hs, target, logout) = (st.hs.clone(), user_id.clone(), req.logout);
-    detached(async move { hs.reset_password(&target, &req.password, logout).await }).await?;
+    let (task, target, logout) = (st.clone(), user_id.clone(), req.logout);
+    detached(async move {
+        let res = task.hs.reset_password(&target, &req.password, logout).await;
+        // Chi è ancora collegato al homeserver ne ottiene subito un'altra.
+        task.revoked.revoke(&target);
+        res
+    })
+    .await?;
     tracing::info!(admin = %user.user_id, target = %user_id, logout, "password reimpostata");
     Ok(StatusCode::NO_CONTENT)
 }

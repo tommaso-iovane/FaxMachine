@@ -2,7 +2,11 @@
 //! Gli oggetti stanno sotto `rooms/<room_id codificato>/<percorso>`; i client
 //! caricano e scaricano direttamente da S3 tramite URL presigned, il backend
 //! controlla solo che chi le chiede sia membro della stanza.
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use aws_sdk_s3::{
     Client,
@@ -283,6 +287,23 @@ impl Storage {
         Ok(keys)
     }
 
+    /// Byte occupati dagli oggetti con il prefisso dato.
+    async fn size(&self, prefix: &str) -> ApiResult<u64> {
+        let mut pages = self
+            .internal
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .into_paginator()
+            .send();
+        let mut total = 0;
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(s3_err)?;
+            total += page.contents().iter().filter_map(|o| o.size()).sum::<i64>();
+        }
+        Ok(total.max(0) as u64)
+    }
+
     /// Copia le coppie (vecchia, nuova), al massimo [`COPY_PARALLEL`] per volta. Restituisce
     /// quelle riuscite e il primo errore; dopo un errore non ne avvia altre.
     async fn copy_all(&self, moves: Vec<Move>) -> (Vec<Move>, Option<ApiError>) {
@@ -437,13 +458,15 @@ pub async fn list(
 
 pub async fn upload_url(
     State(st): State<SharedState>,
-    RoomMember { room_id, .. }: RoomMember,
+    member: RoomMember,
     Json(req): Json<UploadUrlRequest>,
 ) -> ApiResult<Json<PresignedUrl>> {
     let path = clean_path(&req.path, false)?;
     if path.is_empty() {
         return Err(ApiError::BadRequest("percorso vuoto".into()));
     }
+    check_upload(&st, &member, &path).await?;
+    let room_id = member.room_id;
     let key = format!("{}{path}", room_root(&room_id));
     check_free(&st, &path, &key).await?;
     let mut op = st
@@ -464,6 +487,74 @@ pub async fn upload_url(
         method: "PUT".into(),
         expires_in: PRESIGN_TTL.as_secs(),
     }))
+}
+
+/// Sotto questo livello si è ospiti (vedi `Role::Guest` del client).
+const MEMBER_POWER: i64 = 0;
+/// S3 vuole parti di almeno 5 MiB, tranne l'ultima.
+const MIN_PART: u64 = 5 << 20;
+
+fn too_big(max: u64) -> ApiError {
+    ApiError::BadRequest(format!(
+        "file troppo grande: il massimo è {} MiB",
+        max >> 20
+    ))
+}
+
+/// Gli ospiti caricano file solo nella chat; per tutti vale lo spazio massimo della stanza.
+async fn check_upload(st: &SharedState, member: &RoomMember, path: &str) -> ApiResult<()> {
+    if !path.starts_with("__chat/") && member.power(st).await? < MEMBER_POWER {
+        return Err(ApiError::Forbidden);
+    }
+    let quota = st.cfg.room_quota_bytes;
+    if quota > 0 && st.usage.get(&st.storage, &member.room_id).await? >= quota {
+        return Err(ApiError::BadRequest(format!(
+            "la stanza ha esaurito lo spazio per i file ({} MiB): eliminane qualcuno",
+            quota >> 20
+        )));
+    }
+    Ok(())
+}
+
+/// I file li gestiscono i membri; gli allegati di chat e bacheca li eliminano solo i
+/// moderatori, perché i messaggi li mostrano ancora.
+async fn check_manage(st: &SharedState, member: &RoomMember, path: &str) -> ApiResult<()> {
+    let min = if attachment(path) {
+        shared::MODERATOR_POWER
+    } else {
+        MEMBER_POWER
+    };
+    if member.power(st).await? < min {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Spazio occupato dalle stanze, tenuto un minuto: per calcolarlo si elencano tutti i file.
+/// Il limite quindi non è esatto, ma basta a fermare chi riempie il disco.
+#[derive(Default)]
+pub struct Usage(Mutex<HashMap<String, (Instant, u64)>>);
+
+impl Usage {
+    const TTL: Duration = Duration::from_secs(60);
+
+    async fn get(&self, storage: &Storage, room_id: &str) -> ApiResult<u64> {
+        if let Some((at, bytes)) = self.0.lock().unwrap().get(room_id)
+            && at.elapsed() < Self::TTL
+        {
+            return Ok(*bytes);
+        }
+        let bytes = storage.size(&room_root(room_id)).await?;
+        let mut m = self.0.lock().unwrap();
+        m.retain(|_, (at, _)| at.elapsed() < Self::TTL);
+        m.insert(room_id.to_string(), (Instant::now(), bytes));
+        Ok(bytes)
+    }
+
+    /// Dopo un'eliminazione lo spazio liberato conta subito.
+    fn forget(&self, room_id: &str) {
+        self.0.lock().unwrap().remove(room_id);
+    }
 }
 
 /// Gli allegati di chat e bacheca non si sovrascrivono: i messaggi puntano ai percorsi.
@@ -488,14 +579,49 @@ fn trim_etag(e: &str) -> String {
     e.trim_matches('"').to_string()
 }
 
+/// Parti di un upload multipart già arrivate a S3.
+async fn uploaded_parts(
+    st: &SharedState,
+    key: &str,
+    upload_id: &str,
+) -> ApiResult<Vec<UploadedPart>> {
+    let mut parts = Vec::new();
+    let mut marker: Option<String> = None;
+    loop {
+        let res = st
+            .storage
+            .internal
+            .list_parts()
+            .bucket(&st.storage.bucket)
+            .key(key)
+            .upload_id(upload_id)
+            .set_part_number_marker(marker)
+            .send()
+            .await
+            .map_err(s3_err)?;
+        parts.extend(res.parts().iter().filter_map(|p| {
+            Some(UploadedPart {
+                number: p.part_number()?,
+                etag: trim_etag(p.e_tag()?),
+                size: p.size().unwrap_or_default().max(0) as u64,
+            })
+        }));
+        if res.is_truncated() != Some(true) {
+            return Ok(parts);
+        }
+        marker = res.next_part_number_marker().map(str::to_string);
+    }
+}
+
 /// Avvia un upload multipart, oppure riprende quello più recente rimasto a metà sullo
 /// stesso percorso restituendo le parti già caricate: il client salta quelle uguali.
 pub async fn multipart_start(
     State(st): State<SharedState>,
-    RoomMember { room_id, .. }: RoomMember,
+    member: RoomMember,
     Json(req): Json<MultipartStartRequest>,
 ) -> ApiResult<Json<MultipartUpload>> {
-    let key = file_key(&room_id, &req.path)?;
+    let key = file_key(&member.room_id, &req.path)?;
+    check_upload(&st, &member, &clean_path(&req.path, false)?).await?;
     check_free(&st, &clean_path(&req.path, false)?, &key).await?;
     let s3 = &st.storage.internal;
     let bucket = &st.storage.bucket;
@@ -514,33 +640,10 @@ pub async fn multipart_start(
         .max_by_key(|u| u.initiated().map(|t| t.secs()).unwrap_or_default())
         .and_then(|u| u.upload_id().map(str::to_string));
     if let Some(upload_id) = latest {
-        let mut parts = Vec::new();
-        let mut marker: Option<String> = None;
-        loop {
-            let res = s3
-                .list_parts()
-                .bucket(bucket)
-                .key(&key)
-                .upload_id(&upload_id)
-                .set_part_number_marker(marker.clone())
-                .send()
-                .await;
-            let res = match res.map_err(s3_err) {
-                Ok(res) => res,
-                Err(ApiError::NotFound(_)) => break, // sparito nel frattempo: si riparte
-                Err(e) => return Err(e),
-            };
-            parts.extend(res.parts().iter().filter_map(|p| {
-                Some(UploadedPart {
-                    number: p.part_number()?,
-                    etag: trim_etag(p.e_tag()?),
-                    size: p.size().unwrap_or_default().max(0) as u64,
-                })
-            }));
-            if res.is_truncated() != Some(true) {
-                return Ok(Json(MultipartUpload { upload_id, parts }));
-            }
-            marker = res.next_part_number_marker().map(str::to_string);
+        match uploaded_parts(&st, &key, &upload_id).await {
+            Ok(parts) => return Ok(Json(MultipartUpload { upload_id, parts })),
+            Err(ApiError::NotFound(_)) => {} // sparito nel frattempo: si riparte
+            Err(e) => return Err(e),
         }
     }
 
@@ -562,10 +665,20 @@ pub async fn multipart_start(
 /// URL presigned per caricare le parti indicate.
 pub async fn multipart_part_urls(
     State(st): State<SharedState>,
-    RoomMember { room_id, .. }: RoomMember,
+    member: RoomMember,
     Json(req): Json<MultipartPartsRequest>,
 ) -> ApiResult<Json<Vec<MultipartPartUrl>>> {
-    let key = file_key(&room_id, &req.path)?;
+    let key = file_key(&member.room_id, &req.path)?;
+    check_upload(&st, &member, &clean_path(&req.path, false)?).await?;
+    let max = st.cfg.max_file_bytes;
+    if max > 0
+        && req
+            .numbers
+            .iter()
+            .any(|n| (*n as u64).saturating_sub(1) * MIN_PART > max)
+    {
+        return Err(too_big(max));
+    }
     if req.numbers.len() > MAX_PART_URLS || req.numbers.iter().any(|n| !(1..=10_000).contains(n)) {
         return Err(ApiError::BadRequest("numeri di parte non validi".into()));
     }
@@ -592,14 +705,38 @@ pub async fn multipart_part_urls(
 
 pub async fn multipart_complete(
     State(st): State<SharedState>,
-    RoomMember { room_id, .. }: RoomMember,
+    member: RoomMember,
     Json(mut req): Json<MultipartCompleteRequest>,
 ) -> ApiResult<StatusCode> {
-    let key = file_key(&room_id, &req.path)?;
+    let key = file_key(&member.room_id, &req.path)?;
+    check_upload(&st, &member, &clean_path(&req.path, false)?).await?;
     if req.parts.is_empty() {
         return Err(ApiError::BadRequest("nessuna parte caricata".into()));
     }
     req.parts.sort_by_key(|p| p.number);
+    let max = st.cfg.max_file_bytes;
+    if max > 0 {
+        // Le dimensioni le dice S3, non il client.
+        let sizes: HashMap<i32, u64> = uploaded_parts(&st, &key, &req.upload_id)
+            .await?
+            .into_iter()
+            .map(|p| (p.number, p.size))
+            .collect();
+        let total: u64 = req.parts.iter().filter_map(|p| sizes.get(&p.number)).sum();
+        if total > max {
+            let abort = st
+                .storage
+                .internal
+                .abort_multipart_upload()
+                .bucket(&st.storage.bucket)
+                .key(&key)
+                .upload_id(&req.upload_id);
+            if let Err(e) = abort.send().await {
+                tracing::warn!("upload troppo grande non annullato: {}", s3_err(e));
+            }
+            return Err(too_big(max));
+        }
+    }
     let parts = req
         .parts
         .iter()
@@ -654,7 +791,7 @@ pub async fn download_url(
 ) -> ApiResult<Json<PresignedUrl>> {
     let path = clean_path(&q.path, false)?;
     let key = format!("{}{path}", room_root(&room_id));
-    let filename = display_name(&path).replace('"', "");
+    let name = display_name(&path);
     let mut op = st
         .storage
         .public
@@ -663,9 +800,9 @@ pub async fn download_url(
         .key(key);
     op = match inline_type(&path).filter(|_| q.inline) {
         Some(ct) => op
-            .response_content_disposition(format!("inline; filename=\"{filename}\""))
+            .response_content_disposition(disposition("inline", name))
             .response_content_type(ct),
-        None => op.response_content_disposition(format!("attachment; filename=\"{filename}\"")),
+        None => op.response_content_disposition(disposition("attachment", name)),
     };
     let (presign, expires_in) = if q.inline {
         let now = SystemTime::now()
@@ -699,13 +836,17 @@ pub async fn download_url(
 
 pub async fn create_folder(
     State(st): State<SharedState>,
-    RoomMember { room_id, .. }: RoomMember,
+    member: RoomMember,
     Json(req): Json<CreateFolderRequest>,
 ) -> ApiResult<StatusCode> {
     let path = clean_path(req.path.trim_end_matches('/'), false)?;
     if path.is_empty() {
         return Err(ApiError::BadRequest("nome cartella vuoto".into()));
     }
+    if member.power(&st).await? < MEMBER_POWER {
+        return Err(ApiError::Forbidden);
+    }
+    let room_id = member.room_id;
     st.storage
         .internal
         .put_object()
@@ -743,6 +884,18 @@ fn display_name(path: &str) -> &str {
         }
         _ => name,
     }
+}
+
+/// `Content-Disposition` con il nome del file. RustFS rifiuta (400) i valori non ASCII: il
+/// nome vero va in `filename*` (RFC 5987), in `filename` una versione per i client vecchi.
+fn disposition(kind: &str, name: &str) -> String {
+    let plain: String = name
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\') && !c.is_ascii_control())
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .collect();
+    let encoded = urlencoding::encode(name);
+    format!("{kind}; filename=\"{plain}\"; filename*=UTF-8''{encoded}")
 }
 
 /// `copy_source` di S3: `bucket/chiave` con la chiave codificata come URL (le chiavi delle
@@ -802,10 +955,13 @@ fn rename_paths(from: &str, to: &str) -> ApiResult<(String, String)> {
 /// fallisce gli originali sono intatti e si può riprovare.
 pub async fn rename(
     State(st): State<SharedState>,
-    RoomMember { room_id, .. }: RoomMember,
+    member: RoomMember,
     Json(req): Json<RenameRequest>,
 ) -> ApiResult<StatusCode> {
     let (from, to) = rename_paths(&req.from, &req.to)?;
+    check_manage(&st, &member, &from).await?;
+    let RoomMember { user, room_id } = member;
+    tracing::info!(user = %user.user_id, room = %room_id, %from, %to, "rinomina di file");
     detached(async move { rename_keys(&st.storage, &room_root(&room_id), &from, &to).await })
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -900,13 +1056,17 @@ fn thumb_paths(path: &str) -> Vec<String> {
 /// Elimina un file, oppure ricorsivamente una cartella se `path` termina con `/`.
 pub async fn delete(
     State(st): State<SharedState>,
-    RoomMember { room_id, .. }: RoomMember,
+    member: RoomMember,
     Query(q): Query<PathQuery>,
 ) -> ApiResult<StatusCode> {
     let path = clean_path(&q.path, true)?;
     if path.is_empty() {
         return Err(ApiError::BadRequest("non puoi eliminare la radice".into()));
     }
+    check_manage(&st, &member, &path).await?;
+    let RoomMember { user, room_id } = member;
+    tracing::info!(user = %user.user_id, room = %room_id, %path, "eliminazione di file");
+    st.usage.forget(&room_id);
     let key = format!("{}{path}", room_root(&room_id));
     let s3 = &st.storage.internal;
     let bucket = &st.storage.bucket;
@@ -940,6 +1100,16 @@ mod tests {
         INLINE_WINDOW, attachment, clean_path, copy_source, display_name, inline_type,
         inline_window, rename_paths, thumb_paths,
     };
+
+    #[test]
+    fn nomi_non_ascii_nel_download() {
+        let d = super::disposition("inline", "perché \"no\".txt");
+        assert!(d.is_ascii());
+        assert_eq!(
+            d,
+            "inline; filename=\"perch_ no.txt\"; filename*=UTF-8''perch%C3%A9%20%22no%22.txt"
+        );
+    }
 
     #[test]
     fn tipi_apribili_nel_browser() {

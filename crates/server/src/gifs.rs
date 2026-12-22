@@ -17,6 +17,7 @@ use crate::{
     SharedState,
     auth::AuthUser,
     error::{ApiError, ApiResult},
+    limits::Kind,
 };
 
 const PAGE: u32 = 24;
@@ -56,6 +57,7 @@ pub async fn search(
     if term.chars().count() > 100 {
         return Err(ApiError::BadRequest("ricerca troppo lunga".into()));
     }
+    st.limits.hit(Kind::Outgoing, &user.user_id)?;
     let page = q.page.clamp(1, MAX_PAGE).to_string();
     let per_page = PAGE.to_string();
     let customer = customer_id(&st.cfg.jwt_secret, &user.user_id);
@@ -102,6 +104,16 @@ fn dim(v: &Value) -> u32 {
         .unwrap_or(0)
 }
 
+/// `https` su KLIPY: il client carica l'indirizzo così com'è, e un altro host vedrebbe l'IP
+/// di chi guarda.
+fn klipy_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str()
+                .is_some_and(|h| h == "klipy.com" || h.ends_with(".klipy.com"))
+    })
+}
+
 /// Versione di una GIF KLIPY in una taglia (`hd`, `md`, `sm`, `xs`): WebP se c'è (più
 /// leggera), altrimenti GIF.
 fn rendition(file: &Value, size: &str) -> Option<(String, u32, u32)> {
@@ -109,8 +121,7 @@ fn rendition(file: &Value, size: &str) -> Option<(String, u32, u32)> {
     ["webp", "gif"].iter().find_map(|fmt| {
         let r = &s[*fmt];
         let url = r["url"].as_str()?;
-        url.starts_with("https://")
-            .then(|| (url.to_string(), dim(&r["width"]), dim(&r["height"])))
+        klipy_url(url).then(|| (url.to_string(), dim(&r["width"]), dim(&r["height"])))
     })
 }
 
@@ -162,6 +173,19 @@ mod tests {
 
     fn r(url: &str, w: u32) -> Value {
         json!({ "url": url, "width": w, "height": w, "size": 1000 })
+    }
+
+    #[test]
+    fn solo_host_di_klipy() {
+        assert!(klipy_url("https://static.klipy.com/a.gif"));
+        for u in [
+            "http://static.klipy.com/a",
+            "https://klipy.com.evil.org/a",
+            "https://evilklipy.com/a",
+            "x",
+        ] {
+            assert!(!klipy_url(u), "{u}");
+        }
     }
 
     #[test]

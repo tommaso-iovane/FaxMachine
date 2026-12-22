@@ -5,7 +5,7 @@
 //! indirizzi IP pubblici, controllati sia per gli IP scritti nell'URL sia per quelli
 //! risolti dal DNS (anche a ogni redirect).
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -26,7 +26,9 @@ use shared::LinkPreview;
 use crate::{
     SharedState,
     auth::AuthUser,
+    config::Config,
     error::{ApiError, ApiResult},
+    limits::Kind,
 };
 
 /// Byte massimi letti da una pagina. I tag Open Graph stanno nell'`<head>` e la lettura si
@@ -99,7 +101,7 @@ impl Resolve for PublicOnly {
             let host = name.as_str().to_string();
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
-                .filter(|a| is_public(a.ip()))
+                .filter(|a| is_public(a.ip()) && !is_own(a.ip()))
                 .collect();
             if addrs.is_empty() {
                 return Err(format!("{host}: nessun indirizzo pubblico").into());
@@ -107,6 +109,55 @@ impl Resolve for PublicOnly {
             let it: Addrs = Box::new(addrs.into_iter());
             Ok(it)
         })
+    }
+}
+
+/// Indirizzi pubblici di questo server, da non raggiungere passando «da fuori»: quelli degli
+/// host configurati (file e chiamate), risolti al massimo una volta ogni [`OWN_TTL`].
+static OWN_IPS: Mutex<Option<(Instant, HashSet<IpAddr>)>> = Mutex::new(None);
+const OWN_TTL: Duration = Duration::from_secs(300);
+
+fn is_own(ip: IpAddr) -> bool {
+    let g = OWN_IPS.lock().unwrap();
+    g.as_ref().is_some_and(|(_, ips)| ips.contains(&ip))
+}
+
+async fn refresh_own_ips(cfg: &Config) {
+    if let Some((at, _)) = &*OWN_IPS.lock().unwrap()
+        && at.elapsed() < OWN_TTL
+    {
+        return;
+    }
+    let mut ips = HashSet::new();
+    for url in [&cfg.s3_public_endpoint, &cfg.livekit_url] {
+        let host = Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(String::from));
+        if let Some(h) = host
+            && let Ok(addrs) = tokio::net::lookup_host((h.as_str(), 0)).await
+        {
+            ips.extend(addrs.map(|a| a.ip()));
+        }
+    }
+    *OWN_IPS.lock().unwrap() = Some((Instant::now(), ips));
+}
+
+/// Immagine che il client può caricare: stesse regole delle pagine, nome compreso. Il client
+/// la scarica da sé, quindi un indirizzo interno punterebbe alla rete di chi guarda.
+async fn public_image(url: &str) -> bool {
+    let Ok(u) = Url::parse(url) else { return false };
+    if !allowed(&u) {
+        return false;
+    }
+    let Some(url::Host::Domain(d)) = u.host() else {
+        return true;
+    };
+    match tokio::net::lookup_host((d, 0)).await {
+        Ok(addrs) => {
+            let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+            !ips.is_empty() && ips.into_iter().all(is_public)
+        }
+        Err(_) => false,
     }
 }
 
@@ -120,8 +171,8 @@ fn allowed(url: &Url) -> bool {
         return false;
     }
     match url.host() {
-        Some(url::Host::Ipv4(ip)) => is_public(IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => is_public(IpAddr::V6(ip)),
+        Some(url::Host::Ipv4(ip)) => is_public(IpAddr::V4(ip)) && !is_own(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => is_public(IpAddr::V6(ip)) && !is_own(IpAddr::V6(ip)),
         Some(url::Host::Domain(d)) => !d.is_empty() && d != "localhost",
         None => false,
     }
@@ -154,8 +205,8 @@ pub struct PreviewQuery {
 }
 
 pub async fn link_preview(
-    State(_st): State<SharedState>,
-    _user: AuthUser,
+    State(st): State<SharedState>,
+    user: AuthUser,
     Query(q): Query<PreviewQuery>,
 ) -> ApiResult<Json<Option<LinkPreview>>> {
     let url =
@@ -169,10 +220,21 @@ pub async fn link_preview(
     {
         return Ok(Json(hit.clone()));
     }
-    let preview = fetch(&url).await.unwrap_or_else(|e| {
+    st.limits.hit(Kind::Outgoing, &user.user_id)?;
+    refresh_own_ips(&st.cfg).await;
+    if !allowed(&url) {
+        return Err(ApiError::BadRequest("URL non ammesso".into()));
+    }
+    let mut preview = fetch(&url).await.unwrap_or_else(|e| {
         tracing::debug!(%url, "anteprima non disponibile: {e}");
         None
     });
+    if let Some(p) = &mut preview
+        && let Some(img) = &p.image
+        && !public_image(img).await
+    {
+        p.image = None;
+    }
     let mut c = cache().lock().unwrap();
     if c.len() >= CACHE_MAX {
         c.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
@@ -496,6 +558,20 @@ mod tests {
         );
         assert!(image_preview("image/svg+xml", &u).is_none());
         assert!(image_preview("text/html; charset=utf-8", &u).is_none());
+    }
+
+    #[tokio::test]
+    async fn immagini_solo_pubbliche() {
+        assert!(public_image("https://1.1.1.1/a.png").await);
+        for u in [
+            "http://192.168.1.1/a.png",
+            "http://localhost/a",
+            "https://1.1.1.1:8443/a",
+            "data:image/png,x",
+            "http://nome.invalid/a",
+        ] {
+            assert!(!public_image(u).await, "{u}");
+        }
     }
 
     #[test]

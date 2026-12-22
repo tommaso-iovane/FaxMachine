@@ -37,6 +37,11 @@ pub struct Config {
     pub klipy_api_key: Option<String>,
     /// Base dell'API di KLIPY (default `https://api.klipy.com`; cambiarla serve solo per i test).
     pub klipy_api_url: String,
+
+    /// Dimensione massima di un file caricato (`MAX_FILE_MB`), 0 = nessun limite.
+    pub max_file_bytes: u64,
+    /// Spazio massimo dei file di una stanza (`ROOM_QUOTA_MB`), 0 = nessun limite.
+    pub room_quota_bytes: u64,
 }
 
 fn var(name: &str) -> anyhow::Result<String> {
@@ -45,6 +50,18 @@ fn var(name: &str) -> anyhow::Result<String> {
 
 /// Lunghezza minima dei segreti che firmano i token (HMAC-SHA256).
 const MIN_SECRET: usize = 32;
+
+/// Valore in MiB di una variabile facoltativa, convertito in byte.
+fn megabytes(name: &str, default: u64) -> anyhow::Result<u64> {
+    let mb = match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse()
+            .with_context(|| format!("{name} deve essere un numero intero di MiB"))?,
+        _ => default,
+    };
+    Ok(mb << 20)
+}
 
 fn check_secret(name: &str, value: String) -> anyhow::Result<String> {
     anyhow::ensure!(
@@ -103,6 +120,8 @@ impl Config {
             klipy_api_url: var_or("KLIPY_API_URL", "https://api.klipy.com")
                 .trim_end_matches('/')
                 .to_string(),
+            max_file_bytes: megabytes("MAX_FILE_MB", 5 * 1024)?,
+            room_quota_bytes: megabytes("ROOM_QUOTA_MB", 0)?,
         })
     }
 }
