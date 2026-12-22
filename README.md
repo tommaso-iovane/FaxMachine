@@ -92,8 +92,8 @@ Dentro la rete docker il backend ascolta su `0.0.0.0:8080`; Caddy lo espone sott
 
 `deploy/docker-compose.npm.yml` non apre 80/443: un gateway interno (`fax-gateway`, Caddy
 senza TLS, `deploy/Caddyfile.npm`) mette su **un solo host** client web, `/api`,
-`/_matrix` e S3 (path-style, `/fax-machine/...`). Basta quindi un DNS per l'app e uno per
-LiveKit. I container `fax-gateway`, `fax-livekit` e `fax-continuwuity` entrano nella rete
+`/_matrix`, e su un host separato i file (`S3_HOST`). Servono quindi un DNS per l'app, uno
+per i file e uno per LiveKit. I container `fax-gateway`, `fax-livekit` e `fax-continuwuity` entrano nella rete
 docker del proxy (`PROXY_NETWORK`, per NPM `npm_default`).
 
 ```bash
@@ -107,8 +107,9 @@ Proxy host da creare nel proxy esterno (SSL Let's Encrypt, Force SSL, *Websocket
 | Host | Destinazione |
 |---|---|
 | `PUBLIC_HOST` | `http://fax-gateway:80` |
+| `S3_HOST` | `http://fax-gateway:80` |
 | `RTC_HOST` | `http://fax-livekit:7880` |
-| host del solo homeserver (opzionale) | `http://fax-continuwuity:8008` |
+| host del solo homeserver (opzionale) | `http://fax-gateway:80` (non il container: è il gateway a chiudere la federazione) |
 
 In NPM conviene alzare il limite del body per gli upload (tab *Advanced*:
 `client_max_body_size 0;`). Le porte 7881/tcp e 50000-50040/udp restano pubblicate
@@ -123,20 +124,23 @@ LTO richiede parecchia RAM):
 ### Produzione con immagini costruite in locale
 
 `deploy/docker-compose.prod.yml` + `deploy/Caddyfile.prod`: un Caddy pubblico con TLS,
-host presi da `prod.env` (vedi `deploy/prod.env.example`), S3 path-style sull'host
-dell'app. Le immagini `fax-server` e `web` si costruiscono in locale e non sul server.
+host presi da `prod.env` (vedi `deploy/prod.env.example`), file su un host separato
+(`S3_HOST`). Le immagini `fax-server` e `web` si costruiscono in locale e non sul server.
 Per aggiornare il deploy:
 
 ```bash
-scripts/deploy.sh                # build e deploy di backend e client web
-scripts/deploy.sh web            # solo il client web (oppure: server, config)
-scripts/deploy.sh --pull         # aggiorna anche Continuwuity, LiveKit, RustFS e Caddy
+scripts/deploy.sh                # build e deploy di backend, client web e Caddy
+scripts/deploy.sh web            # solo il client web (oppure: server, caddy, config)
+scripts/deploy.sh --pull         # scarica Continuwuity, LiveKit e RustFS alle versioni del compose
 scripts/deploy.sh --rollback     # torna alle immagini precedenti
 ```
 
 Il server di default è `medium-eu:~/projects/fax-machine` (`DEPLOY_HOST`, `DEPLOY_DIR`).
 `prod.env` resta solo sul server: lo script non lo legge né lo copia, tranne `APP_HOST`
 per la verifica finale.
+
+Backup, chiave S3 limitata, firma delle release e aggiornamento dei servizi esterni:
+[`deploy/OPERAZIONI.md`](deploy/OPERAZIONI.md).
 
 ### CI
 

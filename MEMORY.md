@@ -37,6 +37,9 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
   10 minuti (li rinnova lui a chi è collegato) e un controllo periodico toglie i non membri.
 - **Cache del backend**: rubrica 60 s (il pannello admin rilegge sempre), membri 5 s invalidati dalla
   sync; il ruolo di admin mai in cache.
+- **Sessioni revocate** (2026-12-22) dopo reset della password o disattivazione: elenco in memoria
+  confrontato con `iat` del JWT. Limiti per utente in `limits.rs`; `MAX_FILE_MB` e `ROOM_QUOTA_MB`
+  nel compose (quota spenta finché non la si sceglie).
 - **Password nei comandi `!admin`**: comando e risposta vengono redatti subito dopo.
 - **Anteprime dei link** lato server con anti-SSRF (solo IP pubblici, controllo a ogni
   redirect). Le immagini le carica il client con `no-referrer`; SVG esclusi.
@@ -64,6 +67,10 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
   «letta fino a ora», un canale 0.
 
 ### Chat, bacheca, file
+- **Permessi sui file** (2026-12-22): gli ospiti caricano solo in `__chat/`; gli allegati di chat e
+  bacheca li eliminano solo i moderatori. Percorsi `{16 hex}-{nome}`: per riprendere un upload
+  interrotto il client riusa lo stesso percorso (`attachment_path`).
+- **Anteprime dei link** solo nelle stanze sicuramente non cifrate: l'URL passa dal server.
 - **Eventi custom**: `it.faxmachine.board.post`, `it.faxmachine.board.comment`
   (`rel_type: it.faxmachine.comment`), `it.faxmachine.file` e `it.faxmachine.gif` dentro `m.text`
   (così gli altri client leggono il testo), bio nel campo di profilo `it.faxmachine.bio`.
@@ -144,10 +151,15 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - **Release** (`release.yml`): parte quando cambia la versione in `Cargo.toml` su main; rifiuta
   versioni più basse dell'ultimo tag. Il secret `ANDROID_DEBUG_KEYSTORE` è obbligatorio: con
   chiavi diverse l'APK non si aggiorna. `versionCode` lo calcola `build.sh`.
-- **Updater** (`update.rs`): prende la versione più alta, non la «latest» di GitHub; verifica SHA-256;
-  errori visibili in Impostazioni → Versione. `FAX_UPDATE=1` lo forza in debug.
+- **Updater** (`update.rs`): prende la versione più alta, non la «latest» di GitHub; installa solo i
+  pacchetti elencati in `release.json`, firmato con minisign fuori da GitHub
+  (`scripts/sign-release.sh`, chiavi pubbliche in `crates/app/release-keys.txt`). Errori visibili in Impostazioni → Versione. `FAX_UPDATE=1` lo forza in debug.
 - **Deploy**: immagini costruite in locale e inviate via ssh (il server è troppo piccolo per
   compilare); `--rollback` usa le immagini `:previous`.
+- **File su un host separato** (`S3_HOST`, 2026-12-22): stessa origine dell'app = sessione leggibile da
+  un file aperto nel browser. Servizi esterni fissati a tag e digest, federazione spenta, Caddy
+  nostro (`Dockerfile.caddy`) perché Continuwuity non limita i login. Procedure in
+  `deploy/OPERAZIONI.md`.
 
 ## Insidie
 
@@ -213,6 +225,8 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - **Docker scavalca UFW**: ogni porta in `ports:` è pubblica; i ban di fail2ban con `ufw` non valgono
   per i container (serve `DOCKER-USER`).
 - RustFS gira come utente 10001 (`chown` di `data/s3`) e non ha CORS di default: lo imposta il backend.
+- RustFS ≥ 1.1 risponde 400 se `response-content-disposition` non è ASCII: nomi in `filename*`.
+  Nelle policy l'azione è `s3:PutBucketCors` (non `CORS`).
 - LiveKit locale: avviarlo con `LIVEKIT_NODE_IP=<IP LAN>` e ricrearlo se l'IP cambia (Chrome scarta
   `127.0.0.1`); `use_external_ip: true` ne blocca l'avvio.
 - Porta 8080 occupata: backend su 8090, web su 8070.
@@ -238,6 +252,8 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 ## Da fare
 
 - [ ] Backend: lavori di manutenzione del 2026-12-22 (note locali, fuori da git).
+- [ ] Prima release con l'updater firmato: firmarla con `scripts/sign-release.sh`, altrimenti le app
+      che hanno già il controllo la rifiutano.
 - [ ] Condivisione schermo scattosa sul desktop Linux nativo (segnalata 2026-12-18): misurare fps
       e CPU della catena libwebrtc → JPEG → MJPEG.
 - [ ] Cancellare release e tag v0.1.1 su GitHub (pubblicati per errore).
@@ -271,5 +287,6 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - **Audio e video reali**: rimozione del rumore con una voce (e CPU di GTCRN), volume oltre il 100%,
   canale vocale in due, HD, più schermi condivisi.
 - **UI (2026-12-21)**: menu delle immagini, conferma dei canali vocali, legenda sotto il composer.
+- **PDF** nell'anteprima con l'host dei file separato; console del browser con la CSP «Report-Only».
 - **Altro**: «Elimina canale», ingresso in una stanza che ha già canali, tasti di chiamata nei DM,
   tavolozze oltre a Latte, riavvio vero della VPS, `deploy.sh --rollback`.
