@@ -13,6 +13,10 @@ pub enum ApiError {
     Forbidden,
     #[error("richiesta non valida: {0}")]
     BadRequest(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
     #[error("errore upstream: {0}")]
     Upstream(String),
     #[error(transparent)]
@@ -21,7 +25,8 @@ pub enum ApiError {
 
 impl From<reqwest::Error> for ApiError {
     fn from(e: reqwest::Error) -> Self {
-        ApiError::Upstream(e.to_string())
+        // Senza URL: può contenere token (`access_token` di `openid/userinfo`).
+        ApiError::Upstream(e.without_url().to_string())
     }
 }
 
@@ -31,13 +36,23 @@ impl IntoResponse for ApiError {
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
             ApiError::Forbidden => StatusCode::FORBIDDEN,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::Upstream(_) => StatusCode::BAD_GATEWAY,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        // I dettagli degli errori interni restano nei log.
+        let msg = match &self {
+            ApiError::Upstream(_) => {
+                "un servizio del server non risponde come dovrebbe: riprova tra poco".to_string()
+            }
+            ApiError::Internal(_) => "errore interno del server".to_string(),
+            e => e.to_string(),
         };
         if status.is_server_error() {
             tracing::error!("{self:#}");
         }
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        (status, Json(json!({ "error": msg }))).into_response()
     }
 }
 
