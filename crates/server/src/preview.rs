@@ -63,6 +63,11 @@ fn is_public(ip: IpAddr) -> bool {
                 || (s[0] & 0xffc0) == 0xfe80 // link-local
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // documentazione
                 || (s[0] == 0x64 && s[1] == 0xff9b) // NAT64
+                || (s[0] & 0xffc0) == 0xfec0 // site-local
+                // Formati che contengono un IPv4, anche privato: 6to4, Teredo, compatibili.
+                || s[0] == 0x2002
+                || (s[0] == 0x2001 && s[1] == 0)
+                || s[..6] == [0; 6]
                 || v6 == Ipv6Addr::UNSPECIFIED)
         }
     }
@@ -105,9 +110,13 @@ impl Resolve for PublicOnly {
     }
 }
 
-/// URL ammesso: `http(s)` e, se l'host è un IP scritto per esteso, pubblico.
+/// URL ammesso: `http(s)` sulle porte standard e, se l'host è un IP scritto per esteso,
+/// pubblico.
 fn allowed(url: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !matches!(url.port(), None | Some(80 | 443)) {
         return false;
     }
     match url.host() {
@@ -367,6 +376,9 @@ fn attributes(tag: &str) -> HashMap<String, String> {
             out.entry(name).or_insert(value);
         } else {
             i += 1;
+            while !tag.is_char_boundary(i.min(b.len())) {
+                i += 1;
+            }
         }
     }
     out
@@ -379,7 +391,9 @@ fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        // Sui byte: un taglio a 12 byte può cadere dentro un carattere. `;` è ASCII, quindi
+        // l'indice trovato è sempre un confine valido.
+        let Some(end) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -418,6 +432,28 @@ fn decode_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn testo_non_ascii_senza_panic() {
+        assert_eq!(
+            decode_entities("Q&A：日本語のページ"),
+            "Q&A：日本語のページ"
+        );
+        assert_eq!(decode_entities("a &amp; b&#233;"), "a & bé");
+        attributes(r#"<meta ="a"é"#);
+        attributes("<meta =é x=1");
+        attributes("<meta é=\"è");
+    }
+
+    #[test]
+    fn ipv6_che_nascondono_un_ipv4() {
+        for ip in ["2002:7f00:1::", "2001:0:1::", "::7f00:1", "fec0::1"] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(is_public("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!allowed(&Url::parse("http://example.org:9000/").unwrap()));
+        assert!(allowed(&Url::parse("https://example.org:443/").unwrap()));
+    }
 
     #[test]
     fn ip_pubblici_e_privati() {
