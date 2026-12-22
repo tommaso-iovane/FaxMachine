@@ -88,6 +88,7 @@ pub async fn deactivate_user(
     Path(user_id): Path<String>,
 ) -> ApiResult<StatusCode> {
     user.require_admin(&st).await?;
+    check_target(&st, &user_id)?;
     if user_id == user.user_id {
         return Err(ApiError::BadRequest(
             "non puoi disattivare te stesso".into(),
@@ -102,6 +103,12 @@ fn check_password(password: &str) -> ApiResult<()> {
     if password.chars().any(char::is_whitespace) {
         return Err(ApiError::BadRequest(
             "la password non può contenere spazi".into(),
+        ));
+    }
+    if password.starts_with('-') {
+        // Il parser dei comandi la leggerebbe come un'opzione.
+        return Err(ApiError::BadRequest(
+            "la password non può iniziare con un trattino".into(),
         ));
     }
     if password.chars().count() < 10 {
