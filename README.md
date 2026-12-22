@@ -247,7 +247,7 @@ aspetta di default sullo stesso host, sotto `/api`; in «Avanzate» si può camb
   Continuwuity supporta già `[global.matrix_rtc]` e `lk-jwt-service`, se in futuro servirà.
 - **Risposte della admin room.** La lettura delle risposte ai comandi `!admin` si basa sul
   testo dei messaggi del server: se Continuwuity cambia formato, va adeguata
-  (`crates/server/src/homeserver.rs`).
+  (`crates/server/src/matrix/`).
 - **Cifratura end-to-end.** È opzionale alla creazione della stanza e copre chat e bacheca.
   I file su S3 non sono cifrati end-to-end, solo protetti dal controllo di accesso.
 - **Lato client.** Mancano ancora le notifiche push, la paginazione infinita della chat, le

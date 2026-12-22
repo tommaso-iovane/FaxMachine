@@ -32,11 +32,13 @@ Funzionalità:
 ```
 crates/shared/   DTO serde condivisi tra client e server
 crates/server/   backend axum "fax-server"
-  src/homeserver.rs  integrazione Continuwuity (bot, comandi !admin, membri, OpenID, auto-join)
-  src/auth.rs        OpenID → JWT di sessione; estrattore AuthUser
+  src/matrix/        integrazione Continuwuity: client.rs (sessione del bot, OpenID), rooms.rs
+                     (membri, livelli, inviti, canali), admin.rs (comandi !admin), sync.rs (loop del bot)
+  src/auth.rs        OpenID → JWT di sessione; estrattori AuthUser, RoomMember e Admin
   src/admin.rs       API gestione utenti (solo admin)
   src/files.rs       cartelle/file S3 con URL presigned + CORS bucket
-  src/calls.rs       token LiveKit
+  src/calls.rs       token LiveKit, uscita dalle chiamate di chi non è più membro
+  src/tests.rs       prove degli handler con homeserver, S3 e LiveKit finti
 crates/app/      client Dioxus 0.7 (desktop/mobile/web)
   src/matrix.rs      matrix-sdk: login, sync, timeline, stanze, bacheca
   src/api.rs         client HTTP del backend
@@ -79,8 +81,12 @@ quello wasm: il codice deve compilare su entrambi.
 - Il codice specifico per piattaforma usa `#[cfg(target_arch = "wasm32")]` (vedi `persist.rs`, `files.rs`).
 - Le funzioni amministrative del server passano dal bot e dai comandi `!admin`. Non
   esistono endpoint Synapse.
-- Ogni endpoint che tocca una stanza deve chiamare `AuthUser::require_member`, e ogni
-  endpoint di amministrazione `AuthUser::require_admin`.
+- Ogni endpoint che tocca una stanza prende l'estrattore `RoomMember` (non `Path` +
+  `AuthUser`), e ogni endpoint di amministrazione `Admin`. I permessi dentro la stanza si
+  leggono da `RoomPower` (`Homeserver::room_power`). Una rotta nuova va aggiunta alla tabella
+  rotta × ruolo in `src/tests.rs`.
+- Il lavoro che non deve fermarsi a metà se il client si disconnette va in `error::detached`.
+- I comandi `!admin` con una password passano il parametro `secret` di `admin_command`.
 - I percorsi dei file passano sempre da `clean_path` (protezione dal path traversal).
 - Non salvare segreti nel repo. `deploy/local.env` contiene solo credenziali di sviluppo
   locale.

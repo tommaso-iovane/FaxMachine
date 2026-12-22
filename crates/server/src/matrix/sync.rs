@@ -10,11 +10,8 @@ use std::{
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::{
-    SharedState, calls,
-    error::ApiResult,
-    homeserver::{enc, state_path},
-};
+use super::{enc, state_path};
+use crate::{SharedState, calls, error::ApiResult};
 
 /// Tentativi per un invito che non riesce (circa mezz'ora in tutto).
 const INVITE_TRIES: u32 = 10;

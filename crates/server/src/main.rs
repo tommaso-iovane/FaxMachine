@@ -1,5 +1,4 @@
 mod admin;
-mod admin_reply;
 mod auth;
 mod calls;
 mod channels;
@@ -7,10 +6,9 @@ mod config;
 mod error;
 mod files;
 mod gifs;
-mod homeserver;
 mod invites;
+mod matrix;
 mod preview;
-mod sync;
 #[cfg(test)]
 mod tests;
 
@@ -26,7 +24,7 @@ use serde_json::json;
 use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
-use crate::{config::Config, files::Storage, homeserver::Homeserver};
+use crate::{config::Config, files::Storage, matrix::Homeserver};
 
 pub struct AppState {
     pub cfg: Config,
@@ -84,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
         http: reqwest::Client::new(),
         calls: Default::default(),
     });
-    tokio::spawn(sync::run(state.clone()));
+    tokio::spawn(matrix::sync::run(state.clone()));
     tokio::spawn(calls::run_guard(state.clone()));
 
     let app = router(state);

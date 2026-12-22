@@ -14,7 +14,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 
-use crate::{AppState, SharedState, calls, config::Config, files::Storage, homeserver::Homeserver};
+use crate::{AppState, SharedState, calls, config::Config, files::Storage, matrix::Homeserver};
 
 const ADMIN_ROOM: &str = "!admin:x";
 const ROOM: &str = "!stanza:x";
