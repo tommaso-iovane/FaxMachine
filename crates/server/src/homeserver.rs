@@ -44,7 +44,7 @@ const PROFILE_TIMEOUT: Duration = Duration::from_secs(5);
 /// dopo cui il client rinuncia.
 const ADMIN_QUEUE: Duration = Duration::from_secs(10);
 const ADMIN_SEND: Duration = Duration::from_secs(5);
-const ADMIN_REPLY: Duration = Duration::from_secs(10);
+const ADMIN_REPLY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 type Members = Arc<HashSet<String>>;
 /// Il lock di una stanza resta preso durante la lettura: chi arriva insieme la condivide.

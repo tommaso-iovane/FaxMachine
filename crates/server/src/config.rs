@@ -1,6 +1,6 @@
 use anyhow::Context;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub bind_addr: String,
     /// URL interno di Continuwuity, es. `http://continuwuity:8008`
@@ -43,6 +43,21 @@ fn var(name: &str) -> anyhow::Result<String> {
     std::env::var(name).with_context(|| format!("variabile d'ambiente {name} mancante"))
 }
 
+/// Lunghezza minima dei segreti che firmano i token (HMAC-SHA256).
+const MIN_SECRET: usize = 32;
+
+fn check_secret(name: &str, value: String) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        value.len() >= MIN_SECRET,
+        "{name} è troppo corto: servono almeno {MIN_SECRET} caratteri (`openssl rand -hex 32`)"
+    );
+    Ok(value)
+}
+
+fn secret(name: &str) -> anyhow::Result<String> {
+    check_secret(name, var(name)?)
+}
+
 fn var_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
@@ -58,7 +73,7 @@ impl Config {
             server_name,
             bot_user: var_or("BOT_USER", "fax-bot"),
             bot_password: var("BOT_PASSWORD")?,
-            jwt_secret: var("JWT_SECRET")?,
+            jwt_secret: secret("JWT_SECRET")?,
             s3_public_endpoint: var_or("S3_PUBLIC_ENDPOINT", &s3_endpoint),
             s3_endpoint,
             s3_region: var_or("S3_REGION", "us-east-1"),
@@ -80,7 +95,7 @@ impl Config {
                 .to_string(),
             livekit_url: var("LIVEKIT_URL")?,
             livekit_api_key: var("LIVEKIT_API_KEY")?,
-            livekit_api_secret: var("LIVEKIT_API_SECRET")?,
+            livekit_api_secret: secret("LIVEKIT_API_SECRET")?,
             klipy_api_key: std::env::var("KLIPY_API_KEY")
                 .ok()
                 .map(|k| k.trim().to_string())
@@ -89,5 +104,15 @@ impl Config {
                 .trim_end_matches('/')
                 .to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn segreti_corti_rifiutati() {
+        let err = super::check_secret("JWT_SECRET", "abc123".into()).unwrap_err();
+        assert!(err.to_string().contains("JWT_SECRET") && !err.to_string().contains("abc123"));
+        assert!(super::check_secret("X", "a".repeat(32)).is_ok());
     }
 }

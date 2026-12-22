@@ -17,7 +17,7 @@ use aws_sdk_s3::{
 };
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Query, State},
     http::StatusCode,
 };
 use serde::Deserialize;
@@ -31,9 +31,9 @@ use tokio::task::JoinSet;
 
 use crate::{
     SharedState,
-    auth::AuthUser,
+    auth::RoomMember,
     config::Config,
-    error::{ApiError, ApiResult},
+    error::{ApiError, ApiResult, detached},
 };
 
 const PRESIGN_TTL: Duration = Duration::from_secs(15 * 60);
@@ -245,16 +245,6 @@ fn already_exists() -> ApiError {
     ApiError::Conflict("esiste già un file con questo nome".into())
 }
 
-/// Esegue `fut` in un task a parte e ne attende l'esito: se il client si disconnette, il
-/// lavoro prosegue fino in fondo invece di fermarsi a metà.
-pub async fn detached<T: Send + 'static>(
-    fut: impl Future<Output = ApiResult<T>> + Send + 'static,
-) -> ApiResult<T> {
-    tokio::spawn(fut)
-        .await
-        .map_err(|e| ApiError::Internal(e.into()))?
-}
-
 /// Copie contemporanee in una rinomina.
 const COPY_PARALLEL: usize = 8;
 /// Massimo di chiavi per `DeleteObjects`.
@@ -385,11 +375,9 @@ pub struct PathQuery {
 
 pub async fn list(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { room_id, .. }: RoomMember,
     Query(q): Query<PathQuery>,
 ) -> ApiResult<Json<FileListing>> {
-    user.require_member(&st, &room_id).await?;
     let mut prefix = clean_path(&q.path, true)?;
     if !prefix.is_empty() && !prefix.ends_with('/') {
         prefix.push('/');
@@ -449,11 +437,9 @@ pub async fn list(
 
 pub async fn upload_url(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { room_id, .. }: RoomMember,
     Json(req): Json<UploadUrlRequest>,
 ) -> ApiResult<Json<PresignedUrl>> {
-    user.require_member(&st, &room_id).await?;
     let path = clean_path(&req.path, false)?;
     if path.is_empty() {
         return Err(ApiError::BadRequest("percorso vuoto".into()));
@@ -506,11 +492,9 @@ fn trim_etag(e: &str) -> String {
 /// stesso percorso restituendo le parti già caricate: il client salta quelle uguali.
 pub async fn multipart_start(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { room_id, .. }: RoomMember,
     Json(req): Json<MultipartStartRequest>,
 ) -> ApiResult<Json<MultipartUpload>> {
-    user.require_member(&st, &room_id).await?;
     let key = file_key(&room_id, &req.path)?;
     check_free(&st, &clean_path(&req.path, false)?, &key).await?;
     let s3 = &st.storage.internal;
@@ -578,11 +562,9 @@ pub async fn multipart_start(
 /// URL presigned per caricare le parti indicate.
 pub async fn multipart_part_urls(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { room_id, .. }: RoomMember,
     Json(req): Json<MultipartPartsRequest>,
 ) -> ApiResult<Json<Vec<MultipartPartUrl>>> {
-    user.require_member(&st, &room_id).await?;
     let key = file_key(&room_id, &req.path)?;
     if req.numbers.len() > MAX_PART_URLS || req.numbers.iter().any(|n| !(1..=10_000).contains(n)) {
         return Err(ApiError::BadRequest("numeri di parte non validi".into()));
@@ -610,11 +592,9 @@ pub async fn multipart_part_urls(
 
 pub async fn multipart_complete(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { room_id, .. }: RoomMember,
     Json(mut req): Json<MultipartCompleteRequest>,
 ) -> ApiResult<StatusCode> {
-    user.require_member(&st, &room_id).await?;
     let key = file_key(&room_id, &req.path)?;
     if req.parts.is_empty() {
         return Err(ApiError::BadRequest("nessuna parte caricata".into()));
@@ -651,11 +631,9 @@ pub async fn multipart_complete(
 
 pub async fn multipart_abort(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { room_id, .. }: RoomMember,
     Json(req): Json<MultipartAbortRequest>,
 ) -> ApiResult<StatusCode> {
-    user.require_member(&st, &room_id).await?;
     let key = file_key(&room_id, &req.path)?;
     st.storage
         .internal
@@ -671,11 +649,9 @@ pub async fn multipart_abort(
 
 pub async fn download_url(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { room_id, .. }: RoomMember,
     Query(q): Query<PathQuery>,
 ) -> ApiResult<Json<PresignedUrl>> {
-    user.require_member(&st, &room_id).await?;
     let path = clean_path(&q.path, false)?;
     let key = format!("{}{path}", room_root(&room_id));
     let filename = display_name(&path).replace('"', "");
@@ -723,11 +699,9 @@ pub async fn download_url(
 
 pub async fn create_folder(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { room_id, .. }: RoomMember,
     Json(req): Json<CreateFolderRequest>,
 ) -> ApiResult<StatusCode> {
-    user.require_member(&st, &room_id).await?;
     let path = clean_path(req.path.trim_end_matches('/'), false)?;
     if path.is_empty() {
         return Err(ApiError::BadRequest("nome cartella vuoto".into()));
@@ -828,11 +802,9 @@ fn rename_paths(from: &str, to: &str) -> ApiResult<(String, String)> {
 /// fallisce gli originali sono intatti e si può riprovare.
 pub async fn rename(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { room_id, .. }: RoomMember,
     Json(req): Json<RenameRequest>,
 ) -> ApiResult<StatusCode> {
-    user.require_member(&st, &room_id).await?;
     let (from, to) = rename_paths(&req.from, &req.to)?;
     detached(async move { rename_keys(&st.storage, &room_root(&room_id), &from, &to).await })
         .await?;
@@ -928,11 +900,9 @@ fn thumb_paths(path: &str) -> Vec<String> {
 /// Elimina un file, oppure ricorsivamente una cartella se `path` termina con `/`.
 pub async fn delete(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { room_id, .. }: RoomMember,
     Query(q): Query<PathQuery>,
 ) -> ApiResult<StatusCode> {
-    user.require_member(&st, &room_id).await?;
     let path = clean_path(&q.path, true)?;
     if path.is_empty() {
         return Err(ApiError::BadRequest("non puoi eliminare la radice".into()));

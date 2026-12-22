@@ -57,3 +57,13 @@ impl IntoResponse for ApiError {
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+/// Esegue `fut` in un task a parte e ne attende l'esito: se il client si disconnette, il
+/// lavoro prosegue fino in fondo invece di fermarsi a metà.
+pub async fn detached<T: Send + 'static>(
+    fut: impl Future<Output = ApiResult<T>> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::spawn(fut)
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?
+}

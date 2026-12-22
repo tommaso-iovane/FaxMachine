@@ -1,6 +1,12 @@
 //! Sessioni del backend: il client prova la propria identità Matrix con un
 //! OpenID token, il backend emette un JWT di breve durata.
-use axum::{Json, extract::FromRequestParts, extract::State, http::request::Parts};
+use std::collections::HashMap;
+
+use axum::{
+    Json,
+    extract::{FromRequestParts, Path, State},
+    http::request::Parts,
+};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use shared::{SessionRequest, SessionResponse};
@@ -78,21 +84,42 @@ impl FromRequestParts<SharedState> for AuthUser {
     }
 }
 
-impl AuthUser {
-    /// Il JWT dice se l'utente era admin all'accesso; il ruolo può essere stato revocato
-    /// nel frattempo, quindi si ricontrolla la admin room a ogni richiesta.
-    pub async fn require_admin(&self, st: &SharedState) -> ApiResult<()> {
-        if self.is_admin && st.hs.is_admin(&self.user_id).await? {
-            Ok(())
-        } else {
-            Err(ApiError::Forbidden)
-        }
-    }
+/// Utente autenticato e membro della stanza `{room_id}` del percorso. Va usato da ogni
+/// endpoint che tocca una stanza: il controllo avviene prima di leggere il corpo.
+pub struct RoomMember {
+    pub user: AuthUser,
+    pub room_id: String,
+}
 
-    /// Verifica (lato server, via Synapse) che l'utente sia membro della stanza.
-    pub async fn require_member(&self, st: &SharedState, room_id: &str) -> ApiResult<()> {
-        if st.hs.is_room_member(room_id, &self.user_id).await? {
-            Ok(())
+impl FromRequestParts<SharedState> for RoomMember {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &SharedState) -> ApiResult<Self> {
+        let user = AuthUser::from_request_parts(parts, st).await?;
+        let Path(mut params) = Path::<HashMap<String, String>>::from_request_parts(parts, st)
+            .await
+            .map_err(|_| ApiError::BadRequest("percorso non valido".into()))?;
+        let room_id = params
+            .remove("room_id")
+            .ok_or_else(|| ApiError::BadRequest("stanza mancante".into()))?;
+        if !st.hs.is_room_member(&room_id, &user.user_id).await? {
+            return Err(ApiError::Forbidden);
+        }
+        Ok(RoomMember { user, room_id })
+    }
+}
+
+/// Amministratore del server. Il JWT dice se lo era all'accesso; il ruolo può essere stato
+/// revocato nel frattempo, quindi si ricontrolla la admin room a ogni richiesta.
+pub struct Admin(pub AuthUser);
+
+impl FromRequestParts<SharedState> for Admin {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &SharedState) -> ApiResult<Self> {
+        let user = AuthUser::from_request_parts(parts, st).await?;
+        if user.is_admin && st.hs.is_admin(&user.user_id).await? {
+            Ok(Admin(user))
         } else {
             Err(ApiError::Forbidden)
         }

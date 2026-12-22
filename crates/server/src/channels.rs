@@ -1,15 +1,11 @@
 //! Canali delle stanze (come su Discord): ogni canale è una stanza Matrix figlia.
-use axum::{
-    Json,
-    extract::{Path, State},
-};
+use axum::{Json, extract::State};
 use shared::{ChannelCreated, CreateChannelRequest, MODERATOR_POWER};
 
 use crate::{
     SharedState,
-    auth::AuthUser,
-    error::{ApiError, ApiResult},
-    files::detached,
+    auth::RoomMember,
+    error::{ApiError, ApiResult, detached},
 };
 
 /// Lunghezza massima del nome di un canale, in caratteri.
@@ -18,11 +14,9 @@ const MAX_NAME: usize = 80;
 /// `POST /rooms/{room_id}/channels`: un moderatore (o proprietario) crea un canale.
 pub async fn create(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { user, room_id }: RoomMember,
     Json(req): Json<CreateChannelRequest>,
 ) -> ApiResult<Json<ChannelCreated>> {
-    user.require_member(&st, &room_id).await?;
     if st.hs.room_power(&room_id).await?.level(&user.user_id) < MODERATOR_POWER {
         return Err(ApiError::Forbidden);
     }

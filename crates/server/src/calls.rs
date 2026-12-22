@@ -7,10 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{
-    Json,
-    extract::{Path, State},
-};
+use axum::{Json, extract::State};
 use jsonwebtoken::{EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,7 +16,7 @@ use tokio::sync::Notify;
 
 use crate::{
     SharedState,
-    auth::AuthUser,
+    auth::RoomMember,
     config::Config,
     error::{ApiError, ApiResult},
 };
@@ -85,10 +82,8 @@ fn sign(cfg: &Config, sub: String, name: String, ttl: u64, video: VideoGrant) ->
 
 pub async fn call_token(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { user, room_id }: RoomMember,
 ) -> ApiResult<Json<CallToken>> {
-    user.require_member(&st, &room_id).await?;
     // L'identità deve essere unica per connessione: lo stesso utente può
     // collegarsi da più dispositivi.
     let identity = format!("{}|{}", user.user_id, now().as_nanos());
@@ -188,10 +183,8 @@ async fn identities(st: &SharedState, room_id: &str) -> ApiResult<Vec<String>> {
 /// un'informazione accessoria.
 pub async fn call_participants(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { room_id, .. }: RoomMember,
 ) -> ApiResult<Json<CallParticipants>> {
-    user.require_member(&st, &room_id).await?;
     let ids = identities(&st, &room_id).await.unwrap_or_else(|e| {
         tracing::warn!("partecipanti alla chiamata: {e}");
         Vec::new()
@@ -250,7 +243,7 @@ pub async fn remove_user(st: &SharedState, room_id: &str, user_id: &str) {
 
 /// Toglie dalle chiamate chi non è membro della stanza: copre le uscite avvenute a servizio
 /// fermo e chi rientra con un token ancora valido.
-async fn remove_strangers(st: &SharedState) -> ApiResult<()> {
+pub(crate) async fn remove_strangers(st: &SharedState) -> ApiResult<()> {
     let grant = VideoGrant {
         room_list: true,
         ..Default::default()
@@ -330,11 +323,9 @@ fn is_microphone(source: &serde_json::Value) -> bool {
 /// l'interessato può riaccenderlo.
 pub async fn mute_participant(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { user, room_id }: RoomMember,
     Json(req): Json<shared::MuteParticipantRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    user.require_member(&st, &room_id).await?;
     let target = user_of(&req.identity);
     if target == user.user_id {
         return Err(ApiError::BadRequest("per te usa il tuo microfono".into()));

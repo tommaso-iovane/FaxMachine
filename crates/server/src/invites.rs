@@ -17,7 +17,7 @@ use shared::{CreateInviteRequest, INVITE_TTLS, InviteAccepted, InviteInfo, Invit
 
 use crate::{
     SharedState,
-    auth::AuthUser,
+    auth::{AuthUser, RoomMember},
     error::{ApiError, ApiResult},
 };
 
@@ -95,11 +95,9 @@ fn removed_after(removed_ms: u64, iat: u64) -> bool {
 /// `POST /rooms/{room_id}/invites`: crea un link d'invito (chi può invitare nella stanza).
 pub async fn create(
     State(st): State<SharedState>,
-    user: AuthUser,
-    Path(room_id): Path<String>,
+    RoomMember { user, room_id }: RoomMember,
     Json(req): Json<CreateInviteRequest>,
 ) -> ApiResult<Json<InviteLink>> {
-    user.require_member(&st, &room_id).await?;
     if !INVITE_TTLS.contains(&req.ttl) {
         return Err(ApiError::BadRequest("durata del link non ammessa".into()));
     }

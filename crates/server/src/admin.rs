@@ -8,16 +8,14 @@ use shared::{CreateUserRequest, ResetPasswordRequest, SetAdminRequest, UserSumma
 
 use crate::{
     SharedState,
-    auth::AuthUser,
-    error::{ApiError, ApiResult},
-    files::detached,
+    auth::{Admin, AuthUser},
+    error::{ApiError, ApiResult, detached},
 };
 
 pub async fn list_users(
     State(st): State<SharedState>,
-    user: AuthUser,
+    _: Admin,
 ) -> ApiResult<Json<Vec<UserSummary>>> {
-    user.require_admin(&st).await?;
     Ok(Json(st.hs.list_users(true).await?))
 }
 
@@ -49,10 +47,9 @@ fn valid_localpart(s: &str) -> bool {
 
 pub async fn create_user(
     State(st): State<SharedState>,
-    user: AuthUser,
+    Admin(user): Admin,
     Json(req): Json<CreateUserRequest>,
 ) -> ApiResult<(StatusCode, Json<UserSummary>)> {
-    user.require_admin(&st).await?;
     let localpart = req.username.trim().to_lowercase();
     if !valid_localpart(&localpart) {
         return Err(ApiError::BadRequest(
@@ -83,10 +80,9 @@ pub async fn create_user(
 
 pub async fn deactivate_user(
     State(st): State<SharedState>,
-    user: AuthUser,
+    Admin(user): Admin,
     Path(user_id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    user.require_admin(&st).await?;
     check_target(&st, &user_id)?;
     if user_id == user.user_id {
         return Err(ApiError::BadRequest(
@@ -137,11 +133,10 @@ fn check_target(st: &SharedState, user_id: &str) -> ApiResult<()> {
 
 pub async fn reset_password(
     State(st): State<SharedState>,
-    user: AuthUser,
+    Admin(user): Admin,
     Path(user_id): Path<String>,
     Json(req): Json<ResetPasswordRequest>,
 ) -> ApiResult<StatusCode> {
-    user.require_admin(&st).await?;
     check_target(&st, &user_id)?;
     check_password(&req.password)?;
     let (hs, target, logout) = (st.hs.clone(), user_id.clone(), req.logout);
@@ -152,11 +147,10 @@ pub async fn reset_password(
 
 pub async fn set_admin(
     State(st): State<SharedState>,
-    user: AuthUser,
+    Admin(user): Admin,
     Path(user_id): Path<String>,
     Json(req): Json<SetAdminRequest>,
 ) -> ApiResult<StatusCode> {
-    user.require_admin(&st).await?;
     check_target(&st, &user_id)?;
     if user_id == user.user_id && !req.admin {
         return Err(ApiError::BadRequest(

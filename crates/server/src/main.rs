@@ -11,12 +11,15 @@ mod homeserver;
 mod invites;
 mod preview;
 mod sync;
+#[cfg(test)]
+mod tests;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{MatchedPath, Request, State},
+    response::Response,
     routing::{get, post},
 };
 use serde_json::json;
@@ -44,14 +47,14 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
 {
-    let mut wait = std::time::Duration::from_secs(1);
+    let mut wait = Duration::from_secs(1);
     loop {
         match op().await {
             Ok(v) => return v,
             Err(e) => {
                 tracing::warn!("{what} fallito: {e}; riprovo tra {} s", wait.as_secs());
                 tokio::time::sleep(wait).await;
-                wait = (wait * 2).min(std::time::Duration::from_secs(30));
+                wait = (wait * 2).min(Duration::from_secs(30));
             }
         }
     }
@@ -84,6 +87,17 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(sync::run(state.clone()));
     tokio::spawn(calls::run_guard(state.clone()));
 
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    tracing::info!("fax-server in ascolto su {bind}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    Ok(())
+}
+
+/// Tutte le rotte del backend.
+fn router(state: SharedState) -> Router {
     let api = Router::new()
         .route("/session", post(auth::create_session))
         .route("/users", get(admin::directory))
@@ -140,21 +154,32 @@ async fn main() -> anyhow::Result<()> {
             get(calls::call_participants),
         );
 
-    let app = Router::new()
-        .route("/health", get(health))
+    Router::new()
         .nest("/api", api)
         // Risposte JSON compresse (elenchi file, rubrica): meno byte su reti lente.
         .layer(CompressionLayer::new())
         .layer(CorsLayer::very_permissive())
-        .layer(TraceLayer::new_for_http())
-        .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
-    tracing::info!("fax-server in ascolto su {bind}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
-        .await?;
-    Ok(())
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(|req: &Request| {
+                    // Il modello della rotta, non il percorso: `/invites/{token}` contiene un
+                    // segreto, e gli id delle stanze nei log non servono.
+                    let route = req.extensions().get::<MatchedPath>();
+                    tracing::info_span!(
+                        "http",
+                        method = %req.method(),
+                        route = route.map_or("(nessuna)", |r| r.as_str()),
+                    )
+                })
+                .on_response(|res: &Response, took: Duration, _: &tracing::Span| {
+                    tracing::info!(status = res.status().as_u16(), ms = took.as_millis() as u64);
+                })
+                .on_request(())
+                .on_failure(()),
+        )
+        // Fuori dal log: i controlli periodici lo riempirebbero.
+        .route("/health", get(health))
+        .with_state(state)
 }
 
 /// Il processo è vivo (sempre 200: se è giù il homeserver, riavviare il backend non serve).
