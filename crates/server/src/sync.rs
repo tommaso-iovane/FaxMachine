@@ -161,11 +161,24 @@ fn left_users(room: &Value) -> Vec<String> {
         .collect()
 }
 
+/// I membri possono essere cambiati. `state` contiene anche i membri che hanno scritto (*lazy
+/// loading*), quindi da solo conta solo per le uscite o con la timeline troncata.
+fn members_changed(room: &Value) -> bool {
+    room["timeline"]["limited"] == true
+        || room["timeline"]["events"]
+            .as_array()
+            .is_some_and(|evs| evs.iter().any(|e| e["type"] == "m.room.member"))
+        || !left_users(room).is_empty()
+}
+
 fn handle_leaves(st: &SharedState, sync: &Value) {
     let Some(rooms) = sync["rooms"]["join"].as_object() else {
         return;
     };
     for (room_id, data) in rooms {
+        if members_changed(data) {
+            st.hs.forget_members(room_id);
+        }
         for user in left_users(data)
             .into_iter()
             .filter(|u| *u != st.hs.bot_user_id)
@@ -235,6 +248,10 @@ mod tests {
         let mut out = left_users(&room);
         out.sort();
         assert_eq!(out, ["@a:x", "@c:x"], "@b è rientrato");
+        assert!(members_changed(&room));
+        let chat = json!({ "state": { "events": [m("@a:x", "join")] },
+            "timeline": { "events": [{ "type": "m.room.message", "content": {} }] } });
+        assert!(!members_changed(&chat), "un messaggio non cambia i membri");
     }
 
     #[test]

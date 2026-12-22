@@ -18,7 +18,7 @@ pub async fn list_users(
     user: AuthUser,
 ) -> ApiResult<Json<Vec<UserSummary>>> {
     user.require_admin(&st).await?;
-    Ok(Json(st.hs.list_users().await?))
+    Ok(Json(st.hs.list_users(true).await?))
 }
 
 /// Rubrica degli utenti del server, per avviare un messaggio diretto. Aperta a tutti gli
@@ -30,7 +30,7 @@ pub async fn directory(
 ) -> ApiResult<Json<Vec<UserSummary>>> {
     let users = st
         .hs
-        .list_users()
+        .list_users(false)
         .await?
         .into_iter()
         // `@conduit` è l'utente interno del server; il ruolo admin non serve qui.

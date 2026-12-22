@@ -5,6 +5,8 @@
 //!
 //! Il link vale finché non scade e finché chi l'ha creato resta nella stanza e può invitare.
 //! Chi viene espulso non rientra con un link emesso prima dell'espulsione.
+use std::collections::HashSet;
+
 use axum::{
     Json,
     extract::{Path, State},
@@ -65,13 +67,18 @@ fn verify(secret: &str, token: &str) -> ApiResult<InviteClaims> {
 }
 
 /// Il link è valido solo se chi l'ha creato è ancora nella stanza e può ancora invitare.
-async fn check_inviter(st: &SharedState, c: &InviteClaims) -> ApiResult<()> {
+/// `members`: i membri della stanza.
+async fn check_inviter(
+    st: &SharedState,
+    c: &InviteClaims,
+    members: &HashSet<String>,
+) -> ApiResult<()> {
     let invalid = |why: &str| {
         Err(ApiError::BadRequest(format!(
             "link d'invito non più valido: chi l'ha creato {why}"
         )))
     };
-    if !st.hs.is_room_member(&c.inv, &c.by).await? {
+    if !members.contains(&c.by) {
         return invalid("ha lasciato la stanza");
     }
     if !st.hs.room_power(&c.inv).await?.can_invite(&c.by) {
@@ -119,10 +126,11 @@ pub async fn info(
     Path(token): Path<String>,
 ) -> ApiResult<Json<InviteInfo>> {
     let c = verify(&st.cfg.jwt_secret, &token)?;
-    check_inviter(&st, &c).await?;
+    let members = st.hs.room_members(&c.inv).await?;
+    check_inviter(&st, &c, &members).await?;
     Ok(Json(InviteInfo {
         room_name: st.hs.room_name(&c.inv).await,
-        already_member: st.hs.is_room_member(&c.inv, &user.user_id).await?,
+        already_member: members.contains(&user.user_id),
         room_id: c.inv,
         inviter: c.by,
         expires_at: c.exp,
@@ -136,8 +144,9 @@ pub async fn accept(
     Path(token): Path<String>,
 ) -> ApiResult<Json<InviteAccepted>> {
     let c = verify(&st.cfg.jwt_secret, &token)?;
-    check_inviter(&st, &c).await?;
-    if !st.hs.is_room_member(&c.inv, &user.user_id).await? {
+    let members = st.hs.room_members(&c.inv).await?;
+    check_inviter(&st, &c, &members).await?;
+    if !members.contains(&user.user_id) {
         if let Some(ts) = st.hs.removed_at(&c.inv, &user.user_id).await?
             && removed_after(ts, c.iat)
         {

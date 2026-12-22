@@ -7,24 +7,48 @@
 //! - entra nelle stanze dell'app (su invito) per poter verificare i membri;
 //! - valida gli OpenID token dei client.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use shared::UserSummary;
-use tokio::sync::{Mutex, RwLock};
+use tokio::{
+    sync::{Mutex, RwLock},
+    task::JoinSet,
+    time::timeout,
+};
 
 use crate::{
     admin_reply,
     config::Config,
     error::{ApiError, ApiResult},
 };
+
+/// Validità della rubrica in memoria.
+const USERS_TTL: Duration = Duration::from_secs(60);
+/// Validità dei membri di una stanza in memoria: le uscite li invalidano subito (`sync.rs`),
+/// questo è il ritardo massimo se la sync è ferma.
+const MEMBERS_TTL: Duration = Duration::from_secs(5);
+/// Massimo di stanze con i membri in memoria.
+const MEMBERS_MAX: usize = 500;
+/// Profili letti insieme per la rubrica.
+const PROFILES_PARALLEL: usize = 8;
+const PROFILE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tempi di un comando admin: attesa del turno, invio e risposta. In tutto meno dei 30 s
+/// dopo cui il client rinuncia.
+const ADMIN_QUEUE: Duration = Duration::from_secs(10);
+const ADMIN_SEND: Duration = Duration::from_secs(5);
+const ADMIN_REPLY: Duration = Duration::from_secs(10);
+
+type Members = Arc<HashSet<String>>;
+/// Il lock di una stanza resta preso durante la lettura: chi arriva insieme la condivide.
+type MembersSlot = Arc<Mutex<Option<(Instant, Members)>>>;
 
 pub struct Homeserver {
     http: reqwest::Client,
@@ -40,6 +64,9 @@ pub struct Homeserver {
     admin_lock: Mutex<()>,
     /// Ultima sync riuscita del bot (secondi Unix, 0 = mai).
     last_sync: AtomicU64,
+    /// Rubrica. Anche qui il lock resta preso durante l'aggiornamento, di proposito.
+    users_cache: Mutex<Option<(Instant, Vec<UserSummary>)>>,
+    members_cache: std::sync::Mutex<HashMap<String, MembersSlot>>,
 }
 
 pub(crate) fn enc(s: &str) -> String {
@@ -80,6 +107,8 @@ impl Homeserver {
             admin_room_id: RwLock::new(None),
             admin_lock: Mutex::new(()),
             last_sync: AtomicU64::new(0),
+            users_cache: Mutex::new(None),
+            members_cache: Default::default(),
         }
     }
 
@@ -255,15 +284,74 @@ impl Homeserver {
             .is_some_and(|m| m.contains(user_id)))
     }
 
-    /// `Ok(true)` se l'utente è membro; errore esplicito se il bot non è nella stanza.
-    pub async fn is_room_member(&self, room_id: &str, user_id: &str) -> ApiResult<bool> {
-        match self.joined_members(room_id).await? {
-            Some(m) => Ok(m.contains(user_id)),
-            None => Err(ApiError::BadRequest(format!(
-                "il servizio {} non è membro della stanza: invitalo per abilitare file e chiamate",
-                self.bot_user_id
-            ))),
+    fn bot_missing(&self) -> ApiError {
+        ApiError::BadRequest(format!(
+            "il servizio {} non è membro della stanza: invitalo per abilitare file e chiamate",
+            self.bot_user_id
+        ))
+    }
+
+    fn members_slot(&self, room_id: &str) -> MembersSlot {
+        let mut cache = self.members_cache.lock().unwrap();
+        if cache.len() >= MEMBERS_MAX && !cache.contains_key(room_id) {
+            // Si tengono solo le voci ancora valide (o in lettura).
+            cache.retain(|_, slot| {
+                slot.try_lock().map_or(true, |s| {
+                    s.as_ref().is_some_and(|(t, _)| t.elapsed() < MEMBERS_TTL)
+                })
+            });
+            if cache.len() >= MEMBERS_MAX {
+                cache.clear();
+            }
         }
+        cache.entry(room_id.to_string()).or_default().clone()
+    }
+
+    /// I membri della stanza sono cambiati: la prossima verifica li rilegge.
+    pub(crate) fn forget_members(&self, room_id: &str) {
+        // Si toglie la voce intera: una lettura in corso, forse già vecchia, finisce in uno
+        // slot che nessuno guarderà più.
+        self.members_cache.lock().unwrap().remove(room_id);
+    }
+
+    /// Membri della stanza, con `ok` a dire se quelli in memoria bastano; errore se il bot
+    /// non è nella stanza. Errori e stanze senza bot non restano in memoria.
+    async fn cached_members(
+        &self,
+        room_id: &str,
+        ok: impl Fn(&HashSet<String>) -> bool,
+    ) -> ApiResult<Members> {
+        let slot = self.members_slot(room_id);
+        let mut slot = slot.lock().await;
+        if let Some((at, members)) = slot.as_ref()
+            && at.elapsed() < MEMBERS_TTL
+            && ok(members)
+        {
+            return Ok(members.clone());
+        }
+        *slot = None;
+        let at = Instant::now();
+        let members = Arc::new(
+            self.joined_members(room_id)
+                .await?
+                .ok_or_else(|| self.bot_missing())?,
+        );
+        *slot = Some((at, members.clone()));
+        Ok(members)
+    }
+
+    /// Membri della stanza, al massimo di qualche secondo fa.
+    pub async fn room_members(&self, room_id: &str) -> ApiResult<Members> {
+        self.cached_members(room_id, |_| true).await
+    }
+
+    /// `Ok(true)` se l'utente è membro; errore esplicito se il bot non è nella stanza. Un
+    /// «no» si dà solo dopo una lettura: chi è appena entrato non deve essere respinto.
+    pub async fn is_room_member(&self, room_id: &str, user_id: &str) -> ApiResult<bool> {
+        let members = self
+            .cached_members(room_id, |m| m.contains(user_id))
+            .await?;
+        Ok(members.contains(user_id))
     }
 
     /// Permessi della stanza: evento di creazione e livelli di potere.
@@ -463,22 +551,26 @@ impl Homeserver {
         cmd: &str,
         secret: Option<&str>,
     ) -> ApiResult<String> {
-        let _guard = self.admin_lock.lock().await;
+        let late = |what: &str| ApiError::Upstream(format!("comando admin «{label}»: {what}"));
+        let _guard = timeout(ADMIN_QUEUE, self.admin_lock.lock())
+            .await
+            .map_err(|_| late("troppi comandi in coda"))?;
         let room = self.admin_room().await?;
-        let sent = self
-            .bot_json(
-                reqwest::Method::PUT,
-                &format!(
-                    "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
-                    enc(&room),
-                    txn_id()
-                ),
-                Some(&json!({ "msgtype": "m.text", "body": format!("!admin {cmd}") })),
-            )
-            .await?;
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
+            enc(&room),
+            txn_id()
+        );
+        let message = json!({ "msgtype": "m.text", "body": format!("!admin {cmd}") });
+        let send = self.bot_json(reqwest::Method::PUT, &path, Some(&message));
+        let sent = timeout(ADMIN_SEND, send)
+            .await
+            .map_err(|_| late("invio scaduto"))??;
         let our_event = sent["event_id"].as_str().unwrap_or_default().to_string();
 
-        let reply = self.wait_reply(&room, &our_event, 40).await;
+        let reply = timeout(ADMIN_REPLY, self.wait_reply(&room, &our_event, 40))
+            .await
+            .unwrap_or(Ok(None));
         if let Some(secret) = secret {
             self.redact(&room, &our_event).await;
             match &reply {
@@ -503,9 +595,7 @@ impl Homeserver {
         }
         match reply? {
             Some((_, body)) => Ok(body),
-            None => Err(ApiError::Upstream(format!(
-                "nessuna risposta al comando admin «{label}»"
-            ))),
+            None => Err(late("nessuna risposta")),
         }
     }
 
@@ -558,24 +648,67 @@ impl Homeserver {
         }
     }
 
-    pub async fn list_users(self: &Arc<Self>) -> ApiResult<Vec<UserSummary>> {
+    /// Utenti del server. Con `fresh` si rilegge sempre l'elenco (pannello admin); altrimenti
+    /// vale quello in memoria, se recente.
+    pub async fn list_users(self: &Arc<Self>, fresh: bool) -> ApiResult<Vec<UserSummary>> {
+        let mut cache = self.users_cache.lock().await;
+        if !fresh
+            && let Some((at, users)) = cache.as_ref()
+            && at.elapsed() < USERS_TTL
+        {
+            return Ok(users.clone());
+        }
+        let users = self.fetch_users().await?;
+        *cache = Some((Instant::now(), users.clone()));
+        Ok(users)
+    }
+
+    /// Dopo una modifica agli utenti, anche fallita a metà.
+    async fn forget_users(&self) {
+        *self.users_cache.lock().await = None;
+    }
+
+    async fn fetch_users(self: &Arc<Self>) -> ApiResult<Vec<UserSummary>> {
         let out = self.admin_command("users list", "users list", None).await?;
         let admins = {
             let room = self.admin_room().await?;
             self.joined_members(&room).await?.unwrap_or_default()
         };
-        let ids = admin_reply::parse_user_list(&out, &self.server_name)
-            .map_err(|e| ApiError::Upstream(format!("users list: {e}")))?;
-        let mut users = Vec::new();
-        for id in ids.into_iter().filter(|id| *id != self.bot_user_id) {
-            users.push(UserSummary {
-                displayname: self.displayname(&id).await,
-                admin: admins.contains(&id),
-                deactivated: false,
-                user_id: id,
-            });
+        let ids: Vec<String> = admin_reply::parse_user_list(&out, &self.server_name)
+            .map_err(|e| ApiError::Upstream(format!("users list: {e}")))?
+            .into_iter()
+            .filter(|id| *id != self.bot_user_id)
+            .collect();
+        // Nomi in parallelo; l'indice conserva l'ordine dell'elenco.
+        let mut names: Vec<Option<String>> = vec![None; ids.len()];
+        let mut todo = ids.iter().cloned().enumerate();
+        let mut running = JoinSet::new();
+        loop {
+            while running.len() < PROFILES_PARALLEL
+                && let Some((i, id)) = todo.next()
+            {
+                let hs = self.clone();
+                running.spawn(async move {
+                    let name = timeout(PROFILE_TIMEOUT, hs.displayname(&id)).await;
+                    (i, name.ok().flatten())
+                });
+            }
+            match running.join_next().await {
+                Some(Ok((i, name))) => names[i] = name,
+                Some(Err(e)) => tracing::warn!("lettura di un profilo: {e}"),
+                None => break,
+            }
         }
-        Ok(users)
+        Ok(ids
+            .into_iter()
+            .zip(names)
+            .map(|(user_id, displayname)| UserSummary {
+                displayname,
+                admin: admins.contains(&user_id),
+                deactivated: false,
+                user_id,
+            })
+            .collect())
     }
 
     async fn displayname(&self, user_id: &str) -> Option<String> {
@@ -591,6 +724,20 @@ impl Homeserver {
     }
 
     pub async fn create_user(
+        self: &Arc<Self>,
+        localpart: &str,
+        password: &str,
+        displayname: Option<&str>,
+        admin: bool,
+    ) -> ApiResult<()> {
+        let res = self
+            .create_user_inner(localpart, password, displayname, admin)
+            .await;
+        self.forget_users().await;
+        res
+    }
+
+    async fn create_user_inner(
         self: &Arc<Self>,
         localpart: &str,
         password: &str,
@@ -647,6 +794,12 @@ impl Homeserver {
     }
 
     pub async fn deactivate_user(self: &Arc<Self>, user_id: &str) -> ApiResult<()> {
+        let res = self.deactivate_user_inner(user_id).await;
+        self.forget_users().await;
+        res
+    }
+
+    async fn deactivate_user_inner(self: &Arc<Self>, user_id: &str) -> ApiResult<()> {
         let out = self
             .admin_command(
                 "users deactivate",
@@ -680,6 +833,12 @@ impl Homeserver {
     /// membri della admin room: la revoca abbassa il livello di potere nella stanza e poi
     /// ne fa uscire l'utente.
     pub async fn set_admin(self: &Arc<Self>, user_id: &str, admin: bool) -> ApiResult<()> {
+        let res = self.set_admin_inner(user_id, admin).await;
+        self.forget_users().await;
+        res
+    }
+
+    async fn set_admin_inner(self: &Arc<Self>, user_id: &str, admin: bool) -> ApiResult<()> {
         let is_admin = self.is_admin(user_id).await?;
         if admin == is_admin {
             return Ok(());
