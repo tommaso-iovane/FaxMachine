@@ -23,14 +23,21 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - **Continuwuity**, non Synapse (scelta dell'utente, 2026-12-03): niente Admin API HTTP. Il bot
   `@fax-bot` manda comandi `!admin` nella admin room e ne legge le risposte (`admin_reply.rs`,
   abbinate con `m.in_reply_to`). Il bot deve essere in ogni stanza per verificarne i membri.
-- **Admin dell'app = membri della admin room**. `require_admin` la ricontrolla a ogni richiesta,
+- **Admin dell'app = membri della admin room**. L'estrattore `Admin` la ricontrolla a ogni richiesta,
   altrimenti un admin revocato avrebbe poteri fino alla scadenza del JWT.
 - **Identità**: token OpenID Matrix → JWT del backend (1 h). L'access token Matrix non arriva mai
   al backend.
 - **Rubrica** `GET /api/users` via `!admin users list`: la directory di Continuwuity mostra solo
   chi condivide già una stanza.
-- **Link d'invito** stateless: JWT firmato con `JWT_SECRET`, non revocabili singolarmente. Il bot
-  invita solo se chi ha creato il link è ancora membro.
+- **Link d'invito** stateless: JWT firmato con `JWT_SECRET`, non revocabili singolarmente. Valgono
+  finché chi li ha creati è membro e può invitare (livello `invite` della stanza); chi è stato
+  espulso dopo l'emissione non rientra (2026-12-22).
+- **Uscite** (2026-12-22): il bot le vede nella sync e toglie l'utente da chiamata e canali della
+  stanza, solo se il canale ha `m.space.parent` verso di essa. LiveKit non revoca i token: durano
+  10 minuti (li rinnova lui a chi è collegato) e un controllo periodico toglie i non membri.
+- **Cache del backend**: rubrica 60 s (il pannello admin rilegge sempre), membri 5 s invalidati dalla
+  sync; il ruolo di admin mai in cache.
+- **Password nei comandi `!admin`**: comando e risposta vengono redatti subito dopo.
 - **Anteprime dei link** lato server con anti-SSRF (solo IP pubblici, controllo a ogni
   redirect). Le immagini le carica il client con `no-referrer`; SVG esclusi.
 - **GIF da KLIPY** via proxy (chiave solo sul server, `customer_id` = hash salato dell'MXID).
@@ -71,9 +78,11 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - **Ricerca**: messaggi via `/search`; bacheca solo lato client (i tipi custom non sono indicizzati).
 - **S3 (RustFS**, perché le immagini MinIO non si scaricano più): chiavi
   `rooms/<room_id codificato>/<path>`, cartelle = marker `.keep`. La doppia codifica `%2521` è
-  voluta. Trasferimenti diretti con URL presigned (`S3_PUBLIC_ENDPOINT`).
+  voluta. Trasferimenti diretti con URL presigned (`S3_PUBLIC_ENDPOINT`). Il tipo dei file aperti nel
+  browser lo decide il server dall'estensione; ciò che non è un media o un PDF si scarica.
 - **Cartelle riservate**: `__chat/`, `__posts/`, `__soundboard/`, `.thumbs/` (le voci che iniziano
-  con `.` sono nascoste). Rinomina vietata in `__chat/`: i messaggi puntano ai percorsi.
+  con `.` sono nascoste). In `__chat/` e `__posts/` niente rinomina né
+  sovrascrittura: i messaggi puntano ai percorsi (`{id di 16 hex}-{nome}`, l'id non si mostra).
 - **Upload multipart** sopra 16 MiB, ripresi senza stato nel client (ETag = MD5 della parte).
 - **URL inline** firmati dall'inizio dell'ora con `response-cache-control` fisso: ogni parametro
   firmato fa parte dell'URL, e se varia la cache del browser non serve.
@@ -161,7 +170,9 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - Su wasm l'SDK non riprova e non ha timeout: usare `matrix_sdk::timeout` e `matrix_sdk::sleep`.
   Errori non `Send`: `.mx()`.
 - `chrono::Local::now()` non va su wasm: l'ora locale la dà la pagina.
-- Stanze v12: i creatori non compaiono in `power_levels.users` (`homeserver::power_level`).
+- Stanze v12: i creatori non compaiono in `power_levels.users` (`matrix::rooms::RoomPower`).
+- Continuwuity (26.11) ignora `types` nel filtro della timeline di `/sync`; con la timeline troncata
+  le uscite arrivano in `state`. Un secondo `force-demote` sullo stesso utente è un errore.
 - Continuwuity risponde 200 `{}` al profilo di utenti inesistenti. Password create da comando
   admin senza spazi. Filtrare l'utente interno `@conduit:<server>`.
 - Dopo un ricaricamento web la prima sync può tardare 10-15 s (probabile lock di IndexedDB,
