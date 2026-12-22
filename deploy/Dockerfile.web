@@ -14,11 +14,13 @@ WORKDIR /src
 COPY . .
 # Stesso comando di `scripts/build.sh web`: profilo wasm-release, senza simboli di debug.
 RUN cd crates/app \
- && dx bundle --platform web --release --profile wasm-release --debug-symbols false --out-dir /out \
+ && dx bundle --platform web --release --profile wasm-release --debug-symbols false --locked --out-dir /out \
  && site=/out/public; [ -f "$site/index.html" ] || site=/out; \
     mkdir -p /site && cp -r "$site"/. /site/
 
-FROM caddy:2-alpine
+FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 COPY deploy/Caddyfile.web /etc/caddy/Caddyfile
 COPY --from=build /site /srv/web
+# Docker lascia aprire le porte basse anche agli utenti normali.
+USER 1000:1000
 EXPOSE 80

@@ -3,30 +3,75 @@
 {
 	auto_https off
 	admin off
+	# Il proxy esterno sta sulla rete docker: l'IP del client è quello che dichiara lui.
+	servers {
+		trusted_proxies static private_ranges
+		trusted_proxies_strict
+	}
+}
+
+# Continuwuity legge l'ultimo valore di X-Forwarded-For: gli si dà solo l'IP del client,
+# altrimenti vedrebbe per tutti quello del proxy esterno.
+(homeserver) {
+	reverse_proxy continuwuity:8008 {
+		header_up X-Forwarded-For {client_ip}
+	}
+}
+
+# File delle stanze (URL presigned di S3), su un'origine separata da quella dell'app.
+# L'header Host deve restare quello pubblico, altrimenti la firma non torna.
+http://{$S3_HOST} {
+	header X-Content-Type-Options "nosniff"
+	request_body {
+		max_size 64MB
+	}
+	# `sandbox` blocca il lettore PDF del browser: per i PDF basta il tipo deciso dal server.
+	@not_pdf not path *.pdf
+	header @not_pdf >Content-Security-Policy "default-src 'none'; sandbox"
+	handle /fax-machine/rooms/* {
+		reverse_proxy s3:9000
+	}
+	handle {
+		respond 404
+	}
 }
 
 :80 {
+	header X-Content-Type-Options "nosniff"
 	# Compressione (zstd/gzip) delle risposte testuali: le /sync di Matrix, le API JSON e
 	# il wasm del client web si riducono di 3-10 volte. Le immagini restano come sono.
 	encode zstd gzip
-	# Homeserver Matrix (client-server API e federazione su 443)
+	# Server chiuso: niente federazione dall'esterno (il backend usa la rete interna).
+	@federation path /_matrix/federation/* /_matrix/key/*
+	handle @federation {
+		respond 404
+	}
+	# Tentativi di login per IP: Continuwuity non li limita.
+	@login {
+		method POST
+		path /_matrix/client/*/login
+	}
+	rate_limit @login {
+		zone login {
+			key {client_ip}
+			window 1m
+			events 10
+		}
+	}
+	# I media di Matrix stanno sull'origine dell'app: aperti in una scheda non devono
+	# eseguire niente.
+	@media path /_matrix/media/* /_matrix/client/*/media/*
+	header @media >Content-Security-Policy "default-src 'none'; sandbox"
+	# Homeserver Matrix (client-server API)
 	handle /_matrix/* {
-		reverse_proxy continuwuity:8008
+		import homeserver
 	}
 	handle /.well-known/matrix/* {
-		reverse_proxy continuwuity:8008
+		import homeserver
 	}
 	# Backend fax-server
 	handle /api/* {
 		reverse_proxy fax-server:8080
-	}
-	# S3 per le URL presigned (path-style). L'header Host resta quello pubblico,
-	# altrimenti la firma non torna.
-	handle /fax-machine/* {
-		reverse_proxy s3:9000
-	}
-	handle /fax-machine {
-		reverse_proxy s3:9000
 	}
 	# Client web (SPA): immagine deploy/Dockerfile.web, che imposta da sé gli header di
 	# cache degli asset.

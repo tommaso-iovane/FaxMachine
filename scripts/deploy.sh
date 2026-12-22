@@ -2,11 +2,13 @@
 # Aggiorna il deploy di produzione (deploy/docker-compose.prod.yml).
 #
 # Uso:
-#   scripts/deploy.sh                 # build e deploy di backend e client web
+#   scripts/deploy.sh                 # build e deploy di backend, client web e Caddy
 #   scripts/deploy.sh server          # solo il backend (fax-server)
 #   scripts/deploy.sh web             # solo il client web
 #   scripts/deploy.sh config          # solo i file di configurazione (compose, Caddy, LiveKit)
-#   scripts/deploy.sh --pull          # aggiorna anche Continuwuity, LiveKit, RustFS e Caddy
+#   scripts/deploy.sh caddy           # solo il proxy (Caddy con il limite ai login)
+#   scripts/deploy.sh --pull          # scarica Continuwuity, LiveKit e RustFS nelle versioni
+#                                     # scritte nel compose (prima: scripts/backup.sh)
 #   scripts/deploy.sh --no-build web  # carica l'immagine locale già costruita
 #   scripts/deploy.sh --rollback      # torna alle immagini del deploy precedente
 #
@@ -33,7 +35,7 @@ info() { printf '%s==>%s %s\n' "$C$B" "$N" "$*"; }
 warn() { printf '%s!!%s  %s\n' "$Y$B" "$N" "$*" >&2; }
 die()  { printf '%sxx%s  %s\n' "$R$B" "$N" "$*" >&2; exit 1; }
 
-usage() { sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 remote() { ssh "$HOST" "cd $DIR && $*"; }
 
@@ -43,8 +45,8 @@ BUILD=1 PULL=0 ROLLBACK=0
 TARGETS=()
 for a in "$@"; do
   case "$a" in
-    server|web|config) TARGETS+=("$a") ;;
-    all) TARGETS+=(server web) ;;
+    server|web|caddy|config) TARGETS+=("$a") ;;
+    all) TARGETS+=(server web caddy) ;;
     --pull) PULL=1 ;;
     --no-build) BUILD=0 ;;
     --rollback) ROLLBACK=1 ;;
@@ -52,13 +54,13 @@ for a in "$@"; do
     *) usage; die "argomento sconosciuto: $a" ;;
   esac
 done
-[[ ${#TARGETS[@]} -eq 0 ]] && TARGETS=(server web)
+[[ ${#TARGETS[@]} -eq 0 ]] && TARGETS=(server web caddy)
 
 want() { local t; for t in "${TARGETS[@]}"; do [[ $t == "$1" ]] && return 0; done; return 1; }
 
 # servizio compose -> immagine e Dockerfile
-image_of()      { echo "fax-machine/$([[ $1 == server ]] && echo fax-server || echo web):latest"; }
-service_of()    { [[ $1 == server ]] && echo fax-server || echo web; }
+service_of()    { [[ $1 == server ]] && echo fax-server || echo "$1"; }
+image_of()      { echo "fax-machine/$(service_of "$1"):latest"; }
 dockerfile_of() { echo "deploy/Dockerfile.$1"; }
 
 # ---------------------------------------------------------------- controlli
@@ -66,13 +68,19 @@ dockerfile_of() { echo "deploy/Dockerfile.$1"; }
 info "server: $HOST:~/$DIR"
 ssh -o ConnectTimeout=10 "$HOST" true || die "ssh $HOST non risponde"
 remote "test -f prod.env" || die "manca ~/$DIR/prod.env sul server (vedi deploy/prod.env.example)"
+# Le variabili obbligatorie si controllano prima di toccare qualcosa sul server.
+missing=""
+for v in $(grep -v '^ *#' "$ROOT/deploy/docker-compose.prod.yml" | grep -oE '\$\{[A-Z0-9_]+:\?' | tr -d '${:?' | sort -u); do
+  remote "grep -qE '^$v=.+' prod.env" </dev/null || missing+=" $v"
+done
+[[ -z $missing ]] || die "in ~/$DIR/prod.env mancano:$missing (vedi deploy/prod.env.example)"
 APP_HOST="$(remote "grep -m1 '^APP_HOST=' prod.env | cut -d= -f2-")"
 
 # ---------------------------------------------------------------- rollback
 
 if [[ $ROLLBACK == 1 ]]; then
   services=()
-  for t in server web; do
+  for t in server web caddy; do
     want "$t" || continue
     img="$(image_of "$t")"
     remote "sudo docker image inspect ${img%:latest}:previous >/dev/null 2>&1" \
@@ -93,7 +101,7 @@ else
   fi
 
   images=() services=()
-  for t in server web; do
+  for t in server web caddy; do
     want "$t" || continue
     img="$(image_of "$t")"
     if [[ $BUILD == 1 ]]; then
@@ -135,9 +143,13 @@ else
     docker save "${images[@]}" | gzip -1 | ssh "$HOST" 'gunzip | sudo docker load'
   fi
 
+  # Caddy è un'immagine nostra: al primo deploy che la usa deve esserci, anche con «config».
+  remote "sudo docker image inspect fax-machine/caddy:latest >/dev/null 2>&1" \
+    || die "sul server manca fax-machine/caddy:latest: lancia scripts/deploy.sh caddy"
+
   if [[ $PULL == 1 ]]; then
     info "aggiorno le immagini esterne"
-    remote "$COMPOSE pull continuwuity livekit s3 caddy"
+    remote "$COMPOSE pull continuwuity livekit s3"
   fi
 
   info "avvio"
@@ -158,7 +170,8 @@ info "verifica"
 remote "$COMPOSE ps --format '  {{.Service}}\t{{.Status}}'"
 # Percorso e codice atteso: il backend risponde 401 a /api/users senza sessione (con il
 # backend spento Caddy darebbe 502); /health del backend non passa dal proxy.
-CHECKS=("/ 200" "/_matrix/client/versions 200" "/api/users 401")
+# La federazione deve restare chiusa dall'esterno.
+CHECKS=("/ 200" "/_matrix/federation/v1/version 404" "/_matrix/client/versions 200" "/api/users 401")
 code_of() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://$APP_HOST$1" || true; }
 ok=0
 for _ in $(seq 1 15); do

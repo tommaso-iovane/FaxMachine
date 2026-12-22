@@ -1,13 +1,52 @@
 # Reverse proxy pubblico (TLS automatico) di docker-compose.prod.yml.
-# Host da prod.env: APP_HOST, MATRIX_HOST, HS_HOST, RTC_HOST.
+# Host da prod.env: APP_HOST, MATRIX_HOST, HS_HOST, RTC_HOST, S3_HOST.
 
-# Tutto su un solo host: client web, backend /api, homeserver e S3 path-style. Così il
-# client web parla con un'unica origine e le URL presigned non hanno bisogno di un
-# sottodominio s3.
+# Sempre HTTPS, e niente tipi di file indovinati dal browser.
+(security) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+}
+
+# Il server è chiuso: nessun altro homeserver deve parlargli. Il backend usa la rotta OpenID
+# della federazione dalla rete interna, senza passare di qui.
+(no_federation) {
+	@federation path /_matrix/federation/* /_matrix/key/*
+	handle @federation {
+		respond 404
+	}
+}
+
+(login_limit) {
+	# Tentativi di login per IP: Continuwuity non li limita.
+	@login {
+		method POST
+		path /_matrix/client/*/login
+	}
+	rate_limit @login {
+		zone login {
+			key {client_ip}
+			window 1m
+			events 10
+		}
+	}
+}
+
+# Client web, backend /api e homeserver su un solo host: il client web parla con un'unica
+# origine. I file delle stanze NO: stanno su S3_HOST (vedi sotto).
 (app) {
+	import security
+	import no_federation
+	import login_limit
 	# Compressione (zstd/gzip) delle risposte testuali: le /sync di Matrix, le API JSON e
 	# il wasm del client web si riducono di 3-10 volte. Le immagini restano come sono.
 	encode zstd gzip
+	# I media di Matrix stanno sull'origine dell'app: qualunque sia il loro tipo, se aperti
+	# in una scheda non devono eseguire niente.
+	@media path /_matrix/media/* /_matrix/client/*/media/*
+	header @media >Content-Security-Policy "default-src 'none'; sandbox"
 	handle /_matrix/* {
 		reverse_proxy continuwuity:8008
 	}
@@ -16,14 +55,6 @@
 	}
 	handle /api/* {
 		reverse_proxy fax-server:8080
-	}
-	# S3 per le URL presigned: l'header Host deve restare quello pubblico, altrimenti la
-	# firma non torna.
-	handle /fax-machine/* {
-		reverse_proxy s3:9000
-	}
-	handle /fax-machine {
-		reverse_proxy s3:9000
 	}
 	# Client web (SPA): immagine deploy/Dockerfile.web.
 	handle {
@@ -39,11 +70,37 @@
 
 # Homeserver "nudo", per altri client Matrix.
 {$HS_HOST} {
+	import security
+	import no_federation
+	import login_limit
 	encode zstd gzip
-	reverse_proxy continuwuity:8008
+	handle {
+		reverse_proxy continuwuity:8008
+	}
 }
 
 # SFU LiveKit (segnalazione websocket). Il media passa da 7881/tcp e 50000-50040/udp.
 {$RTC_HOST} {
+	import security
 	reverse_proxy livekit:7880
+}
+
+# File delle stanze (URL presigned di S3). Origine separata da quella dell'app, che tiene la
+# sessione nel localStorage: un file aperto nel browser non può leggerla. L'header Host deve
+# restare quello pubblico, altrimenti la firma non torna.
+{$S3_HOST} {
+	import security
+	# I client mandano parti da 8 MiB (16 MiB senza multipart).
+	request_body {
+		max_size 64MB
+	}
+	# `sandbox` blocca il lettore PDF del browser: per i PDF basta il tipo deciso dal server.
+	@not_pdf not path *.pdf
+	header @not_pdf >Content-Security-Policy "default-src 'none'; sandbox"
+	handle /fax-machine/rooms/* {
+		reverse_proxy s3:9000
+	}
+	handle {
+		respond 404
+	}
 }

@@ -1,8 +1,39 @@
+# Sempre HTTPS, e niente tipi di file indovinati dal browser.
+(security) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+}
+
 # matrix.<dominio>: homeserver, backend /api e client web
-matrix.{$DOMAIN}, matrix.{$DOMAIN}:8448 {
+matrix.{$DOMAIN} {
+	import security
 	# Compressione (zstd/gzip) delle risposte testuali: le /sync di Matrix, le API JSON e
 	# il wasm del client web si riducono di 3-10 volte. Le immagini restano come sono.
 	encode zstd gzip
+	# Server chiuso: niente federazione dall'esterno (il backend usa la rete interna).
+	@federation path /_matrix/federation/* /_matrix/key/*
+	handle @federation {
+		respond 404
+	}
+	# Tentativi di login per IP: Continuwuity non li limita.
+	@login {
+		method POST
+		path /_matrix/client/*/login
+	}
+	rate_limit @login {
+		zone login {
+			key {client_ip}
+			window 1m
+			events 10
+		}
+	}
+	# I media di Matrix stanno sull'origine dell'app: aperti in una scheda non devono
+	# eseguire niente.
+	@media path /_matrix/media/* /_matrix/client/*/media/*
+	header @media >Content-Security-Policy "default-src 'none'; sandbox"
 	handle /_matrix/* {
 		reverse_proxy continuwuity:8008
 	}
@@ -21,6 +52,7 @@ matrix.{$DOMAIN}, matrix.{$DOMAIN}:8448 {
 
 # Delega del server_name: @utente:<dominio> -> matrix.<dominio>
 {$DOMAIN} {
+	import security
 	handle /.well-known/matrix/* {
 		reverse_proxy continuwuity:8008
 	}
@@ -31,10 +63,24 @@ matrix.{$DOMAIN}, matrix.{$DOMAIN}:8448 {
 
 # SFU LiveKit (segnalazione websocket)
 rtc.{$DOMAIN} {
+	import security
 	reverse_proxy livekit:7880
 }
 
-# S3 pubblico per le URL presigned (l'header Host deve restare invariato)
+# File delle stanze: solo gli oggetti del bucket, non tutto S3. L'header Host deve restare
+# invariato per la firma delle URL presigned.
 s3.{$DOMAIN} {
-	reverse_proxy s3:9000
+	import security
+	request_body {
+		max_size 64MB
+	}
+	# `sandbox` blocca il lettore PDF del browser: per i PDF basta il tipo deciso dal server.
+	@not_pdf not path *.pdf
+	header @not_pdf >Content-Security-Policy "default-src 'none'; sandbox"
+	handle /fax-machine/rooms/* {
+		reverse_proxy s3:9000
+	}
+	handle {
+		respond 404
+	}
 }

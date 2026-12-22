@@ -4,7 +4,8 @@ name: fax-machine-local
 
 services:
   continuwuity:
-    image: forgejo.ellis.link/continuwuation/continuwuity:latest
+    # Stesse versioni della produzione (vedi docker-compose.prod.yml).
+    image: forgejo.ellis.link/continuwuation/continuwuity:v26.11.1@sha256:85e6ebbd27532cc71c7be3cd41357fb13c03ddf8cffce348eda396caf45e2fc2
     command: /sbin/conduwuit
     restart: unless-stopped
     ports:
@@ -32,7 +33,7 @@ services:
       CONTINUWUITY_ADMIN_EXECUTE_ERRORS_IGNORE: "true"
 
   livekit:
-    image: livekit/livekit-server:latest
+    image: livekit/livekit-server:v1.14.1@sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c
     restart: unless-stopped
     network_mode: host
     # Usa l'IP di rete locale: Chrome scarta i candidati ICE di loopback.
@@ -44,7 +45,7 @@ services:
       LIVEKIT_KEYS: "devkey: devsecret-devsecret-devsecret-devsecret"
 
   s3:
-    image: rustfs/rustfs:latest
+    image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
     restart: unless-stopped
     ports:
       - "127.0.0.1:9000:9000"

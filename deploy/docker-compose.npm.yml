@@ -1,19 +1,35 @@
 # Variante dello stack per un host che ha già un reverse proxy con TLS
 # (es. Nginx Proxy Manager). Niente Caddy pubblico: un gateway interno (Caddy senza TLS)
-# instrada homeserver, /api, S3 e client web su un solo host, e il proxy esterno
+# instrada homeserver, /api e client web su un host e i file su un altro, e il proxy esterno
 # lo raggiunge sulla rete docker condivisa `${PROXY_NETWORK}`.
 #
 #   docker compose -f docker-compose.npm.yml --env-file npm.env up -d
 #
 # Host da configurare nel proxy esterno (tutti con websocket attivi):
-#   ${PUBLIC_HOST}   -> fax-gateway:80     (app web, /api, /_matrix, S3 /fax-machine)
+#   ${PUBLIC_HOST}   -> fax-gateway:80     (app web, /api, /_matrix)
+#   ${S3_HOST}       -> fax-gateway:80     (file delle stanze; Host invariato)
 #   ${RTC_HOST}      -> fax-livekit:7880   (segnalazione LiveKit)
-#   ${HS_HOST}       -> fax-continuwuity:8008 (opzionale: homeserver per altri client Matrix)
+# HS_HOST, se serve, va mandato anche lui a fax-gateway:80 e non al container di
+# Continuwuity: è il gateway a chiudere le rotte della federazione.
 name: fax-machine
+
+# Protezioni comuni: niente privilegi aggiuntivi e log a rotazione. Le capability tolte si
+# riaggiungono servizio per servizio.
+x-hardening: &hardening
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "5" }
 
 services:
   continuwuity:
-    image: forgejo.ellis.link/continuwuation/continuwuity:latest
+    # Versioni fissate (tag e digest): si aggiornano una alla volta, dopo un backup, e mai
+    # all'indietro (il database di Continuwuity non si riapre con una versione più vecchia).
+    image: forgejo.ellis.link/continuwuation/continuwuity:v26.11.1@sha256:85e6ebbd27532cc71c7be3cd41357fb13c03ddf8cffce348eda396caf45e2fc2
+    <<: *hardening
+    cap_add: [DAC_OVERRIDE]
+    mem_limit: 2g
     container_name: fax-continuwuity
     command: /sbin/conduwuit
     restart: unless-stopped
@@ -22,13 +38,21 @@ services:
     volumes:
       - ./data/continuwuity:/var/lib/continuwuity
     environment:
-      CONTINUWUITY_SERVER_NAME: ${SERVER_NAME}
+      CONTINUWUITY_SERVER_NAME: ${SERVER_NAME:?}
       CONTINUWUITY_DATABASE_PATH: /var/lib/continuwuity
       CONTINUWUITY_ADDRESS: 0.0.0.0
       CONTINUWUITY_PORT: 8008
       # Nessuna registrazione libera: gli account li crea l'admin.
       CONTINUWUITY_ALLOW_REGISTRATION: "false"
       CONTINUWUITY_MAX_REQUEST_SIZE: 104857600
+      # Server chiuso: nessun altro homeserver. Il login del backend usa lo stesso la rotta
+      # OpenID, dalla rete interna.
+      CONTINUWUITY_ALLOW_FEDERATION: "false"
+      # IP vero dei client, messo dal proxy: su questo Continuwuity limita le richieste non
+      # autenticate. Senza, tutti avrebbero l'IP del proxy e si bloccherebbero a vicenda.
+      # `direct` serve al backend. Il login è escluso dal suo limite: lo limita Caddy.
+      CONTINUWUITY_ACCEPTED_IP_SOURCES: '["x_forwarded_for", "direct"]'
+      CONTINUWUITY_UNAUTHENTICATED_REQUEST_RATELIMIT: 30
       # Presenza solo tra utenti locali (pallino online nell'app); niente federazione.
       # Offline dopo 2 minuti senza sync (app chiusa), «assente» dopo 5 minuti.
       CONTINUWUITY_ALLOW_LOCAL_PRESENCE: "true"
@@ -38,80 +62,117 @@ services:
       CONTINUWUITY_ALLOW_OUTGOING_PRESENCE: "false"
       # Cache scalate sui core CPU: <1.0 con poca RAM, 2.0+ con RAM abbondante.
       CONTINUWUITY_CACHE_CAPACITY_MODIFIER: ${CACHE_CAPACITY_MODIFIER:-1.0}
-      CONTINUWUITY_WELL_KNOWN__CLIENT: https://${PUBLIC_HOST}
-      CONTINUWUITY_WELL_KNOWN__SERVER: ${PUBLIC_HOST}:443
+      CONTINUWUITY_WELL_KNOWN__CLIENT: https://${PUBLIC_HOST:?}
+      CONTINUWUITY_WELL_KNOWN__SERVER: ${PUBLIC_HOST:?}:443
       # Bootstrap: account di servizio e primo admin (errori ignorati ai riavvii).
-      CONTINUWUITY_ADMIN_EXECUTE: '["users create fax-bot ${BOT_PASSWORD}", "users make-user-admin @fax-bot:${SERVER_NAME}", "users create ${ADMIN_USER} ${ADMIN_PASSWORD}", "users make-user-admin @${ADMIN_USER}:${SERVER_NAME}"]'
+      CONTINUWUITY_ADMIN_EXECUTE: '["users create fax-bot ${BOT_PASSWORD:?}", "users make-user-admin @fax-bot:${SERVER_NAME:?}", "users create ${ADMIN_USER:?} ${ADMIN_PASSWORD:?}", "users make-user-admin @${ADMIN_USER:?}:${SERVER_NAME:?}"]'
       CONTINUWUITY_ADMIN_EXECUTE_ERRORS_IGNORE: "true"
     networks: [default, proxy]
 
   livekit:
-    image: livekit/livekit-server:latest
+    image: livekit/livekit-server:v1.14.1@sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c
+    <<: *hardening
+    cap_add: [DAC_OVERRIDE]
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7880/"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
     container_name: fax-livekit
     restart: unless-stopped
     command: --config /etc/livekit.yaml
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
     environment:
-      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?}: ${LIVEKIT_API_SECRET:?}"
     ports:
       - "7881:7881/tcp"
       - "50000-50040:50000-50040/udp"
     networks: [default, proxy]
 
   s3:
-    image: rustfs/rustfs:latest
+    image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+    <<: *hardening
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9000/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
     restart: unless-stopped
     volumes:
       - ./data/s3:/data
     environment:
-      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
-      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:?}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:?}
 
   fax-server:
     image: fax-machine/fax-server:latest
+    <<: *hardening
+    mem_limit: 512m
     build:
       context: ..
       dockerfile: deploy/Dockerfile.server
     restart: unless-stopped
     depends_on: [continuwuity, s3]
     environment:
-      RUST_LOG: info,server=debug
+      RUST_LOG: info
       HOMESERVER_URL: http://continuwuity:8008
-      MATRIX_SERVER_NAME: ${SERVER_NAME}
+      MATRIX_SERVER_NAME: ${SERVER_NAME:?}
       BOT_USER: fax-bot
-      BOT_PASSWORD: ${BOT_PASSWORD}
-      JWT_SECRET: ${JWT_SECRET}
+      BOT_PASSWORD: ${BOT_PASSWORD:?}
+      JWT_SECRET: ${JWT_SECRET:?}
       S3_ENDPOINT: http://s3:9000
-      # S3 esposto dal gateway sullo stesso host (path-style: /<bucket>/...).
-      S3_PUBLIC_ENDPOINT: https://${PUBLIC_HOST}
+      # Host separato da quello dell'app: un file aperto nel browser non può leggere la
+      # sessione di chi lo apre.
+      S3_PUBLIC_ENDPOINT: https://${S3_HOST:?}
       S3_BUCKET: fax-machine
-      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
-      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      # Chiave limitata al bucket, se c'è (vedi deploy/OPERAZIONI.md); altrimenti quella root.
+      S3_ACCESS_KEY: ${S3_APP_ACCESS_KEY:-${S3_ACCESS_KEY:?}}
+      S3_SECRET_KEY: ${S3_APP_SECRET_KEY:-${S3_SECRET_KEY:?}}
+      # Limiti dei file in MiB (0 = nessuno): dimensione di un file e spazio per stanza.
+      MAX_FILE_MB: ${MAX_FILE_MB:-5120}
+      ROOM_QUOTA_MB: ${ROOM_QUOTA_MB:-0}
       S3_CORS_ORIGINS: "*"
-      LIVEKIT_URL: wss://${RTC_HOST}
+      LIVEKIT_URL: wss://${RTC_HOST:?}
       LIVEKIT_API_URL: http://livekit:7880
-      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
-      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?}
       KLIPY_API_KEY: ${KLIPY_API_KEY:-}
 
   web:
     image: fax-machine/web:latest
+    <<: *hardening
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
+      interval: 30s
+      timeout: 5s
     build:
       context: ..
       dockerfile: deploy/Dockerfile.web
     restart: unless-stopped
 
   gateway:
-    image: caddy:2
+    # Caddy con il limite ai tentativi di login: deploy/Dockerfile.caddy.
+    image: fax-machine/caddy:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.caddy
+    <<: *hardening
+    cap_add: [NET_BIND_SERVICE, DAC_OVERRIDE]
+    mem_limit: 512m
     container_name: fax-gateway
     restart: unless-stopped
     depends_on: [continuwuity, fax-server, s3, web]
     volumes:
       - ./Caddyfile.npm:/etc/caddy/Caddyfile:ro
+    environment:
+      S3_HOST: ${S3_HOST:?}
     networks: [default, proxy]
 
 networks:
   proxy:
-    name: ${PROXY_NETWORK}
+    name: ${PROXY_NETWORK:?}
     external: true

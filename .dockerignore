@@ -3,3 +3,7 @@ dist
 deploy/data
 deploy/web
 .git
+docs
+**/.env
+**/*.env
+**/*.env.*
