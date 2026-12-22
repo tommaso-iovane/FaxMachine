@@ -149,8 +149,13 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
   si apre con dlopen); AppImage senza GTK/WebKit, con `AppRun` che usa apt col consenso
   dell'utente e runtime statico; Windows solo NSIS con CRT statico e bootstrapper WebView2.
 - **Release** (`release.yml`): parte quando cambia la versione in `Cargo.toml` su main; rifiuta
-  versioni più basse dell'ultimo tag. Il secret `ANDROID_DEBUG_KEYSTORE` è obbligatorio: con
-  chiavi diverse l'APK non si aggiorna. `versionCode` lo calcola `build.sh`.
+  versioni più basse dell'ultimo tag. Esce in bozza; `create-release.sh` alza la versione, aspetta
+  la CI e chiama `sign-release.sh`. Firma in locale per scelta dell'utente (2026-12-22): con la
+  chiave su GitHub basterebbe rubare l'account. L'APK è di
+  release ma firmato con la solita debug.keystore (con chiavi diverse non si aggiorna), nel job
+  `sign-android`, l'unico che vede il secret `ANDROID_DEBUG_KEYSTORE`. `versionCode` lo calcola
+  `build.sh`.
+- **CI**: action fissate al commit; per aggiornarle si cambia lo SHA e il commento con la versione.
 - **Updater** (`update.rs`): prende la versione più alta, non la «latest» di GitHub; installa solo i
   pacchetti elencati in `release.json`, firmato con minisign fuori da GitHub
   (`scripts/sign-release.sh`, chiavi pubbliche in `crates/app/release-keys.txt`). Errori visibili in Impostazioni → Versione. `FAX_UPDATE=1` lo forza in debug.
@@ -257,8 +262,8 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - [ ] Condivisione schermo scattosa sul desktop Linux nativo (segnalata 2026-12-18): misurare fps
       e CPU della catena libwebrtc → JPEG → MJPEG.
 - [ ] Cancellare release e tag v0.1.1 su GitHub (pubblicati per errore).
-- [ ] Secret `ANDROID_DEBUG_KEYSTORE` (`base64 -w0 ~/.android/debug.keystore`), se non già impostato;
-      poi una vera firma di release (`[bundle.android]`).
+- [ ] Secret `ANDROID_DEBUG_KEYSTORE` (`base64 -w0 ~/.android/debug.keystore`), se non già impostato,
+      meglio dentro l'environment `release` di GitHub (con approvazione, solo da `main`).
 - [ ] Chiave KLIPY in `prod.env` (senza, il pulsante GIF non compare) e prova di una GIF vera.
 - [ ] Produzione: verificare 7881/tcp e la configurazione LiveKit con una chiamata vera.
 - [ ] Stanze cifrate: la cronologia filtra per tipo e probabilmente resta vuota
@@ -281,12 +286,13 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
   ridimensionamento della finestra, aspetto del redesign.
 - **Windows**: microfono e camera, updater, installer su macchina pulita, copia/incolla immagini,
   aspetto del redesign.
-- **Android** (telefono vero): microfono e camera, camera verticale, schermo intero, copia/incolla
+- **Android** (telefono vero): APK di release (senza R8) sopra la versione installata, microfono e camera, camera verticale, schermo intero, copia/incolla
   immagini, layout.
 - **macOS**: tutto. **Updater**: due release consecutive su ogni piattaforma.
 - **Audio e video reali**: rimozione del rumore con una voce (e CPU di GTCRN), volume oltre il 100%,
   canale vocale in due, HD, più schermi condivisi.
 - **UI (2026-12-21)**: menu delle immagini, conferma dei canali vocali, legenda sotto il composer.
+- **CI nuova** (2026-12-22): prima esecuzione su GitHub e prima release in bozza.
 - **PDF** nell'anteprima con l'host dei file separato; console del browser con la CSP «Report-Only».
 - **Altro**: «Elimina canale», ingresso in una stanza che ha già canali, tasti di chiamata nei DM,
   tavolozze oltre a Latte, riavvio vero della VPS, `deploy.sh --rollback`.

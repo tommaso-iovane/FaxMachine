@@ -83,8 +83,15 @@ sullo stesso database: si ripristina il backup.
 
 ## Pubblicare una release
 
-La CI prepara la release in bozza; la pubblica `scripts/sign-release.sh <versione>` da un
-computer fidato, dopo aver firmato l'elenco dei pacchetti. Le chiavi si creano una volta
+Da `main`, su un computer fidato con la chiave di firma:
+
+```bash
+scripts/create-release.sh patch     # oppure minor, major, o una versione X.Y.Z
+```
+
+Alza la versione, fa il push, aspetta che la CI prepari la release in bozza e poi lancia
+`scripts/sign-release.sh <versione>`, che firma l'elenco dei pacchetti e pubblica. Se si
+interrompe dopo il push, basta lanciare quest'ultimo. Le chiavi si creano una volta
 (`scripts/sign-release.sh --help`). Le app che hanno questo controllo rifiutano le release
 senza firma; quelle più vecchie si aggiornano ancora come prima, quindi la protezione vale
 dalla release successiva alla prima che lo contiene.

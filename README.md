@@ -145,8 +145,12 @@ Backup, chiave S3 limitata, firma delle release e aggiornamento dei servizi este
 ### CI
 
 `.github/workflows/ci.yml` esegue fmt, clippy (server, client nativo, wasm e desktop Linux)
-e test a ogni push e pull request. Sul `main` pubblica le immagini su
-`ghcr.io/<owner>/<repo>-server` e `ghcr.io/<owner>/<repo>-web`.
+e test a ogni push e pull request; `cargo audit` anche ogni settimana (eccezioni in
+`.cargo/audit.toml`). Sul `main` pubblica le immagini su `ghcr.io/<owner>/<repo>-server` e
+`ghcr.io/<owner>/<repo>-web`. Le action sono fissate al commit.
+
+`.github/workflows/release.yml` prepara le release in bozza. Per farne una:
+`scripts/create-release.sh patch`, che alza la versione, aspetta la CI, firma e pubblica.
 
 ## Sviluppo locale
 
