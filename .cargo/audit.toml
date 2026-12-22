@@ -1,0 +1,10 @@
+# Eccezioni di `cargo audit` (job «audit» della CI). Ognuna va motivata e tolta appena si può.
+[advisories]
+ignore = [
+  # glib: `VariantStrIter` non sicuro. Arriva con GTK 3 (Dioxus desktop), che non ha una
+  # versione corretta; l'app non lo usa.
+  "RUSTSEC-2024-0429",
+  # rand 0.7: problema solo con un logger che usa a sua volta il generatore. Arriva da una
+  # dipendenza di compilazione della webview.
+  "RUSTSEC-2026-0097",
+]

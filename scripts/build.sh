@@ -150,7 +150,7 @@ run_dx() {
   info "dx bundle $* $PROFILE_FLAG --out-dir $out"
   # In CI `--verbose`: senza, dx dice solo «cargo build finished with errors» e nasconde
   # gli errori del compilatore.
-  (cd "$APP_DIR" && dx bundle "$@" $PROFILE_FLAG --out-dir "$out" ${CI:+--verbose})
+  (cd "$APP_DIR" && dx bundle "$@" $PROFILE_FLAG --locked --out-dir "$out" ${CI:+--verbose})
 }
 
 # Un pacchetto per volta: se un formato fallisce (es. AppImage) gli altri restano.
@@ -401,7 +401,7 @@ build_android() {
     abi="$(android_abi "$t")"
     info "dx build --platform android --target $t $PROFILE_FLAG ($abi)"
     [[ -d $res ]] && drop_icons
-    (cd "$APP_DIR" && dx build --platform android --target "$t" $PROFILE_FLAG) \
+    (cd "$APP_DIR" && dx build --platform android --target "$t" $PROFILE_FLAG --locked) \
       || { rm -rf "$stage"; return 1; }
     [[ -f "$jni/$abi/libmain.so" ]] || { err "android: $jni/$abi/libmain.so non trovato"; rm -rf "$stage"; return 1; }
     cp -r "$jni/$abi" "$stage/"
@@ -446,20 +446,51 @@ build_android() {
     warn "android: versione «$version» non nel formato X.Y.Z, versionCode lasciato a 1"
   fi
 
-  # Come dx: assembleRelease solo se c'è una firma in [bundle.android], altrimenti l'APK
-  # è firmato con la chiave di debug (installabile, ma non pubblicabile sul Play Store).
+  # In release `assembleRelease`, cioè un APK non «debuggable»: con quello di debug chi ha il
+  # telefono collegato in USB può leggere i dati dell'app. La firma resta la debug.keystore
+  # di sempre, altrimenti Android rifiuta l'aggiornamento sopra l'app già installata.
   local task=assembleDebug variant=debug
-  if [[ -n $PROFILE_FLAG ]] && grep -q '^\[bundle\.android\]' "$APP_DIR/Dioxus.toml"; then
+  local gradle_args=()
+  if [[ -n $PROFILE_FLAG ]]; then
     task=assembleRelease variant=release
+    # Niente R8: toglie le classi che gli sembrano inutili, comprese quelle chiamate solo da
+    # Rust. Il codice Kotlin è poco, non si risparmia quasi niente.
+    sed -i.bak 's/isMinifyEnabled = true/isMinifyEnabled = false/' "$project/app/build.gradle.kts" \
+      && rm -f "$project/app/build.gradle.kts.bak"
+    # Il lint di un progetto generato non serve, e va in crash con i JDK recenti.
+    gradle_args=(-x lintVitalRelease)
   fi
   info "gradle $task"
-  (cd "$project" && chmod +x gradlew && ./gradlew --quiet "$task") || return 1
+  (cd "$project" && chmod +x gradlew && ./gradlew --quiet "$task" "${gradle_args[@]}") || return 1
 
-  local apk
+  local apk name="fax-machine-${version:-dev}-$variant"
   apk="$(ls "$project/app/build/outputs/apk/$variant"/*.apk 2>/dev/null | head -1)"
   [[ -n $apk ]] || { err "android: APK non trovato in $project/app/build/outputs/apk/$variant"; return 1; }
-  cp "$apk" "$out/fax-machine-${version:-dev}-$variant.apk"
-  info "APK: $out/fax-machine-${version:-dev}-$variant.apk"
+  if [[ $variant == debug ]]; then
+    cp "$apk" "$out/$name.apk"
+  elif [[ -n ${ANDROID_UNSIGNED:-} ]]; then
+    # In CI la firma la mette un job separato, l'unico che vede la chiave.
+    name+="-unsigned"
+    cp "$apk" "$out/$name.apk"
+  else
+    sign_apk "$apk" "$out/$name.apk" || return 1
+  fi
+  info "APK: $out/$name.apk"
+}
+
+# Allinea e firma un APK con la chiave di debug di questo computer.
+sign_apk() {
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ks="$HOME/.android/debug.keystore" tools tmp rc
+  tools="$(ls -d "$sdk"/build-tools/*/ 2>/dev/null | sort -V | tail -1)"
+  [[ -x $tools/apksigner && -x $tools/zipalign ]] || { err "android: apksigner e zipalign non trovati in $sdk/build-tools"; return 1; }
+  [[ -f $ks ]] || { err "android: manca $ks"; return 1; }
+  tmp="$(mktemp -d)"
+  "$tools/zipalign" -f -P 16 4 "$1" "$tmp/a.apk" \
+    && "$tools/apksigner" sign --ks "$ks" --ks-key-alias androiddebugkey \
+      --ks-pass pass:android --key-pass pass:android --out "$2" "$tmp/a.apk"
+  rc=$?
+  rm -rf "$tmp"
+  return $rc
 }
 
 android_abi() {

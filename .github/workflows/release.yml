@@ -1,6 +1,10 @@
 # Rilascio dei client: quando la versione in Cargo.toml ([workspace.package]) cambia e non
 # esiste ancora il tag `v<versione>`, compila l'app per tutte le piattaforme con
-# `scripts/build.sh` e pubblica una release GitHub con i pacchetti allegati.
+# `scripts/build.sh` e prepara una release GitHub in bozza con i pacchetti allegati.
+#
+# La bozza non la vedono né gli utenti né le app. La pubblica `scripts/sign-release.sh`, da un
+# computer fidato, dopo aver firmato l'elenco dei pacchetti: la chiave non sta su GitHub e
+# senza firma le app rifiutano l'aggiornamento.
 #
 # Se una piattaforma fallisce la release non si crea (né il tag): sistemato il problema, si
 # rilancia a mano da Actions → Release → «Run workflow».
@@ -17,18 +21,27 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# I job leggono soltanto; chi deve scrivere lo dichiara. Le action sono fissate al commit (il
+# commento dice la versione): un tag si può spostare, un commit no.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   version:
+    # Solo dal main: «Run workflow» lascia scegliere un altro branch.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
       dx: ${{ steps.v.outputs.dx }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - id: v
         name: Versione e tag
         run: |
@@ -36,6 +49,8 @@ jobs:
           [[ -n $version ]] || { echo "::error::versione non trovata in Cargo.toml"; exit 1; }
           # dx deve coincidere con la versione di dioxus nel Cargo.lock (vedi scripts/build.sh).
           dx="$(grep -A1 '^name = "dioxus"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
+          grep -qE '^RW[A-Za-z0-9+/=]{54}$' crates/app/release-keys.txt \
+            || { echo "::error::nessuna chiave in crates/app/release-keys.txt: le app non potrebbero aggiornarsi (scripts/sign-release.sh --help)"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "dx=$dx" >> "$GITHUB_OUTPUT"
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
@@ -77,7 +92,9 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Dipendenze di sistema (Linux)
         if: matrix.platform == 'linux'
@@ -88,8 +105,7 @@ jobs:
             libdrm-dev libgbm-dev libx11-dev libxext-dev libxfixes-dev libxdamage-dev \
             libxrandr-dev libxcomposite-dev libpulse-dev libasound2-dev
           # webrtc-sys (livekit) porta una libc++ che vuole clang ≥ 21; la 22.04 ha clang 14.
-          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
-          sudo bash /tmp/llvm.sh 21
+          scripts/install-clang.sh 21
           echo "CC=clang-21" >> "$GITHUB_ENV"
           echo "CXX=clang++-21" >> "$GITHUB_ENV"
 
@@ -100,47 +116,35 @@ jobs:
 
       - name: JDK (Android)
         if: matrix.platform == 'android'
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: 17
       - name: Android SDK e NDK
         if: matrix.platform == 'android'
-        uses: android-actions/setup-android@v4
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
           packages: platform-tools ndk;27.2.12479018
       - name: Percorso dell'NDK
         if: matrix.platform == 'android'
         run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-      # L'APK è firmato con la chiave di debug di ~/.android: senza una chiave fissa ogni
-      # runner ne genera una nuova e Android rifiuta l'aggiornamento sopra l'app installata
-      # (firma diversa). Il secret contiene la debug.keystore in base64.
-      - name: Chiave di firma Android
-        if: matrix.platform == 'android'
-        env:
-          KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
-        run: |
-          if [[ -n $KEYSTORE ]]; then
-            mkdir -p ~/.android
-            base64 -d <<<"$KEYSTORE" > ~/.android/debug.keystore
-          else
-            echo "::error::secret ANDROID_DEBUG_KEYSTORE assente: l'APK non si installerebbe sopra le versioni precedenti («App non installata»)"
-            exit 1
-          fi
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: >-
             ${{ matrix.platform == 'android' && 'aarch64-linux-android,x86_64-linux-android'
             || matrix.platform == 'web' && 'wasm32-unknown-unknown' || '' }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.platform }}
-      - uses: cargo-bins/cargo-binstall@main
+      - uses: cargo-bins/cargo-binstall@7798e8ee46eeeed4ee36147331e6e758adb40222 # v1.31.0
       - name: dioxus-cli ${{ needs.version.outputs.dx }}
-        run: cargo binstall -y --force dioxus-cli@${{ needs.version.outputs.dx }}
+        run: cargo binstall -y --locked --force dioxus-cli@${{ needs.version.outputs.dx }}
 
       - name: Build
+        env:
+          # L'APK si firma nel job `sign-android`: chi compila non vede la chiave.
+          ANDROID_UNSIGNED: 1
         run: |
           bash="bash"
           [[ ${{ matrix.platform }} == mac ]] && bash="$(brew --prefix)/bin/bash"
@@ -175,22 +179,62 @@ jobs:
           ls -la release
           [[ -n "$(ls -A release)" ]] || { echo "::error::nessun pacchetto per ${{ matrix.platform }}"; exit 1; }
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: pkg-${{ matrix.platform }}
+          name: ${{ matrix.platform == 'android' && 'unsigned' || 'pkg' }}-${{ matrix.platform }}
           path: release/*
           if-no-files-found: error
 
-  release:
+  # Firma dell'APK, in un job a parte che non compila niente. La chiave è la debug.keystore di
+  # sempre: con un'altra Android rifiuterebbe l'aggiornamento sopra l'app installata.
+  # L'environment `release` chiede l'approvazione (Settings → Environments).
+  sign-android:
     needs: [version, build]
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-android
+          path: in
+      - name: Firma
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          [[ -n $KEYSTORE ]] || { echo "::error::secret ANDROID_DEBUG_KEYSTORE assente: l'APK non si installerebbe sopra le versioni precedenti («App non installata»)"; exit 1; }
+          umask 077
+          ks="$RUNNER_TEMP/release.keystore"
+          trap 'rm -f "$ks"' EXIT
+          base64 -d <<<"$KEYSTORE" > "$ks"
+          tools="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)"
+          mkdir out
+          for apk in in/*-unsigned.apk; do
+            name="$(basename "${apk%-unsigned.apk}").apk"
+            "$tools/zipalign" -f -P 16 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+            "$tools/apksigner" sign --ks "$ks" --ks-key-alias androiddebugkey \
+              --ks-pass pass:android --key-pass pass:android --out "out/$name" "$RUNNER_TEMP/aligned.apk"
+            "$tools/apksigner" verify --print-certs "out/$name"
+            if "$tools/aapt" dump badging "out/$name" | grep -q application-debuggable; then
+              echo "::error::$name è debuggable"; exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pkg-android
+          path: out/*.apk
+          if-no-files-found: error
+
+  release:
+    needs: [version, build, sign-android]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: pkg-*
           path: release
@@ -226,18 +270,20 @@ jobs:
             echo "Note:"
             echo "- Linux: su Debian e Ubuntu meglio il \`.deb\` (\`sudo apt install ./fax-machine_*.deb\` o doppio clic): installa da solo le dipendenze. L'AppImage usa WebKitGTK e GStreamer di sistema; se mancano, al primo avvio propone di installarle con apt. Distribuzioni supportate: Debian 12+ e Ubuntu 22.04+."
             echo "- Windows: l'installer scarica WebView2 solo se manca (Windows 11 lo ha già)."
-            echo "- Android: APK firmato con la chiave di debug, da installare a mano (non dal Play Store)."
+            echo "- Android: APK da installare a mano (non dal Play Store)."
             echo "- macOS: app non firmata; al primo avvio clic destro → Apri."
             echo "- Web: sito statico da servire con Caddy (vedi \`deploy/\`)."
           } > notes.md
           cat notes.md
 
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           tag_name: v${{ env.VERSION }}
           target_commitish: ${{ github.sha }}
           name: Fax Machine ${{ env.VERSION }}
           body_path: notes.md
           generate_release_notes: true
+          # La pubblica scripts/sign-release.sh dopo la firma.
+          draft: true
           files: release/*
           fail_on_unmatched_files: true
