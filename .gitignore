@@ -8,3 +8,4 @@ deploy/web/*
 !deploy/web/.gitkeep
 TODO.md
 local
+docs
