@@ -1,0 +1,2 @@
+# Chiave usata solo nei test: la privata è stata scartata.
+RWT1rQHAm7CBsopBPzPBAKmfs6vM6c5TPVKDF7Ct2CeOvFurCdjG8YaH

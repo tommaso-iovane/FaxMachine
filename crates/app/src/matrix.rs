@@ -109,6 +109,16 @@ pub struct ChatGif {
     pub title: String,
 }
 
+/// Le GIF si caricano da sole, quindi solo dal CDN di KLIPY: con un altro host chi manda il
+/// messaggio vedrebbe l'IP di chi lo legge. Le altre restano un link nel testo.
+fn is_gif_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str()
+                .is_some_and(|h| h == "klipy.com" || h.ends_with(".klipy.com"))
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MediaKind {
     Image,
@@ -385,6 +395,42 @@ pub enum AppEvent {
 
 // ---------------- client ----------------
 
+/// Stringa casuale di 32 cifre esadecimali (un UUID v4).
+fn random_hex() -> String {
+    matrix_sdk::ruma::TransactionId::new().to_string()
+}
+
+/// Percorso di un allegato nuovo in `folder` (`__chat`, `__posts`): un prefisso casuale di
+/// 16 cifre davanti al nome, così due invii contemporanei non si sovrascrivono e il
+/// percorso non si indovina. Il nome mostrato resta quello originale; il backend toglie il
+/// prefisso dal nome del file scaricato.
+///
+/// Un file grande che non arriva in fondo si riprende solo sullo stesso percorso: finché
+/// l'upload non riesce ([`attachment_done`]), lo stesso file nella stessa stanza lo riusa.
+pub fn attachment_path(room_id: &str, folder: &str, name: &str, bytes: &[u8]) -> String {
+    let new = || format!("{folder}/{}-{name}", &random_hex()[..16]);
+    if bytes.len() <= crate::api::MULTIPART_THRESHOLD {
+        return new();
+    }
+    let key = format!("{room_id}/{folder}/{name}/{}", crate::api::md5_hex(bytes));
+    match PENDING_UPLOADS.lock() {
+        Ok(mut m) => m.entry(key).or_insert_with(new).clone(),
+        Err(_) => new(),
+    }
+}
+
+/// L'allegato è stato caricato: un nuovo invio dello stesso file avrà un percorso nuovo.
+pub fn attachment_done(path: &str) {
+    if let Ok(mut m) = PENDING_UPLOADS.lock() {
+        m.retain(|_, p| p != path);
+    }
+}
+
+/// Percorsi degli allegati grandi non ancora caricati del tutto.
+static PENDING_UPLOADS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
 fn new_store_id() -> String {
     format!("{:x}", js_now_ms())
 }
@@ -408,10 +454,26 @@ fn js_sys_now() -> u64 {
     js_sys::Date::now() as u64
 }
 
-async fn build_client(homeserver: &str, store_id: &str) -> anyhow::Result<Client> {
+async fn build_client(
+    homeserver: &str,
+    store_id: &str,
+    store_key: Option<&str>,
+) -> anyhow::Result<Client> {
     let builder = Client::builder().homeserver_url(homeserver);
     #[cfg(not(target_arch = "wasm32"))]
-    let builder = builder.sqlite_store(persist::data_dir().join("store").join(store_id), None);
+    let builder = {
+        use sha2::{Digest, Sha256};
+        // La chiave è già casuale: basta portarla a 32 byte, senza la derivazione lenta che
+        // serve per le password.
+        let key: Option<[u8; 32]> = store_key.map(|k| Sha256::digest(k.as_bytes()).into());
+        let config =
+            matrix_sdk::SqliteStoreConfig::new(persist::data_dir().join("store").join(store_id))
+                .key(key.as_ref().map(|k| k.as_slice()));
+        builder.sqlite_store_with_config_and_cache_path(config, None::<std::path::PathBuf>)
+    };
+    // Sul web la chiave starebbe nel `localStorage`, accanto ai dati che dovrebbe proteggere.
+    #[cfg(target_arch = "wasm32")]
+    let _ = store_key;
     // Android: CA di sistema lette dai file, senza il verificatore di piattaforma (vedi tls.rs).
     #[cfg(target_os = "android")]
     let builder = builder
@@ -429,7 +491,9 @@ pub async fn login(
     password: &str,
 ) -> anyhow::Result<(Client, SavedSession)> {
     let store_id = new_store_id();
-    let client = build_client(homeserver, &store_id).await?;
+    let store_key =
+        (!cfg!(target_arch = "wasm32")).then(|| format!("{}{}", random_hex(), random_hex()));
+    let client = build_client(homeserver, &store_id, store_key.as_deref()).await?;
     client
         .matrix_auth()
         .login_username(username, password)
@@ -444,6 +508,7 @@ pub async fn login(
         homeserver: homeserver.to_string(),
         api_url: api_url.to_string(),
         store_id,
+        store_key,
         session,
     };
     persist::save(&saved);
@@ -451,7 +516,12 @@ pub async fn login(
 }
 
 pub async fn restore(saved: &SavedSession) -> anyhow::Result<Client> {
-    let client = build_client(&saved.homeserver, &saved.store_id).await?;
+    let client = build_client(
+        &saved.homeserver,
+        &saved.store_id,
+        saved.store_key.as_deref(),
+    )
+    .await?;
     client.restore_session(saved.session.clone()).await.mx()?;
     Ok(client)
 }
@@ -459,6 +529,8 @@ pub async fn restore(saved: &SavedSession) -> anyhow::Result<Client> {
 pub async fn logout(client: &Client) {
     let _ = client.matrix_auth().logout().await;
     persist::clear();
+    // Messaggi e chiavi non restano sul dispositivo di chi è uscito.
+    persist::sweep_stores(None).await;
 }
 
 // ---------------- sync ----------------
@@ -490,7 +562,7 @@ fn parse_event(room_id: &str, raw: &Raw<AnySyncTimelineEvent>) -> Option<Timelin
                 file: serde_json::from_value(content[CHAT_FILE_KEY].clone()).ok(),
                 gif: serde_json::from_value::<ChatGif>(content[CHAT_GIF_KEY].clone())
                     .ok()
-                    .filter(|g| g.url.starts_with("https://")),
+                    .filter(|g| is_gif_url(&g.url)),
                 reply_to,
             }
         }
@@ -1366,6 +1438,34 @@ fn cacheable(room: &Room) -> bool {
     !state.is_encrypted() && !state.is_unknown()
 }
 
+/// La stanza è sicuramente non cifrata: se lo stato non è noto lo si chiede al server, e nel
+/// dubbio la risposta è no.
+pub async fn surely_unencrypted(room: &Room) -> bool {
+    room.latest_encryption_state()
+        .await
+        .is_ok_and(|s| !s.is_encrypted() && !s.is_unknown())
+}
+
+/// Cosa può fare l'utente corrente nella stanza. Il server ricontrolla comunque: qui serve
+/// solo a non mostrare azioni che fallirebbero.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rights {
+    pub power: i64,
+    pub invite: bool,
+}
+
+pub async fn my_rights(room: &Room) -> Rights {
+    let me = room.own_user_id();
+    let Ok(pl) = room.power_levels().await else {
+        return Rights::default();
+    };
+    let power = crate::channels::power_value(pl.for_user(me));
+    Rights {
+        power,
+        invite: power >= shared::MEMBER_POWER && pl.user_can_invite(me),
+    }
+}
+
 /// Salva nello store locale (sqlite o IndexedDB) l'ultima pagina di cronologia, per
 /// mostrarla subito al prossimo avvio anche senza rete.
 pub async fn cache_history(room: &Room, tag: &str, page: &HistoryPage) {
@@ -1907,6 +2007,29 @@ pub async fn delete_device(client: &Client, device_id: &str, password: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percorsi_degli_allegati() {
+        let small = attachment_path("!r", "__chat", "a.png", b"x");
+        assert!(small.starts_with("__chat/") && small.ends_with("-a.png"));
+        assert_eq!(small.len(), "__chat/".len() + 16 + "-a.png".len());
+        assert_ne!(small, attachment_path("!r", "__chat", "a.png", b"x"));
+        // I file grandi riusano il percorso finché l'upload non riesce.
+        let big = vec![0u8; crate::api::MULTIPART_THRESHOLD + 1];
+        let first = attachment_path("!r", "__chat", "v.mp4", &big);
+        assert_eq!(first, attachment_path("!r", "__chat", "v.mp4", &big));
+        assert_ne!(first, attachment_path("!altra", "__chat", "v.mp4", &big));
+        attachment_done(&first);
+        assert_ne!(first, attachment_path("!r", "__chat", "v.mp4", &big));
+    }
+
+    #[test]
+    fn gif_solo_da_klipy() {
+        assert!(is_gif_url("https://static.klipy.com/a.webp"));
+        assert!(!is_gif_url("http://static.klipy.com/a.webp"));
+        assert!(!is_gif_url("https://klipy.com.example.org/a.webp"));
+        assert!(!is_gif_url("https://example.org/?klipy.com"));
+    }
 
     #[test]
     fn avviso_di_chiamata() {

@@ -3,7 +3,13 @@
 //! All'avvio (e poi ogni qualche ora) si legge l'elenco delle release, si prende la versione
 //! più alta (non l'ultima pubblicata: una release con un numero sbagliato non deve
 //! «tornare indietro») e, se è più nuova di quella in esecuzione, si scarica il pacchetto
-//! della piattaforma, se ne controlla lo SHA-256 dichiarato da GitHub e lo si installa:
+//! della piattaforma, lo si controlla e lo si installa.
+//!
+//! Dimensione e SHA-256 attesi vengono da `release.json`, il manifesto allegato alla release
+//! e firmato fuori da GitHub (`scripts/sign-release.sh`): chi controllasse il repository o la
+//! CI non può far installare niente. È firmata anche la versione, così un pacchetto vecchio
+//! non si può ripresentare come nuovo. Senza un manifesto valido non si installa nulla.
+//!
 //!
 //! - **Windows**: l'eseguibile in uso si rinomina in `.old` (Windows lo permette, non la
 //!   sovrascrittura) e l'installer NSIS gira in silenzio (`/S`) nella stessa cartella.
@@ -81,12 +87,12 @@ pub static CHECK: GlobalSignal<Check> = Signal::global(Check::default);
 /// Il banner è stato chiuso (vale fino al prossimo cambio di stato).
 pub static DISMISSED: GlobalSignal<bool> = Signal::global(|| false);
 
-/// Azione rimandata al clic dell'utente.
+/// Azione rimandata al clic dell'utente. I pacchetti portano lo SHA-256 da ricontrollare.
 enum Pending {
     #[cfg(target_os = "linux")]
-    Deb(PathBuf),
+    Deb(PathBuf, String),
     #[cfg(target_os = "windows")]
-    Installer(PathBuf),
+    Installer(PathBuf, String),
     #[cfg(target_os = "android")]
     OpenUrl(String),
 }
@@ -193,10 +199,93 @@ struct Release {
 struct Asset {
     name: String,
     browser_download_url: String,
+}
+
+/// Manifesto firmato della release e sua firma minisign.
+const MANIFEST: &str = "release.json";
+const SIGNATURE: &str = "release.json.minisig";
+/// Chiavi pubbliche accettate (attiva e di riserva), una per riga.
+const KEYS: &str = include_str!("../release-keys.txt");
+/// Il manifesto e la firma sono piccoli: oltre questa misura non si leggono.
+const MAX_MANIFEST: usize = 256 * 1024;
+
+#[derive(Deserialize, Debug)]
+struct Manifest {
+    version: String,
+    files: Vec<Package>,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+struct Package {
+    name: String,
     size: u64,
-    /// `sha256:<hex>` (GitHub lo calcola per gli allegati caricati dal 2025).
-    #[serde(default)]
-    digest: Option<String>,
+    /// SHA-256 esadecimale.
+    sha256: String,
+}
+
+/// Controlla la firma del manifesto con le chiavi date e che sia quello di `version`.
+fn verify_manifest(
+    keys: &str,
+    manifest: &[u8],
+    signature: &str,
+    version: &str,
+) -> anyhow::Result<Manifest> {
+    let keys: Vec<_> = keys
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| minisign_verify::PublicKey::from_base64(l).ok())
+        .collect();
+    if keys.is_empty() {
+        bail!("questa versione dell'app non contiene le chiavi per verificare gli aggiornamenti");
+    }
+    let sig = minisign_verify::Signature::decode(signature)
+        .map_err(|e| anyhow!("firma della release illeggibile: {e}"))?;
+    if !keys.iter().any(|k| k.verify(manifest, &sig, false).is_ok()) {
+        bail!("la firma della release {version} non è valida: aggiornamento rifiutato");
+    }
+    let m: Manifest = serde_json::from_slice(manifest).context("manifesto della release")?;
+    if m.version != version {
+        bail!(
+            "il manifesto firmato è della versione {}, non della {version}: aggiornamento rifiutato",
+            m.version
+        );
+    }
+    Ok(m)
+}
+
+/// Scarica e verifica il manifesto della release `version`.
+async fn manifest(assets: &[Asset], version: &str) -> anyhow::Result<Manifest> {
+    let find = |name: &str| {
+        assets
+            .iter()
+            .find(|a| a.name == name)
+            .with_context(|| format!("la versione {version} non è firmata (manca {name})"))
+    };
+    let (json, sig) = (find(MANIFEST)?, find(SIGNATURE)?);
+    let json = fetch_small(&json.browser_download_url).await?;
+    let sig = fetch_small(&sig.browser_download_url).await?;
+    let sig = String::from_utf8(sig).context("firma della release")?;
+    verify_manifest(KEYS, &json, &sig, version)
+}
+
+async fn fetch_small(url: &str) -> anyhow::Result<Vec<u8>> {
+    use futures::StreamExt;
+    let mut body = crate::api::http_client()
+        .get(url)
+        .header("User-Agent", "fax-machine-updater")
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = body.next().await {
+        out.extend_from_slice(&chunk?);
+        if out.len() > MAX_MANIFEST {
+            bail!("manifesto della release troppo grande");
+        }
+    }
+    Ok(out)
 }
 
 /// `1.2.3` (anche con la `v` davanti) → `[1, 2, 3]`. Niente pre-release.
@@ -267,8 +356,14 @@ async fn check() -> anyhow::Result<Outcome> {
     let Some(asset) = assets.iter().find(|a| target.wants(&a.name)).cloned() else {
         bail!("la versione {version} non ha un pacchetto per questa piattaforma");
     };
+    let pkg = manifest(&assets, &version)
+        .await?
+        .files
+        .into_iter()
+        .find(|p| p.name == asset.name)
+        .with_context(|| format!("{} non è nel manifesto firmato", asset.name))?;
     tracing::info!("aggiornamento {CURRENT} → {version}: {}", asset.name);
-    if let Err(e) = target.install(&version, &asset).await {
+    if let Err(e) = target.install(&version, &asset, &pkg).await {
         set_status(Status::Failed {
             version,
             error: format!("{e:#}"),
@@ -280,9 +375,37 @@ async fn check() -> anyhow::Result<Outcome> {
 
 // ---------------------------------------------------------------- download
 
-/// Scarica `asset` in `dest`, controllando dimensione e SHA-256.
+/// SHA-256 di un file, in esadecimale minuscolo.
 #[cfg_attr(target_os = "android", allow(dead_code))]
-async fn download(asset: &Asset, dest: &Path) -> anyhow::Result<()> {
+fn sha256_file(path: &Path) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Il file è ancora quello del manifesto: si ricontrolla subito prima di installarlo, perché
+/// tra il download e il clic dell'utente possono passare ore.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn recheck(path: &Path, sha256: &str) -> anyhow::Result<()> {
+    if !sha256_file(path)?.eq_ignore_ascii_case(sha256) {
+        bail!("il pacchetto scaricato è cambiato: aggiornamento rifiutato");
+    }
+    Ok(())
+}
+
+/// Scarica `asset` in `dest`, controllando dimensione e SHA-256 del manifesto firmato.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+async fn download(asset: &Asset, pkg: &Package, dest: &Path) -> anyhow::Result<()> {
     use futures::StreamExt;
     use sha2::{Digest, Sha256};
     use std::io::Write;
@@ -304,22 +427,19 @@ async fn download(asset: &Asset, dest: &Path) -> anyhow::Result<()> {
         hash.update(&chunk);
         len += chunk.len() as u64;
         file.write_all(&chunk)?;
+        if len > pkg.size {
+            break; // più grande del dichiarato: inutile scaricare il resto
+        }
     }
     file.sync_all()?;
     drop(file);
     let check = || -> anyhow::Result<()> {
-        if len != asset.size {
-            bail!("scaricati {len} byte invece di {}", asset.size);
+        if len != pkg.size {
+            bail!("dimensione del pacchetto diversa da quella firmata");
         }
-        if let Some(want) = asset
-            .digest
-            .as_deref()
-            .and_then(|d| d.strip_prefix("sha256:"))
-        {
-            let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            if !got.eq_ignore_ascii_case(want) {
-                bail!("SHA-256 diverso da quello della release");
-            }
+        let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if !got.eq_ignore_ascii_case(&pkg.sha256) {
+            bail!("SHA-256 diverso da quello firmato");
         }
         Ok(())
     };
@@ -331,12 +451,32 @@ async fn download(asset: &Asset, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Cartella per i download (`temp/fax-machine-update`).
-#[cfg_attr(target_os = "android", allow(dead_code))]
+/// Cartella per i download, dentro la cache dell'utente. Non la cartella temporanea: su
+/// Linux è condivisa, e un altro utente potrebbe crearla prima e sostituire il pacchetto che
+/// poi si installa come root.
+#[cfg(not(target_os = "android"))]
 fn download_dir() -> anyhow::Result<PathBuf> {
-    let dir = std::env::temp_dir().join("fax-machine-update");
-    std::fs::create_dir_all(&dir)?;
+    let dir = directories::ProjectDirs::from("it", "faxmachine", "fax-machine")
+        .context("cartella della cache dell'utente")?
+        .cache_dir()
+        .join("update");
+    private_dir(&dir)?;
     Ok(dir)
+}
+
+/// Crea `dir` accessibile solo all'utente (0700), e rifiuta un link messo al suo posto.
+#[cfg(not(target_os = "android"))]
+fn private_dir(dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        bail!("{} non è una cartella", dir.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Esegue `f` in un thread a parte (installer e comandi bloccano per secondi).
@@ -435,7 +575,8 @@ impl Target {
         }
     }
 
-    async fn install(&self, version: &str, asset: &Asset) -> anyhow::Result<()> {
+    #[cfg_attr(target_os = "android", allow(unused_variables))]
+    async fn install(&self, version: &str, asset: &Asset, pkg: &Package) -> anyhow::Result<()> {
         let version = version.to_string();
         match self {
             #[cfg(target_os = "windows")]
@@ -444,13 +585,13 @@ impl Target {
                     version: version.clone(),
                 });
                 let setup = download_dir()?.join(&asset.name);
-                download(asset, &setup).await?;
+                download(asset, pkg, &setup).await?;
                 let dir = exe
                     .parent()
                     .context("cartella dell'eseguibile")?
                     .to_path_buf();
                 if !writable(&dir) {
-                    *PENDING.lock().unwrap() = Some(Pending::Installer(setup));
+                    *PENDING.lock().unwrap() = Some(Pending::Installer(setup, pkg.sha256.clone()));
                     set_status(Status::Available { version });
                     return Ok(());
                 }
@@ -468,7 +609,7 @@ impl Target {
                     version: version.clone(),
                 });
                 let tmp = dir.join(format!(".{}.update", asset.name));
-                download(asset, &tmp).await?;
+                download(asset, pkg, &tmp).await?;
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
                 std::fs::rename(&tmp, path)?;
@@ -477,8 +618,8 @@ impl Target {
             #[cfg(target_os = "linux")]
             Target::Deb => {
                 let deb = download_dir()?.join(&asset.name);
-                download(asset, &deb).await?;
-                *PENDING.lock().unwrap() = Some(Pending::Deb(deb));
+                download(asset, pkg, &deb).await?;
+                *PENDING.lock().unwrap() = Some(Pending::Deb(deb, pkg.sha256.clone()));
                 set_status(Status::Available { version });
             }
             #[cfg(target_os = "macos")]
@@ -487,7 +628,7 @@ impl Target {
                     version: version.clone(),
                 });
                 let zip = download_dir()?.join(&asset.name);
-                download(asset, &zip).await?;
+                download(asset, pkg, &zip).await?;
                 let bundle = bundle.clone();
                 blocking(move || mac_stage(&bundle, &zip)).await??;
                 set_status(Status::Installed { version });
@@ -594,11 +735,12 @@ pub async fn install_pending() {
     };
     match p {
         #[cfg(target_os = "linux")]
-        Pending::Deb(deb) => {
+        Pending::Deb(deb, sha256) => {
             set_status(Status::Installing {
                 version: version.clone(),
             });
             let res = blocking(move || {
+                recheck(&deb, &sha256).map_err(std::io::Error::other)?;
                 std::process::Command::new("pkexec")
                     .args(["apt-get", "install", "-y", "--allow-downgrades"])
                     .arg(&deb)
@@ -610,7 +752,7 @@ pub async fn install_pending() {
                 other => {
                     let error = match other {
                         Ok(Ok(s)) => format!("apt-get è uscito con {s}"),
-                        Ok(Err(e)) => format!("pkexec: {e}"),
+                        Ok(Err(e)) => e.to_string(),
                         Err(e) => e.to_string(),
                     };
                     set_status(Status::Failed { version, error });
@@ -618,10 +760,12 @@ pub async fn install_pending() {
             }
         }
         #[cfg(target_os = "windows")]
-        Pending::Installer(setup) => {
+        Pending::Installer(setup, sha256) => {
             // Installazione per tutto il sistema: installer normale (chiede i permessi),
             // e l'app si chiude per non tenere bloccati i file.
-            match std::process::Command::new(&setup).spawn() {
+            let run = recheck(&setup, &sha256)
+                .and_then(|()| Ok(std::process::Command::new(&setup).spawn()?));
+            match run {
                 Ok(_) => quit(),
                 Err(e) => set_status(Status::Failed {
                     version,
@@ -746,6 +890,75 @@ pub fn Banner() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_KEYS: &str = include_str!("../testdata/release-keys.txt");
+    const TEST_MANIFEST: &[u8] = include_bytes!("../testdata/release.json");
+    const TEST_SIG: &str = include_str!("../testdata/release.json.minisig");
+    const OTHER_SIG: &str = include_str!("../testdata/release-other-key.minisig");
+
+    /// Una chiave scritta male verrebbe ignorata in silenzio, e l'app non si aggiornerebbe più.
+    #[test]
+    fn chiavi_di_release_leggibili() {
+        let keys: Vec<_> = KEYS
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        assert_eq!(keys.len(), 2, "attiva e di riserva");
+        assert_ne!(keys[0], keys[1]);
+        for k in keys {
+            assert!(minisign_verify::PublicKey::from_base64(k).is_ok(), "{k}");
+        }
+    }
+
+    #[test]
+    fn manifesto_valido() {
+        let m = verify_manifest(TEST_KEYS, TEST_MANIFEST, TEST_SIG, "9.9.9").unwrap();
+        assert_eq!(m.files[0].name, "fax-machine_9.9.9_amd64.deb");
+        // Vale anche se la chiave giusta è la seconda (quella di riserva).
+        let two = format!(
+            "{}\n{TEST_KEYS}",
+            "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+        );
+        assert!(verify_manifest(&two, TEST_MANIFEST, TEST_SIG, "9.9.9").is_ok());
+    }
+
+    #[test]
+    fn manifesto_rifiutato() {
+        let err = |keys: &str, m: &[u8], sig: &str, v: &str| {
+            verify_manifest(keys, m, sig, v).unwrap_err().to_string()
+        };
+        assert!(err(TEST_KEYS, TEST_MANIFEST, OTHER_SIG, "9.9.9").contains("non è valida"));
+        let mut altered = TEST_MANIFEST.to_vec();
+        let i = altered.iter().position(|b| *b == b'9').unwrap();
+        altered[i] = b'8';
+        assert!(err(TEST_KEYS, &altered, TEST_SIG, "9.9.9").contains("non è valida"));
+        // Manifesto autentico ma di un'altra versione: un pacchetto vecchio riproposto.
+        assert!(err(TEST_KEYS, TEST_MANIFEST, TEST_SIG, "10.0.0").contains("9.9.9"));
+        assert!(err("# nessuna chiave", TEST_MANIFEST, TEST_SIG, "9.9.9").contains("chiavi"));
+        assert!(err(TEST_KEYS, TEST_MANIFEST, "", "9.9.9").contains("illeggibile"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pacchetto_ricontrollato_e_cartella_privata() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fax-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let want = verify_manifest(TEST_KEYS, TEST_MANIFEST, TEST_SIG, "9.9.9").unwrap();
+        let f = dir.join("p.deb");
+        std::fs::write(&f, "pacchetto di prova\n").unwrap();
+        assert!(recheck(&f, &want.files[0].sha256).is_ok());
+        std::fs::write(&f, "pacchetto scambiato").unwrap();
+        assert!(recheck(&f, &want.files[0].sha256).is_err());
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("/tmp", &link).unwrap();
+        assert!(private_dir(&link).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn confronto_versioni() {

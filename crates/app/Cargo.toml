@@ -42,6 +42,8 @@ reqwest = { workspace = true, features = ["stream"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Aggiornamento automatico (`update.rs`): SHA-256 dei pacchetti scaricati dalle release.
 sha2 = "0.11"
+# Firma del manifesto delle release (`update.rs`).
+minisign-verify = "0.3"
 # Provider crittografico di rustls installato in `main`: col desktop LiveKit accende anche
 # `ring`, e con due provider rustls non sa quale usare e va in panic alla prima connessione TLS.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }

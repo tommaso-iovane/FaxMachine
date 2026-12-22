@@ -11,7 +11,7 @@ use crate::{
     store::Store,
     ui::{
         EmptyState,
-        chat::{Attachment, unique_name},
+        chat::Attachment,
         files::human_size,
         format_day, format_ts,
         icons::{Avatar, Icon},
@@ -336,19 +336,10 @@ fn PostComposer(room_id: String, on_close: EventHandler<()>) -> Element {
         // `spawn_forever`: la pubblicazione non deve interrompersi se il composer si smonta.
         dioxus::core::spawn_forever(async move {
             let api = store.api();
-            let folder = format!("{POSTS_FOLDER}/");
-            let mut taken: Vec<String> = if pending.is_empty() {
-                Vec::new()
-            } else {
-                api.list_files(&rid, &folder)
-                    .await
-                    .map(|l| l.entries.into_iter().map(|e| e.name).collect())
-                    .unwrap_or_default()
-            };
             let mut uploaded = Vec::new();
             for (i, f) in pending.into_iter().enumerate() {
-                let name = unique_name(&f.name, &taken);
-                let path = format!("{folder}{name}");
+                let name = f.name.clone();
+                let path = matrix::attachment_path(&rid, POSTS_FOLDER, &name, &f.bytes);
                 let mut cf =
                     ChatFile::new(path.clone(), name.clone(), f.content_type.clone(), &f.bytes);
                 if store
@@ -361,8 +352,8 @@ fn PostComposer(room_id: String, on_close: EventHandler<()>) -> Element {
                     busy.set(None);
                     return;
                 }
+                matrix::attachment_done(&path);
                 crate::thumb::attach(&api, &rid, &mut cf, &f.bytes).await;
-                taken.push(name.clone());
                 uploaded.push(cf);
                 busy.set(Some((i + 1, busy().map_or(0, |b| b.1))));
             }

@@ -46,7 +46,9 @@
   }
 
   // ---------- utilità ----------
-  function mxid(p) { return (p.name || p.identity || "").split("|")[0]; }
+  // L'utente si ricava dall'identità, firmata dal backend nel token. Il nome no: chi ha
+  // `canUpdateOwnMetadata` (serve per la mano alzata) può cambiarselo e fingersi un altro.
+  function mxid(p) { return ((p && p.identity) || "").split("|")[0]; }
   function shortName(id) { return id.replace(/^@/, "").split(":")[0]; }
   // Stessa tinta e iniziali degli avatar Rust (ui/icons.rs).
   function hue(s) {
@@ -853,9 +855,10 @@
     const E = LK.RoomEvent;
     const guard = (fn) => (...a) => { if (room === r) fn(...a); };
     r.on(E.TrackSubscribed, guard((t, _pub, p) => { attachAudio(t, p); changed(); }))
-      .on(E.DataReceived, guard((payload, _p, _kind, topic) => {
-        if (topic !== SB_TOPIC) return;
-        try { playSound(JSON.parse(new TextDecoder().decode(payload))); } catch (_) {}
+      .on(E.DataReceived, guard((payload, p, _kind, topic) => {
+        if (topic !== SB_TOPIC || !p) return;
+        // Il mittente è quello dell'evento, non quello scritto nel messaggio.
+        try { playSound({ ...JSON.parse(new TextDecoder().decode(payload)), from: mxid(p) }); } catch (_) {}
       }))
       .on(E.TrackUnsubscribed, guard((t) => { t.detach().forEach((e) => { dropBoost(e); e.remove(); }); changed(); }))
       .on(E.ParticipantConnected, guard(changed))

@@ -682,9 +682,15 @@ impl Actor {
                 }
                 c.quality = Some(quality);
             }
-            RoomEvent::DataReceived { payload, topic, .. } => {
+            RoomEvent::DataReceived {
+                payload,
+                topic,
+                participant,
+                ..
+            } => {
                 if topic.as_deref() == Some(SOUNDBOARD_TOPIC)
-                    && let Ok(json) = String::from_utf8(payload.to_vec())
+                    && let Some(p) = participant
+                    && let Some(json) = sound_from(&payload, &mxid(p.identity().as_str()))
                 {
                     let _ = sounds_tx().send(json);
                 }
@@ -704,9 +710,17 @@ fn apply_user_mute(identity: &str, track: &RemoteAudioTrack) {
     track.rtc_track().set_enabled(!muted);
 }
 
-fn mxid(name: &str, identity: &str) -> String {
-    let n = if name.is_empty() { identity } else { name };
-    n.split('|').next().unwrap_or(n).to_string()
+/// Utente di un partecipante, dall'identità `mxid|nanos` firmata dal backend nel token. Il
+/// nome non va usato: chi è in chiamata può cambiarselo e fingersi un altro.
+fn mxid(identity: &str) -> String {
+    identity.split('|').next().unwrap_or(identity).to_string()
+}
+
+/// Messaggio della soundboard col mittente dell'evento al posto di quello dichiarato.
+fn sound_from(payload: &[u8], user: &str) -> Option<String> {
+    let mut msg: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    msg.as_object_mut()?.insert("from".into(), user.into());
+    Some(msg.to_string())
 }
 
 fn short(mxid: &str) -> String {
@@ -736,7 +750,7 @@ impl Call {
         let hub = video::hub();
         let lp = self.room.local_participant();
         let lid = lp.identity().to_string();
-        let user = mxid(&lp.name(), &lid);
+        let user = mxid(&lid);
         let mic = self.mic.as_ref().is_some_and(|(t, _)| !t.is_muted());
         let me = Participant {
             id: lid.clone(),
@@ -758,7 +772,7 @@ impl Call {
         let mut participants = vec![me.clone()];
         for p in remote {
             let id = p.identity().to_string();
-            let user = mxid(&p.name(), &id);
+            let user = mxid(&id);
             let (mut mic, mut cam, mut screen) = (false, false, false);
             for publication in p.track_publications().values() {
                 let on = !publication.is_muted();

@@ -294,22 +294,16 @@ async fn upload_all(
         return;
     }
     let api = store.api();
-    let folder = format!("{CHAT_FOLDER}/");
-    let mut taken: Vec<String> = api
-        .list_files(&room_id, &folder)
-        .await
-        .map(|l| l.entries.into_iter().map(|e| e.name).collect())
-        .unwrap_or_default();
     let Some(room) = store.report(matrix::room(&store.client(), &room_id)) else {
         return;
     };
     for file in files {
         uploading += 1;
-        let name = unique_name(&file.name(), &taken);
+        let name = file.name();
         let ct = file.content_type();
         match file.bytes().await {
             Ok(bytes) => {
-                let path = format!("{folder}{name}");
+                let path = matrix::attachment_path(&room_id, CHAT_FOLDER, &name, &bytes);
                 let mut cf = ChatFile::new(path.clone(), name.clone(), ct.clone(), &bytes);
                 let big = bytes.len() > crate::api::MULTIPART_THRESHOLD;
                 let on_progress = move |sent: u64, total: u64| {
@@ -327,7 +321,7 @@ async fn upload_all(
                 percent.set(None);
                 match res {
                     Ok(_) => {
-                        taken.push(name.clone());
+                        matrix::attachment_done(&path);
                         crate::thumb::attach(&api, &room_id, &mut cf, &bytes).await;
                         store.report(matrix::send_file(&room, &cf).await);
                     }
@@ -466,6 +460,19 @@ fn MessageList(
             ));
         }
     });
+    // Le anteprime le scarica il backend, che così vedrebbe i link: solo nelle stanze
+    // sicuramente non cifrate (finché non si sa, niente anteprime).
+    let enc_rid = room_id.clone();
+    let previews = use_resource(use_reactive!(|enc_rid| async move {
+        let Some(client) = store.client.peek().clone() else {
+            return false;
+        };
+        match matrix::room(&client, &enc_rid) {
+            Ok(room) => matrix::surely_unencrypted(&room).await,
+            Err(_) => false,
+        }
+    }));
+    let previews = previews.read().unwrap_or(false);
     let loaded = store.is_loaded(&room_id, History::Chat);
     let has_older = store.has_older(&room_id, History::Chat);
     let paginating = store
@@ -540,6 +547,7 @@ fn MessageList(
                     day,
                     quoted,
                     me: me.clone(),
+                    previews,
                     popover,
                     reply,
                 }
@@ -579,6 +587,8 @@ fn MessageRow(
     quoted: Option<TimelineItem>,
     reactions: Option<Vec<ReactionGroup>>,
     me: String,
+    /// Anteprime dei link ammesse (stanza non cifrata).
+    previews: bool,
     popover: Signal<Popover>,
     reply: Signal<Option<TimelineItem>>,
 ) -> Element {
@@ -694,7 +704,7 @@ fn MessageRow(
                                 title: "{format_ts(m.ts)}",
                                 div { class: "md", dangerous_inner_html: md.unwrap_or_default() }
                             }
-                            if let Some(url) = first_link(body) {
+                            if let Some(url) = first_link(body).filter(|_| previews) {
                                 LinkPreviewCard { url }
                             }
                         }

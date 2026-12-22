@@ -158,8 +158,15 @@ fn App() -> Element {
     });
     // Al primo avvio prova a ripristinare la sessione salvata.
     use_hook(move || {
-        if let Some(saved) = persist::load() {
+        let saved = persist::load();
+        let keep = saved.as_ref().map(|s| s.store_id.clone());
+        // Archivi di sessioni chiuse che all'uscita erano ancora aperti.
+        let sweep = async move { persist::sweep_stores(keep.as_deref()).await };
+        if saved.is_none() {
+            spawn(sweep);
+        } else if let Some(saved) = saved {
             spawn(async move {
+                sweep.await;
                 match matrix::restore(&saved).await {
                     Ok(client) => store.start(client, &saved.api_url).await,
                     Err(e) => {

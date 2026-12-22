@@ -193,7 +193,7 @@ pub fn Members(room_id: String) -> Element {
                                                 async move {
                                                     // Prima i canali: dalla stanza poi non si rientrerebbe più.
                                                     for room in rooms.iter().skip(1) {
-                                                        let _ = matrix::kick(room, &uid).await;
+                                                        store.report(matrix::kick(room, &uid).await);
                                                     }
                                                     if let Some(room) = rooms.first() {
                                                         store.report(matrix::kick(room, &uid).await);

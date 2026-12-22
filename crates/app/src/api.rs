@@ -43,7 +43,7 @@ const PART_SIZE: usize = 8 << 20;
 const PART_URL_BATCH: usize = 4;
 
 /// MD5 esadecimale: l'ETag che S3 dà a una parte di un upload multipart.
-fn md5_hex(data: &[u8]) -> String {
+pub(crate) fn md5_hex(data: &[u8]) -> String {
     use md5::Digest;
     md5::Md5::digest(data)
         .iter()

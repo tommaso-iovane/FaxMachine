@@ -81,6 +81,7 @@ pub fn InviteLinkCard(room_id: String) -> Element {
     let mut ttl = use_signal(|| INVITE_TTLS[0]);
     let mut link = use_signal(|| None::<(String, InviteLink)>);
     let mut busy = use_signal(|| false);
+    let rights = crate::ui::use_rights(room_id.clone());
     let create = move |_| {
         let rid = room_id.clone();
         busy.set(true);
@@ -96,11 +97,14 @@ pub fn InviteLinkCard(room_id: String) -> Element {
         let ms = l.expires_at * 1000;
         format!("{} alle {}", format_day(ms).to_lowercase(), format_ts(ms))
     });
+    if !rights.invite {
+        return rsx! {};
+    }
     rsx! {
         div { class: "card invite-card",
             div { class: "card-head",
                 h3 { Icon { name: "link" } " Link d'invito" }
-                p { class: "muted", "Chi ha un account e apre il link entra nella stanza. Il link smette di valere alla scadenza o se esci dalla stanza." }
+                p { class: "muted", "Chi ha un account e apre il link entra nella stanza. Il link smette di valere alla scadenza, se esci dalla stanza o se non puoi più invitare." }
             }
             div { class: "invite-row",
                 label { class: "sr-only", r#for: "invite-ttl", "Scadenza" }

@@ -1,0 +1,6 @@
+# Chiavi pubbliche minisign che firmano le release (una per riga, solo la stringa «RW…»).
+# La prima è quella attiva, la seconda di riserva: serve a ruotare le chiavi senza lasciare
+# indietro chi ha già l'app. Le chiavi private stanno fuori da GitHub, in due posti diversi.
+# Come crearle e usarle: scripts/sign-release.sh --help
+RWTuIHYekX1CyRIORRdWo+S3ILl1hSwhmRb4Ks8QMEhKEbgHw9IJLBYj
+RWT/8ScxcPaiu0/kCU4AAwqbrc1FHrSAozcgz6jiPmOIyL/H4e+ZCIst

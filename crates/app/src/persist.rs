@@ -8,6 +8,10 @@ pub struct SavedSession {
     pub api_url: String,
     /// Identificativo dello store locale (sqlite dir / database IndexedDB).
     pub store_id: String,
+    /// Chiave dell'archivio locale cifrato (solo app native). Manca nelle sessioni nate
+    /// prima della cifratura: il loro archivio resta in chiaro fino al prossimo accesso.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_key: Option<String>,
     pub session: MatrixSession,
 }
 
@@ -53,7 +57,72 @@ mod imp {
     pub fn write(name: &str, s: &str) {
         let dir = data_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(format!("{name}.json")), s);
+        if let Err(e) = write_private(&dir.join(format!("{name}.json")), s) {
+            tracing::warn!("{name}.json non salvato: {e}");
+        }
+    }
+
+    /// Scrive un file leggibile solo dall'utente: `session.json` contiene il token di
+    /// accesso. I permessi si impostano prima di scrivere, anche su un file che c'era già.
+    fn write_private(path: &std::path::Path, s: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(path)?;
+        restrict(path)?;
+        f.set_len(0)?;
+        f.write_all(s.as_bytes())
+    }
+
+    /// Toglie agli altri utenti i permessi su un file.
+    pub fn restrict(path: &std::path::Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+        Ok(())
+    }
+
+    /// Cancella gli archivi Matrix locali tranne `keep`.
+    pub async fn sweep_stores(keep: Option<&str>) {
+        let Ok(dirs) = std::fs::read_dir(data_dir().join("store")) else {
+            return;
+        };
+        for d in dirs.flatten() {
+            if keep.is_some_and(|k| d.file_name() == k) {
+                continue;
+            }
+            // Su Windows i file ancora aperti non si cancellano: ci pensa il prossimo avvio.
+            if let Err(e) = std::fs::remove_dir_all(d.path()) {
+                tracing::warn!("archivio locale non cancellato: {e}");
+            }
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        #[test]
+        fn file_privati() {
+            use std::os::unix::fs::PermissionsExt;
+            let p = std::env::temp_dir().join(format!("fax-persist-{}.json", std::process::id()));
+            std::fs::write(&p, "contenuto vecchio più lungo").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            super::write_private(&p, "nuovo").unwrap();
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                (mode, std::fs::read_to_string(&p).unwrap().as_str()),
+                (0o600, "nuovo")
+            );
+            std::fs::remove_file(&p).unwrap();
+        }
     }
 
     pub fn clear(name: &str) {
@@ -86,12 +155,34 @@ mod imp {
             let _ = st.remove_item(&key(name));
         }
     }
+
+    /// Cancella i database IndexedDB di Matrix tranne quelli di `keep`. Se uno è ancora
+    /// aperto, il browser lo elimina appena si chiude.
+    pub async fn sweep_stores(keep: Option<&str>) {
+        let keep = serde_json::to_string(&keep.map(|k| format!("fax-machine-{k}")));
+        let _ = dioxus::document::eval(&format!(
+            r#"const keep = {};
+try {{
+  for (const d of (await indexedDB.databases?.()) || [])
+    if (d.name && d.name.startsWith("fax-machine-") && !(keep && d.name.startsWith(keep)))
+      indexedDB.deleteDatabase(d.name);
+}} catch (_) {{}}
+return true;"#,
+            keep.unwrap_or_else(|_| "null".into())
+        ))
+        .await;
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use imp::data_dir;
 
+pub use imp::sweep_stores;
+
 pub fn load() -> Option<SavedSession> {
+    // Sessioni salvate dalle versioni che non limitavano i permessi del file.
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = imp::restrict(&data_dir().join("session.json"));
     serde_json::from_str(&imp::read("session")?).ok()
 }
 

@@ -3,10 +3,10 @@ use dioxus::{html::HasFileData, prelude::*};
 
 use std::collections::HashSet;
 
-use shared::FileEntry;
+use shared::{FileEntry, MEMBER_POWER, MODERATOR_POWER};
 
 use crate::{
-    matrix::{self, CHAT_FOLDER},
+    matrix::{self, CHAT_FOLDER, POSTS_FOLDER},
     store::Store,
     thumb::THUMBS_DIR,
     ui::{EmptyState, icons::Icon},
@@ -174,10 +174,31 @@ fn file_kind(name: &str) -> (&'static str, String) {
     (class, label)
 }
 
-/// La cartella dei file della chat e il suo contenuto non si rinominano: i messaggi
-/// puntano ai percorsi (il server lo rifiuta comunque).
-fn renamable(path: &str) -> bool {
-    !(path == format!("{CHAT_FOLDER}/") || path.starts_with(&format!("{CHAT_FOLDER}/")))
+/// `path` è la cartella `folder` o sta al suo interno.
+fn inside(path: &str, folder: &str) -> bool {
+    path.trim_end_matches('/') == folder || path.starts_with(&format!("{folder}/"))
+}
+
+/// Gli allegati di chat e bacheca non si rinominano: i messaggi e i post puntano ai percorsi
+/// (il server lo rifiuta comunque). Gli ospiti non rinominano niente.
+fn renamable(path: &str, power: i64) -> bool {
+    power >= MEMBER_POWER && !inside(path, CHAT_FOLDER) && !inside(path, POSTS_FOLDER)
+}
+
+/// Eliminano i membri; gli allegati di chat e bacheca solo i moderatori.
+fn deletable(path: &str, power: i64) -> bool {
+    let attachments = inside(path, CHAT_FOLDER) || inside(path, POSTS_FOLDER);
+    power
+        >= if attachments {
+            MODERATOR_POWER
+        } else {
+            MEMBER_POWER
+        }
+}
+
+/// Gli ospiti caricano file solo nella chat.
+fn can_upload(prefix: &str, power: i64) -> bool {
+    power >= MEMBER_POWER || inside(prefix, CHAT_FOLDER)
 }
 
 /// Percorso nuovo di `entry` col nome `name` (nella stessa cartella).
@@ -270,6 +291,7 @@ pub fn Files(room_id: String) -> Element {
     let mut dragging = use_signal(|| false);
 
     let mut preview = use_signal(|| None::<FileEntry>);
+    let power = crate::ui::use_rights(room_id.clone()).power;
 
     let rid = room_id.clone();
     let mut listing = use_resource(move || {
@@ -317,6 +339,10 @@ pub fn Files(room_id: String) -> Element {
         dragging.set(false);
         let (rid, files, p) = (drop_rid.clone(), evt.files(), prefix.peek().clone());
         if files.is_empty() {
+            return;
+        }
+        if !can_upload(&p, power) {
+            store.set_error("Gli ospiti possono caricare file solo nella chat.".to_string());
             return;
         }
         spawn(async move {
@@ -409,6 +435,7 @@ pub fn Files(room_id: String) -> Element {
                 FileContextMenu {
                     room_id: menu_rid.clone(),
                     menu: m,
+                    power,
                     on_close: move |_| menu.set(None),
                     on_open: move |f: FileEntry| {
                         if f.is_dir { prefix.set(f.path.clone()) } else { preview.set(Some(f)) }
@@ -440,10 +467,12 @@ pub fn Files(room_id: String) -> Element {
                     }
                 }
                 div { class: "row",
-                    button { class: "btn", onclick: move |_| show_new_folder.toggle(),
-                        Icon { name: "folder-plus" } span { class: "hide-sm", "Nuova cartella" }
+                    if power >= MEMBER_POWER {
+                        button { class: "btn", onclick: move |_| show_new_folder.toggle(),
+                            Icon { name: "folder-plus" } span { class: "hide-sm", "Nuova cartella" }
+                        }
                     }
-                    label { class: "btn primary",
+                    if can_upload(&prefix(), power) { label { class: "btn primary",
                         if uploading() > 0 {
                             Icon { name: "loader", class: "spin" } "Caricamento ({uploading})"
                             if let Some(p) = percent() { " · {p}%" }
@@ -454,7 +483,7 @@ pub fn Files(room_id: String) -> Element {
                             Icon { name: "upload" } "Carica"
                         }
                         input { r#type: "file", multiple: true, class: "sr-only", onchange: on_upload }
-                    }
+                    } }
                 }
             }
             if show_new_folder() {
@@ -545,7 +574,7 @@ pub fn Files(room_id: String) -> Element {
                                                     }
                                                 }
                                             } else if renaming().as_ref().is_none_or(|(p, _)| *p != f.path) {
-                                                if renamable(&f.path) {
+                                                if renamable(&f.path, power) {
                                                     button { class: "icon-btn ghost sm", title: "Rinomina",
                                                         onclick: {
                                                             let f = f.clone();
@@ -554,9 +583,11 @@ pub fn Files(room_id: String) -> Element {
                                                         Icon { name: "pencil" }
                                                     }
                                                 }
-                                                button { class: "icon-btn ghost sm danger-hover", title: "Elimina",
-                                                    onclick: { let p = f.path.clone(); move |_| confirm_delete.set(Some(p.clone())) },
-                                                    Icon { name: "trash" }
+                                                if deletable(&f.path, power) {
+                                                    button { class: "icon-btn ghost sm danger-hover", title: "Elimina",
+                                                        onclick: { let p = f.path.clone(); move |_| confirm_delete.set(Some(p.clone())) },
+                                                        Icon { name: "trash" }
+                                                    }
                                                 }
                                             }
                                         }
@@ -630,6 +661,8 @@ fn RenameField(
 fn FileContextMenu(
     room_id: String,
     menu: FileMenu,
+    /// Livello di potere dell'utente nella stanza.
+    power: i64,
     on_close: EventHandler<()>,
     on_open: EventHandler<FileEntry>,
     on_rename: EventHandler<FileEntry>,
@@ -678,16 +711,18 @@ fn FileContextMenu(
                     Icon { name: "download" } "Scarica"
                 }
             }
-            if renamable(&f.path) {
+            if renamable(&f.path, power) {
                 button { r#type: "button", class: "menu-item", role: "menuitem",
                     onclick: move |_| { on_close.call(()); on_rename.call(f2.clone()); },
                     Icon { name: "pencil" } "Rinomina"
                 }
             }
-            div { class: "menu-sep" }
-            button { r#type: "button", class: "menu-item danger", role: "menuitem",
-                onclick: move |_| { on_close.call(()); on_delete.call(f3.clone()); },
-                Icon { name: "trash" } "Elimina"
+            if deletable(&f.path, power) {
+                div { class: "menu-sep" }
+                button { r#type: "button", class: "menu-item danger", role: "menuitem",
+                    onclick: move |_| { on_close.call(()); on_delete.call(f3.clone()); },
+                    Icon { name: "trash" } "Elimina"
+                }
             }
         }
     }
@@ -864,8 +899,23 @@ mod tests {
         assert!(name_problem(".env").is_some());
         assert!(name_problem("  ").is_some());
         assert!(name_problem("nuovo nome.pdf").is_none());
-        assert!(!renamable("__chat/x.png"));
-        assert!(!renamable("__chat/"));
-        assert!(renamable("docs/__chat.txt"));
+        assert!(!renamable("__chat/x.png", 100));
+        assert!(!renamable("__chat/", 100));
+        assert!(!renamable("__posts/x.png", 100));
+        assert!(renamable("docs/__chat.txt", 0));
+        assert!(!renamable("docs/a.txt", -10));
+    }
+
+    #[test]
+    fn permessi_sui_file() {
+        assert!(deletable("docs/a.txt", 0));
+        assert!(!deletable("docs/a.txt", -10));
+        assert!(!deletable("__chat/a.png", 0));
+        assert!(!deletable("__posts/", 0));
+        assert!(deletable("__chat/a.png", 50));
+        assert!(can_upload("__chat/", -10));
+        assert!(!can_upload("", -10));
+        assert!(!can_upload("__soundboard/", -10));
+        assert!(can_upload("docs/", 0));
     }
 }

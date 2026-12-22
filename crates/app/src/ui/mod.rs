@@ -42,6 +42,19 @@ pub fn Toast() -> Element {
     }
 }
 
+/// Permessi dell'utente corrente nella stanza. Finché non si conoscono valgono quelli di un
+/// membro senza diritto d'invito.
+pub fn use_rights(room_id: String) -> crate::matrix::Rights {
+    let store = use_context::<Store>();
+    let rights = use_resource(use_reactive!(|room_id| async move {
+        let client = store.client.peek().clone()?;
+        let room = crate::matrix::room(&client, &room_id).ok()?;
+        Some(crate::matrix::my_rights(&room).await)
+    }));
+    let r = *rights.read();
+    r.flatten().unwrap_or_default()
+}
+
 /// Copia `text` negli appunti. `navigator.clipboard` manca fuori dai contesti sicuri
 /// (e in alcune webview): in quel caso si passa da una textarea e `execCommand`.
 pub async fn copy_text(text: &str) -> bool {

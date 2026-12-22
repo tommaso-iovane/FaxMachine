@@ -1548,6 +1548,7 @@ fn PeopleList(room_id: String, participants: Vec<Participant>) -> Element {
     // Invito per handle (anche di chi non è nella stanza) e link d'invito.
     let mut handle = use_signal(String::new);
     let mut show_link = use_signal(|| false);
+    let can_link = crate::ui::use_rights(room_id.clone()).invite;
     let my_server = me
         .split_once(':')
         .map(|(_, s)| s.to_string())
@@ -1682,7 +1683,7 @@ fn PeopleList(room_id: String, participants: Vec<Participant>) -> Element {
             }
             if show_link() {
                 InviteLinkCard { room_id: room_id.clone() }
-            } else {
+            } else if can_link {
                 button { r#type: "button", class: "btn sm ghost people-link-btn",
                     onclick: move |_| show_link.set(true),
                     Icon { name: "link" } "Invita con un link"
