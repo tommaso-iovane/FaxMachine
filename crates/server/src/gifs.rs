@@ -1,6 +1,9 @@
 //! Ricerca di GIF su KLIPY. Il backend fa da proxy, così la chiave API (`KLIPY_API_KEY`)
 //! resta sul server; senza chiave la funzione è spenta (vedi `SessionResponse::gifs`).
-use std::hash::{Hash, Hasher};
+use std::{
+    hash::{Hash, Hasher},
+    time::Duration,
+};
 
 use axum::{
     Json,
@@ -17,6 +20,7 @@ use crate::{
 };
 
 const PAGE: u32 = 24;
+const TIMEOUT: Duration = Duration::from_secs(8);
 /// Limite di pagine che chiediamo a KLIPY (24 × 200 GIF bastano e avanzano).
 const MAX_PAGE: u32 = 200;
 
@@ -69,12 +73,14 @@ pub async fn search(
         params.push(("q", term));
         "search"
     };
-    let res = reqwest::Client::new()
+    let res = st
+        .http
         .get(format!(
             "{}/api/v1/{key}/gifs/{endpoint}",
             st.cfg.klipy_api_url
         ))
         .query(&params)
+        .timeout(TIMEOUT)
         .send()
         .await
         // L'URL della richiesta contiene la chiave: non deve finire nell'errore.

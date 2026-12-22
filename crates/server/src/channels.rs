@@ -22,7 +22,7 @@ pub async fn create(
     Json(req): Json<CreateChannelRequest>,
 ) -> ApiResult<Json<ChannelCreated>> {
     user.require_member(&st, &room_id).await?;
-    if st.hs.power_level(&room_id, &user.user_id).await? < MODERATOR_POWER {
+    if st.hs.room_power(&room_id).await?.level(&user.user_id) < MODERATOR_POWER {
         return Err(ApiError::Forbidden);
     }
     let name = req.name.trim();

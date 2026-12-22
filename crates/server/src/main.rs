@@ -10,13 +10,16 @@ mod gifs;
 mod homeserver;
 mod invites;
 mod preview;
+mod sync;
 
 use std::sync::Arc;
 
 use axum::{
-    Router,
+    Json, Router,
+    extract::State,
     routing::{get, post},
 };
+use serde_json::json;
 use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
@@ -26,6 +29,10 @@ pub struct AppState {
     pub cfg: Config,
     pub hs: Arc<Homeserver>,
     pub storage: Storage,
+    /// Client HTTP per KLIPY e LiveKit (il timeout si imposta per richiesta). Le anteprime
+    /// dei link hanno il loro, che non raggiunge la rete interna.
+    pub http: reqwest::Client,
+    pub calls: calls::Guard,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -67,11 +74,15 @@ async fn main() -> anyhow::Result<()> {
     retry("preparazione del bucket S3", || storage.ensure_bucket()).await;
 
     let bind = cfg.bind_addr.clone();
-    let state: SharedState = Arc::new(AppState { cfg, hs, storage });
-    {
-        let st = state.clone();
-        tokio::spawn(async move { st.hs.run_invite_loop().await });
-    }
+    let state: SharedState = Arc::new(AppState {
+        cfg,
+        hs,
+        storage,
+        http: reqwest::Client::new(),
+        calls: Default::default(),
+    });
+    tokio::spawn(sync::run(state.clone()));
+    tokio::spawn(calls::run_guard(state.clone()));
 
     let api = Router::new()
         .route("/session", post(auth::create_session))
@@ -130,7 +141,7 @@ async fn main() -> anyhow::Result<()> {
         );
 
     let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(health))
         .nest("/api", api)
         // Risposte JSON compresse (elenchi file, rubrica): meno byte su reti lente.
         .layer(CompressionLayer::new())
@@ -144,6 +155,17 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())
+}
+
+/// Il processo è vivo (sempre 200: se è giù il homeserver, riavviare il backend non serve).
+/// `bot_ok` dice se il bot riceve gli eventi: la sync ritorna almeno ogni 30 s.
+async fn health(State(st): State<SharedState>) -> Json<serde_json::Value> {
+    let age = st.hs.sync_age();
+    Json(json!({
+        "status": "ok",
+        "bot_ok": age.is_some_and(|a| a < 90),
+        "bot_sync_age_secs": age,
+    }))
 }
 
 /// Attende Ctrl+C o, in Docker, il SIGTERM di `docker stop`.

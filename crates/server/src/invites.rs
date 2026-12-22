@@ -3,8 +3,8 @@
 //! già registrato: gli account li creano solo gli admin) viene invitato dal bot e il
 //! client entra da solo.
 //!
-//! Il link vale finché non scade e finché chi l'ha creato resta nella stanza: uscendo, i
-//! suoi link smettono di funzionare.
+//! Il link vale finché non scade e finché chi l'ha creato resta nella stanza e può invitare.
+//! Chi viene espulso non rientra con un link emesso prima dell'espulsione.
 use axum::{
     Json,
     extract::{Path, State},
@@ -27,6 +27,9 @@ struct InviteClaims {
     inv: String,
     /// Chi ha creato il link.
     by: String,
+    /// Emissione, in secondi. Manca (0) nei link più vecchi: per loro conta ogni espulsione.
+    #[serde(default)]
+    iat: u64,
     exp: u64,
 }
 
@@ -61,18 +64,28 @@ fn verify(secret: &str, token: &str) -> ApiResult<InviteClaims> {
         })
 }
 
-/// Il link è valido solo se chi l'ha creato è ancora nella stanza.
+/// Il link è valido solo se chi l'ha creato è ancora nella stanza e può ancora invitare.
 async fn check_inviter(st: &SharedState, c: &InviteClaims) -> ApiResult<()> {
-    if st.hs.is_room_member(&c.inv, &c.by).await? {
-        Ok(())
-    } else {
-        Err(ApiError::BadRequest(
-            "link d'invito non più valido: chi l'ha creato ha lasciato la stanza".into(),
-        ))
+    let invalid = |why: &str| {
+        Err(ApiError::BadRequest(format!(
+            "link d'invito non più valido: chi l'ha creato {why}"
+        )))
+    };
+    if !st.hs.is_room_member(&c.inv, &c.by).await? {
+        return invalid("ha lasciato la stanza");
     }
+    if !st.hs.room_power(&c.inv).await?.can_invite(&c.by) {
+        return invalid("non può più invitare");
+    }
+    Ok(())
 }
 
-/// `POST /rooms/{room_id}/invites`: crea un link d'invito (solo i membri).
+/// L'espulsione (in ms) è successiva all'emissione del link (in secondi)?
+fn removed_after(removed_ms: u64, iat: u64) -> bool {
+    removed_ms >= iat.saturating_mul(1000)
+}
+
+/// `POST /rooms/{room_id}/invites`: crea un link d'invito (chi può invitare nella stanza).
 pub async fn create(
     State(st): State<SharedState>,
     user: AuthUser,
@@ -83,10 +96,15 @@ pub async fn create(
     if !INVITE_TTLS.contains(&req.ttl) {
         return Err(ApiError::BadRequest("durata del link non ammessa".into()));
     }
+    if !st.hs.room_power(&room_id).await?.can_invite(&user.user_id) {
+        return Err(ApiError::Forbidden);
+    }
+    let iat = now();
     let claims = InviteClaims {
         inv: room_id,
         by: user.user_id,
-        exp: now() + req.ttl,
+        iat,
+        exp: iat + req.ttl,
     };
     Ok(Json(InviteLink {
         token: sign(&st.cfg.jwt_secret, &claims)?,
@@ -120,6 +138,13 @@ pub async fn accept(
     let c = verify(&st.cfg.jwt_secret, &token)?;
     check_inviter(&st, &c).await?;
     if !st.hs.is_room_member(&c.inv, &user.user_id).await? {
+        if let Some(ts) = st.hs.removed_at(&c.inv, &user.user_id).await?
+            && removed_after(ts, c.iat)
+        {
+            return Err(ApiError::BadRequest(
+                "sei stato rimosso dalla stanza: per rientrare serve un nuovo invito".into(),
+            ));
+        }
         tracing::info!(room = %c.inv, user = %user.user_id, by = %c.by, "invito da link");
         st.hs.invite(&c.inv, &user.user_id).await?;
     }
@@ -135,6 +160,7 @@ mod tests {
         let c = InviteClaims {
             inv: "!r:x".into(),
             by: "@a:x".into(),
+            iat: now(),
             exp: now() + 60,
         };
         let t = sign("segreto", &c).unwrap();
@@ -149,6 +175,13 @@ mod tests {
         let t = sign("segreto", &old).unwrap();
         let err = verify("segreto", &t).err().unwrap().to_string();
         assert!(err.contains("scaduto"), "{err}");
+    }
+
+    #[test]
+    fn espulsione_e_data_del_link() {
+        assert!(removed_after(1_000_500, 1000));
+        assert!(!removed_after(999_000, 1000));
+        assert!(removed_after(1, 0), "link senza data di emissione");
     }
 
     #[test]

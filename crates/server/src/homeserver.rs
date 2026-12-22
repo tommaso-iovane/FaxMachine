@@ -6,7 +6,14 @@
 //! - esegue i comandi admin e legge la risposta del server;
 //! - entra nelle stanze dell'app (su invito) per poter verificare i membri;
 //! - valida gli OpenID token dei client.
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,10 +38,19 @@ pub struct Homeserver {
     admin_room_id: RwLock<Option<String>>,
     /// Serializza i comandi admin per poter associare le risposte.
     admin_lock: Mutex<()>,
+    /// Ultima sync riuscita del bot (secondi Unix, 0 = mai).
+    last_sync: AtomicU64,
 }
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     urlencoding::encode(s).into_owned()
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn txn_id() -> String {
@@ -63,6 +79,7 @@ impl Homeserver {
             bot_user_id: format!("@{}:{}", cfg.bot_user, cfg.server_name),
             admin_room_id: RwLock::new(None),
             admin_lock: Mutex::new(()),
+            last_sync: AtomicU64::new(0),
         }
     }
 
@@ -70,7 +87,7 @@ impl Homeserver {
         format!("@{localpart}:{}", self.server_name)
     }
 
-    fn is_local(&self, user_id: &str) -> bool {
+    pub(crate) fn is_local(&self, user_id: &str) -> bool {
         user_id
             .rsplit_once(':')
             .is_some_and(|(_, s)| s == self.server_name)
@@ -144,7 +161,7 @@ impl Homeserver {
         unreachable!()
     }
 
-    async fn bot_json(
+    pub(crate) async fn bot_json(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -159,6 +176,18 @@ impl Homeserver {
             )));
         }
         Ok(res.json().await?)
+    }
+
+    pub(crate) fn mark_synced(&self) {
+        self.last_sync.store(now_secs(), Ordering::Relaxed);
+    }
+
+    /// Secondi dall'ultima sync riuscita del bot; `None` se non ce n'è ancora stata una.
+    pub fn sync_age(&self) -> Option<u64> {
+        match self.last_sync.load(Ordering::Relaxed) {
+            0 => None,
+            t => Some(now_secs().saturating_sub(t)),
+        }
     }
 
     // ---------------- identità ----------------
@@ -190,7 +219,7 @@ impl Homeserver {
 
     // ---------------- membri ----------------
 
-    async fn joined_members(&self, room_id: &str) -> ApiResult<Option<HashSet<String>>> {
+    pub(crate) async fn joined_members(&self, room_id: &str) -> ApiResult<Option<HashSet<String>>> {
         let res = self
             .bot_request(
                 reqwest::Method::GET,
@@ -218,6 +247,14 @@ impl Homeserver {
         ))
     }
 
+    /// L'utente è nella stanza ora (`false` anche se il bot non può vederla).
+    pub(crate) async fn is_joined(&self, room_id: &str, user_id: &str) -> ApiResult<bool> {
+        Ok(self
+            .joined_members(room_id)
+            .await?
+            .is_some_and(|m| m.contains(user_id)))
+    }
+
     /// `Ok(true)` se l'utente è membro; errore esplicito se il bot non è nella stanza.
     pub async fn is_room_member(&self, room_id: &str, user_id: &str) -> ApiResult<bool> {
         match self.joined_members(room_id).await? {
@@ -229,25 +266,43 @@ impl Homeserver {
         }
     }
 
-    /// Livello di potere dell'utente nella stanza (`m.room.power_levels`). Nelle stanze
-    /// v12+ i creatori hanno potere illimitato (`i64::MAX`) e non compaiono in `users`.
-    pub async fn power_level(&self, room_id: &str, user_id: &str) -> ApiResult<i64> {
-        let state = |kind: &str| format!("/_matrix/client/v3/rooms/{}/state/{kind}/", enc(room_id));
+    /// Permessi della stanza: evento di creazione e livelli di potere.
+    pub async fn room_power(&self, room_id: &str) -> ApiResult<RoomPower> {
         // Evento completo, non solo il contenuto: serve anche il mittente (il creatore).
-        let create = self
-            .bot_json(
-                reqwest::Method::GET,
-                &format!("{}?format=event", state("m.room.create")),
-                None,
-            )
-            .await?;
-        if is_creator(&create["content"], create["sender"].as_str(), user_id) {
-            return Ok(i64::MAX);
+        let create = state_path(room_id, "m.room.create", "") + "?format=event";
+        let levels = state_path(room_id, "m.room.power_levels", "");
+        let (create, levels) = tokio::try_join!(
+            self.bot_json(reqwest::Method::GET, &create, None),
+            self.bot_json(reqwest::Method::GET, &levels, None),
+        )?;
+        Ok(RoomPower { create, levels })
+    }
+
+    /// Contenuto (o evento, con `?format=event` nel percorso) di uno stato della stanza;
+    /// `None` se non c'è. Ogni altro errore si propaga.
+    pub(crate) async fn state_opt(&self, path: &str) -> ApiResult<Option<Value>> {
+        let res = self.bot_request(reqwest::Method::GET, path, None).await?;
+        let status = res.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
         }
-        let levels = self
-            .bot_json(reqwest::Method::GET, &state("m.room.power_levels"), None)
-            .await?;
-        Ok(power_of(&levels, user_id))
+        if !status.is_success() {
+            return Err(ApiError::Upstream(format!(
+                "{path}: {status} {}",
+                res.text().await.unwrap_or_default()
+            )));
+        }
+        Ok(Some(res.json().await?))
+    }
+
+    /// Istante (ms) in cui l'utente è stato espulso dalla stanza, se è fuori per decisione
+    /// di altri (espulsione, ban o invito ritirato) e non sua.
+    pub async fn removed_at(&self, room_id: &str, user_id: &str) -> ApiResult<Option<u64>> {
+        let path = state_path(room_id, "m.room.member", user_id) + "?format=event";
+        Ok(self
+            .state_opt(&path)
+            .await?
+            .and_then(|ev| removal_ts(&ev, user_id)))
     }
 
     /// Nome della stanza (`m.room.name`), se il bot lo può leggere.
@@ -304,49 +359,32 @@ impl Homeserver {
     /// canale non diventa un proprietario intoccabile (stanze v12). Il collegamento
     /// `m.space.child` nella stanza lo aggiunge il client: il bot non ha i permessi.
     pub async fn create_channel(&self, parent: &str, name: &str) -> ApiResult<String> {
-        let state = |room: &str, kind: &str| {
-            format!("/_matrix/client/v3/rooms/{}/state/{kind}/", enc(room))
-        };
-        let create = self
-            .bot_json(
-                reqwest::Method::GET,
-                &format!("{}?format=event", state(parent, "m.room.create")),
-                None,
-            )
-            .await?;
-        let levels = self
-            .bot_json(
-                reqwest::Method::GET,
-                &state(parent, "m.room.power_levels"),
-                None,
-            )
-            .await?;
-        let encryption = self
-            .bot_json(
-                reqwest::Method::GET,
-                &state(parent, "m.room.encryption"),
-                None,
-            )
-            .await
-            .ok();
-        let members = self.joined_members(parent).await?.unwrap_or_default();
-        let server = self
-            .bot_user_id
-            .split_once(':')
-            .map(|(_, s)| s.to_string())
-            .unwrap_or_default();
+        let encryption = state_path(parent, "m.room.encryption", "");
+        let (power, encryption, members, version) = tokio::try_join!(
+            self.room_power(parent),
+            // Solo un 404 vuol dire «non cifrata»: con ogni altro errore il canale non nasce,
+            // altrimenti una stanza cifrata avrebbe un canale in chiaro.
+            self.state_opt(&encryption),
+            self.joined_members(parent),
+            self.default_room_version(),
+        )?;
         let mut initial = vec![
             json!({ "type": "m.room.join_rules", "state_key": "", "content": {
                 "join_rule": "restricted",
                 "allow": [{ "type": "m.room_membership", "room_id": parent }],
             }}),
             json!({ "type": "m.space.parent", "state_key": parent,
-                "content": { "via": [server], "canonical": true } }),
+                "content": { "via": [self.server_name], "canonical": true } }),
         ];
         if let Some(enc) = encryption {
             initial.push(json!({ "type": "m.room.encryption", "state_key": "", "content": enc }));
         }
-        let invite: Vec<&String> = members.iter().filter(|m| **m != self.bot_user_id).collect();
+        let invite: Vec<String> = members
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| *m != self.bot_user_id)
+            .collect();
+        // I livelli fanno parte della creazione: niente canali a metà se un passo fallisce.
         let created = self
             .bot_json(
                 reqwest::Method::POST,
@@ -355,40 +393,33 @@ impl Homeserver {
                     "name": name,
                     "preset": "private_chat",
                     "visibility": "private",
+                    "room_version": version,
                     "initial_state": initial,
                     "invite": invite,
+                    "power_level_content_override":
+                        channel_levels(&power, &version, &self.bot_user_id),
                 })),
             )
             .await?;
-        let room_id = created["room_id"]
+        created["room_id"]
             .as_str()
-            .ok_or_else(|| ApiError::Upstream("createRoom senza room_id".into()))?
-            .to_string();
-        // Ruoli: quelli della stanza, più i suoi creatori come proprietari. Il bot resta
-        // com'è (creatore nelle v12, già a 100 nelle versioni precedenti).
-        let mut pl = self
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::Upstream("createRoom senza room_id".into()))
+    }
+
+    /// Versione con cui il server crea le stanze.
+    async fn default_room_version(&self) -> ApiResult<String> {
+        let v = self
             .bot_json(
                 reqwest::Method::GET,
-                &state(&room_id, "m.room.power_levels"),
+                "/_matrix/client/v3/capabilities",
                 None,
             )
             .await?;
-        let pl_users = channel_users(&pl, &levels, &create, &self.bot_user_id);
-        pl["users"] = Value::Object(pl_users);
-        pl["events_default"] = levels["events_default"].clone();
-        if pl["events_default"].is_null() {
-            pl["events_default"] = json!(0);
-        }
-        if let Some(post) = levels["events"].get(shared::BOARD_POST_EVENT_TYPE) {
-            pl["events"][shared::BOARD_POST_EVENT_TYPE] = post.clone();
-        }
-        self.bot_json(
-            reqwest::Method::PUT,
-            &state(&room_id, "m.room.power_levels"),
-            Some(&pl),
-        )
-        .await?;
-        Ok(room_id)
+        v["capabilities"]["m.room_versions"]["default"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::Upstream("versione predefinita delle stanze ignota".into()))
     }
 
     async fn admin_room(&self) -> ApiResult<String> {
@@ -416,10 +447,7 @@ impl Homeserver {
     /// Gli admin del server sono i membri della admin room.
     pub async fn is_admin(&self, user_id: &str) -> ApiResult<bool> {
         let room = self.admin_room().await?;
-        Ok(self
-            .joined_members(&room)
-            .await?
-            .is_some_and(|m| m.contains(user_id)))
+        self.is_joined(&room, user_id).await
     }
 
     // ---------------- comandi admin ----------------
@@ -684,64 +712,61 @@ impl Homeserver {
             .await?;
         admin_reply::check_left(&out, user_id).map_err(ApiError::BadRequest)
     }
+}
 
-    // ---------------- auto-join ----------------
+/// Percorso di un evento di stato (`/rooms/{room}/state/{kind}/{key}`).
+pub(crate) fn state_path(room_id: &str, kind: &str, key: &str) -> String {
+    format!(
+        "/_matrix/client/v3/rooms/{}/state/{kind}/{}",
+        enc(room_id),
+        enc(key)
+    )
+}
 
-    /// Loop di sync del bot: accetta gli inviti a stanze provenienti da utenti locali.
-    pub async fn run_invite_loop(&self) {
-        let filter = json!({
-            "room": { "timeline": { "limit": 0 }, "state": { "lazy_load_members": true } },
-            "presence": { "types": [] }, "account_data": { "types": [] }
-        })
-        .to_string();
-        let mut since: Option<String> = None;
-        loop {
-            let mut path = format!(
-                "/_matrix/client/v3/sync?timeout=30000&filter={}",
-                enc(&filter)
-            );
-            if let Some(s) = &since {
-                path.push_str(&format!("&since={}", enc(s)));
-            }
-            match self.bot_json(reqwest::Method::GET, &path, None).await {
-                Ok(v) => {
-                    since = v["next_batch"].as_str().map(str::to_string);
-                    if let Some(invites) = v["rooms"]["invite"].as_object() {
-                        for (room_id, data) in invites {
-                            let inviter = data["invite_state"]["events"]
-                                .as_array()
-                                .and_then(|evs| {
-                                    evs.iter().find(|e| {
-                                        e["type"] == "m.room.member"
-                                            && e["state_key"].as_str()
-                                                == Some(self.bot_user_id.as_str())
-                                    })
-                                })
-                                .and_then(|e| e["sender"].as_str())
-                                .unwrap_or_default();
-                            let path = if self.is_local(inviter) {
-                                tracing::info!(%room_id, %inviter, "bot: entro nella stanza");
-                                format!("/_matrix/client/v3/rooms/{}/join", enc(room_id))
-                            } else {
-                                tracing::warn!(%room_id, %inviter, "bot: invito esterno rifiutato");
-                                format!("/_matrix/client/v3/rooms/{}/leave", enc(room_id))
-                            };
-                            if let Err(e) = self
-                                .bot_json(reqwest::Method::POST, &path, Some(&json!({})))
-                                .await
-                            {
-                                tracing::warn!("bot: join/leave {room_id}: {e}");
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("bot sync: {e}");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-            }
+/// Permessi di una stanza, letti da `m.room.create` e `m.room.power_levels`.
+pub struct RoomPower {
+    create: Value,
+    levels: Value,
+}
+
+impl RoomPower {
+    /// Livello dell'utente. Nelle stanze v12+ i creatori hanno potere illimitato
+    /// (`i64::MAX`) e non compaiono in `users`.
+    pub fn level(&self, user_id: &str) -> i64 {
+        if is_creator(
+            &self.create["content"],
+            self.create["sender"].as_str(),
+            user_id,
+        ) {
+            i64::MAX
+        } else {
+            power_of(&self.levels, user_id)
         }
     }
+
+    /// Può invitare: livello `invite` della stanza (0 se manca), quindi non gli ospiti.
+    pub fn can_invite(&self, user_id: &str) -> bool {
+        self.level(user_id) >= level_num(&self.levels["invite"]).unwrap_or(0)
+    }
+
+    /// È moderatore e ha un livello maggiore di quello di `target`.
+    pub fn can_moderate(&self, actor: &str, target: &str) -> bool {
+        let level = self.level(actor);
+        level >= shared::MODERATOR_POWER && level > self.level(target)
+    }
+}
+
+/// Vedi [`Homeserver::removed_at`].
+fn removal_ts(ev: &Value, user_id: &str) -> Option<u64> {
+    let out = matches!(ev["content"]["membership"].as_str(), Some("leave" | "ban"));
+    (out && ev["sender"].as_str() != Some(user_id))
+        .then(|| ev["origin_server_ts"].as_u64().unwrap_or(u64::MAX))
+}
+
+/// Livello numerico; nelle stanze vecchie può essere una stringa.
+fn level_num(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
 
 /// Risposta del server al comando `our_event` in una pagina di `/messages` (dal più recente).
@@ -771,63 +796,77 @@ fn find_reply<'a>(chunk: &'a [Value], our_event: &str, server_user: &str) -> Opt
 /// `users_default`, che vale 0 se manca). I valori possono essere stringhe nelle stanze
 /// vecchie.
 fn power_of(levels: &Value, user_id: &str) -> i64 {
-    let num = |v: &Value| {
-        v.as_i64()
-            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-    };
     levels["users"]
         .get(user_id)
-        .and_then(num)
-        .or_else(|| num(&levels["users_default"]))
+        .and_then(level_num)
+        .or_else(|| level_num(&levels["users_default"]))
         .unwrap_or(0)
 }
 
 /// Nelle stanze v12+ (MSC4289) il creatore e gli `additional_creators` hanno potere
 /// illimitato.
 fn is_creator(create: &Value, sender: Option<&str>, user_id: &str) -> bool {
-    let version = create["room_version"].as_str().unwrap_or("1");
-    let v12 = version.parse::<u32>().is_ok_and(|v| v >= 12) || version.contains("hydra");
-    v12 && (sender == Some(user_id)
-        || create["additional_creators"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|c| c.as_str() == Some(user_id))))
+    creators_unlimited(create["room_version"].as_str().unwrap_or("1"))
+        && (sender == Some(user_id)
+            || create["additional_creators"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|c| c.as_str() == Some(user_id))))
 }
 
-/// Utenti del `m.room.power_levels` di un canale nuovo: quelli del canale (il bot),
-/// quelli della stanza madre e i suoi creatori come proprietari.
-fn channel_users(
-    channel: &Value,
-    parent: &Value,
-    create: &Value,
-    bot: &str,
-) -> serde_json::Map<String, Value> {
-    let mut users = channel["users"].as_object().cloned().unwrap_or_default();
-    if let Some(p) = parent["users"].as_object() {
-        for (u, l) in p {
-            if u != bot {
-                users.insert(u.clone(), l.clone());
-            }
-        }
-    }
-    let content = &create["content"];
-    let creators = create["sender"].as_str().into_iter().chain(
+/// Dalla v12 il creatore ha potere illimitato e non può comparire in `users`.
+fn creators_unlimited(version: &str) -> bool {
+    version.parse::<u32>().is_ok_and(|v| v >= 12) || version.contains("hydra")
+}
+
+/// `m.room.power_levels` di un canale nuovo: gli stessi permessi della stanza madre, con i
+/// suoi creatori come proprietari e il bot che lo crea.
+fn channel_levels(parent: &RoomPower, version: &str, bot: &str) -> Value {
+    let mut users = parent.levels["users"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let content = &parent.create["content"];
+    let creators = parent.create["sender"].as_str().into_iter().chain(
         content["additional_creators"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str),
     );
-    for c in creators {
-        if c != bot {
+    if creators_unlimited(content["room_version"].as_str().unwrap_or("1")) {
+        for c in creators {
             users.insert(c.to_string(), json!(shared::OWNER_POWER));
         }
     }
-    users
+    users.remove(bot);
+    if !creators_unlimited(version) {
+        users.insert(bot.to_string(), json!(shared::OWNER_POWER));
+    }
+    // I valori mancanti si scrivono con il predefinito della specifica: quelli del preset di
+    // `createRoom` potrebbero essere diversi.
+    let mut out = json!({ "users": users });
+    for (key, default) in [
+        ("users_default", 0),
+        ("events_default", 0),
+        ("state_default", 50),
+        ("invite", 0),
+        ("kick", 50),
+        ("ban", 50),
+        ("redact", 50),
+    ] {
+        out[key] = json!(level_num(&parent.levels[key]).unwrap_or(default));
+    }
+    for key in ["events", "notifications"] {
+        if parent.levels[key].is_object() {
+            out[key] = parent.levels[key].clone();
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod power_tests {
-    use super::{channel_users, find_reply, is_creator, power_of};
+    use super::{RoomPower, channel_levels, find_reply, is_creator, power_of, removal_ts};
     use serde_json::json;
 
     #[test]
@@ -882,15 +921,54 @@ mod power_tests {
     }
 
     #[test]
-    fn ruoli_del_canale() {
-        let channel = json!({ "users": { "@bot:x": 100 } });
-        let parent = json!({ "users": { "@bot:x": 0, "@m:x": 50, "@g:x": -10 } });
-        let create = json!({ "sender": "@o:x", "content": { "additional_creators": ["@o2:x"] } });
-        let u = channel_users(&channel, &parent, &create, "@bot:x");
-        assert_eq!(u["@bot:x"], 100);
-        assert_eq!(u["@m:x"], 50);
-        assert_eq!(u["@g:x"], -10);
-        assert_eq!(u["@o:x"], 100);
-        assert_eq!(u["@o2:x"], 100);
+    fn permessi_del_canale() {
+        let parent = RoomPower {
+            create: json!({ "sender": "@o:x",
+                "content": { "room_version": "12", "additional_creators": ["@o2:x"] } }),
+            levels: json!({
+                "users": { "@bot:x": 0, "@m:x": 50, "@g:x": -10 },
+                "events_default": -10, "invite": 50,
+                "events": { "it.faxmachine.board.post": 0 },
+            }),
+        };
+        let pl = channel_levels(&parent, "12", "@bot:x");
+        assert_eq!(
+            pl["users"],
+            json!({ "@m:x": 50, "@g:x": -10, "@o:x": 100, "@o2:x": 100 }),
+            "nelle v12 il creatore (il bot) non compare"
+        );
+        assert_eq!(pl["invite"], 50);
+        assert_eq!(pl["events_default"], -10);
+        assert_eq!(pl["state_default"], 50);
+        assert_eq!(pl["events"]["it.faxmachine.board.post"], 0);
+        assert_eq!(
+            channel_levels(&parent, "11", "@bot:x")["users"]["@bot:x"],
+            100
+        );
+    }
+
+    #[test]
+    fn chi_puo_invitare_e_moderare() {
+        let room = |invite: serde_json::Value| RoomPower {
+            create: json!({ "sender": "@o:x", "content": { "room_version": "12" } }),
+            levels: json!({ "users": { "@m:x": 50, "@g:x": -10 }, "invite": invite }),
+        };
+        let r = room(json!(null));
+        assert!(r.can_invite("@membro:x") && r.can_invite("@o:x"));
+        assert!(!r.can_invite("@g:x"), "gli ospiti non invitano");
+        let r = room(json!(50));
+        assert!(!r.can_invite("@membro:x") && r.can_invite("@m:x"));
+        assert!(r.can_moderate("@m:x", "@membro:x"));
+        assert!(!r.can_moderate("@m:x", "@m:x") && !r.can_moderate("@m:x", "@o:x"));
+        assert!(!r.can_moderate("@membro:x", "@g:x"));
+    }
+
+    #[test]
+    fn espulso_o_uscito_da_solo() {
+        let ev = |m: &str, sender: &str| json!({ "sender": sender, "origin_server_ts": 5000, "content": { "membership": m } });
+        assert_eq!(removal_ts(&ev("leave", "@mod:x"), "@a:x"), Some(5000));
+        assert_eq!(removal_ts(&ev("ban", "@mod:x"), "@a:x"), Some(5000));
+        assert_eq!(removal_ts(&ev("leave", "@a:x"), "@a:x"), None);
+        assert_eq!(removal_ts(&ev("join", "@a:x"), "@a:x"), None);
     }
 }

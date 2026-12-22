@@ -2,7 +2,10 @@
 //! Ogni stanza Matrix corrisponde a una stanza LiveKit con lo stesso id;
 //! ogni partecipante può pubblicare audio, video e la propria condivisione
 //! schermo, quindi più utenti possono condividere lo schermo insieme.
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json,
@@ -10,7 +13,9 @@ use axum::{
 };
 use jsonwebtoken::{EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
-use shared::{CallParticipants, CallToken, MODERATOR_POWER};
+use serde_json::json;
+use shared::{CallParticipants, CallToken};
+use tokio::sync::Notify;
 
 use crate::{
     SharedState,
@@ -19,16 +24,22 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-const CALL_TOKEN_TTL_SECS: u64 = 6 * 3600;
+/// Vale solo per entrare: LiveKit rinnova da sé il token di chi è collegato (ogni 5 minuti),
+/// quindi le chiamate lunghe e le riconnessioni non ne risentono.
+const CALL_TOKEN_TTL_SECS: u64 = 10 * 60;
+const LIVEKIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct VideoGrant {
+    #[serde(skip_serializing_if = "String::is_empty")]
     room: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     room_join: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     room_admin: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    room_list: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     can_publish: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -115,71 +126,183 @@ struct LkList {
     participants: Vec<LkParticipant>,
 }
 
-fn http() -> &'static reqwest::Client {
-    static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-    HTTP.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .expect("client HTTP")
-    })
+#[derive(Deserialize)]
+struct LkRoom {
+    #[serde(default)]
+    name: String,
 }
 
-/// Chi è nella chiamata della stanza, letto dall'API server di LiveKit
-/// (`RoomService/ListParticipants`). Se LiveKit non risponde, o la stanza
-/// LiveKit non esiste ancora, la lista è vuota: è un'informazione accessoria.
+#[derive(Deserialize)]
+struct LkRooms {
+    #[serde(default)]
+    rooms: Vec<LkRoom>,
+}
+
+/// Chiama un metodo dell'API server di LiveKit (`RoomService`) con i permessi `grant`.
+async fn livekit(
+    st: &SharedState,
+    grant: VideoGrant,
+    method: &str,
+    body: &serde_json::Value,
+) -> ApiResult<reqwest::Response> {
+    let token = sign(&st.cfg, "fax-server".into(), String::new(), 60, grant)?;
+    Ok(st
+        .http
+        .post(format!(
+            "{}/twirp/livekit.RoomService/{method}",
+            st.cfg.livekit_api_url
+        ))
+        .timeout(LIVEKIT_TIMEOUT)
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await?)
+}
+
+fn room_admin(room_id: &str) -> VideoGrant {
+    VideoGrant {
+        room: room_id.to_string(),
+        room_admin: true,
+        ..Default::default()
+    }
+}
+
+/// Identità (`mxid|nanos`) nella chiamata della stanza; nessuna se non è mai iniziata.
+async fn identities(st: &SharedState, room_id: &str) -> ApiResult<Vec<String>> {
+    let body = json!({ "room": room_id });
+    let res = livekit(st, room_admin(room_id), "ListParticipants", &body).await?;
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    if !res.status().is_success() {
+        return Err(ApiError::Upstream(format!(
+            "LiveKit ListParticipants: HTTP {}",
+            res.status()
+        )));
+    }
+    let list: LkList = res.json().await?;
+    Ok(list.participants.into_iter().map(|p| p.identity).collect())
+}
+
+/// Chi è nella chiamata della stanza. Se LiveKit non risponde la lista è vuota: è
+/// un'informazione accessoria.
 pub async fn call_participants(
     State(st): State<SharedState>,
     user: AuthUser,
     Path(room_id): Path<String>,
 ) -> ApiResult<Json<CallParticipants>> {
     user.require_member(&st, &room_id).await?;
-    let token = sign(
-        &st.cfg,
-        "fax-server".into(),
-        String::new(),
-        60,
-        VideoGrant {
-            room: room_id.clone(),
-            room_admin: true,
-            ..Default::default()
-        },
-    )?;
-    let res = http()
-        .post(format!(
-            "{}/twirp/livekit.RoomService/ListParticipants",
-            st.cfg.livekit_api_url
-        ))
-        .bearer_auth(token)
-        .json(&serde_json::json!({ "room": room_id }))
-        .send()
-        .await;
-    let list = match res {
-        Ok(r) if r.status().is_success() => r.json::<LkList>().await.unwrap_or(LkList {
-            participants: Vec::new(),
-        }),
-        Ok(r) => {
-            // «not_found» se nessuno è ancora entrato: non è un errore.
-            if r.status() != reqwest::StatusCode::NOT_FOUND {
-                tracing::warn!("LiveKit ListParticipants: HTTP {}", r.status());
-            }
-            LkList {
-                participants: Vec::new(),
-            }
-        }
-        Err(e) => {
-            tracing::warn!("LiveKit non raggiungibile: {e}");
-            LkList {
-                participants: Vec::new(),
-            }
-        }
-    };
+    let ids = identities(&st, &room_id).await.unwrap_or_else(|e| {
+        tracing::warn!("partecipanti alla chiamata: {e}");
+        Vec::new()
+    });
     Ok(Json(CallParticipants {
-        users: users_from_identities(list.participants.into_iter().map(|p| p.identity)),
+        users: users_from_identities(ids.into_iter()),
     }))
 }
 
-/// Livello di potere minimo per spegnere il microfono degli altri (moderatore).
+// ---------------- uscita dei non membri ----------------
+
+/// Ogni quanto si confrontano le chiamate attive con i membri delle stanze.
+const GUARD_EVERY: Duration = Duration::from_secs(60);
+/// Come sopra, finché un token emesso prima di un'uscita può essere ancora valido: LiveKit
+/// non revoca i token, quindi chi è stato tolto può ricollegarsi fino alla scadenza.
+const GUARD_EVERY_FAST: Duration = Duration::from_secs(5);
+
+/// Segnala al controllo periodico che qualcuno è uscito da una stanza.
+#[derive(Default)]
+pub struct Guard {
+    last_removal: Mutex<Option<Instant>>,
+    wake: Notify,
+}
+
+/// L'MXID di un'identità LiveKit.
+fn user_of(identity: &str) -> &str {
+    identity.split('|').next().unwrap_or_default()
+}
+
+async fn remove(st: &SharedState, room_id: &str, identity: &str) {
+    let body = json!({ "room": room_id, "identity": identity });
+    match livekit(st, room_admin(room_id), "RemoveParticipant", &body).await {
+        Ok(r) if r.status().is_success() => {
+            tracing::info!(room = %room_id, %identity, "tolto dalla chiamata: non è più membro");
+        }
+        // Uscito nel frattempo.
+        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {}
+        Ok(r) => tracing::warn!("LiveKit RemoveParticipant: HTTP {}", r.status()),
+        Err(e) => tracing::warn!("LiveKit RemoveParticipant: {e}"),
+    }
+}
+
+/// Toglie dalla chiamata della stanza tutti i dispositivi di chi ne è uscito.
+pub async fn remove_user(st: &SharedState, room_id: &str, user_id: &str) {
+    match identities(st, room_id).await {
+        Ok(ids) => {
+            for id in ids.iter().filter(|i| user_of(i) == user_id) {
+                remove(st, room_id, id).await;
+            }
+        }
+        Err(e) => tracing::warn!(room = %room_id, "uscita dalla chiamata: {e}"),
+    }
+    *st.calls.last_removal.lock().unwrap() = Some(Instant::now());
+    st.calls.wake.notify_one();
+}
+
+/// Toglie dalle chiamate chi non è membro della stanza: copre le uscite avvenute a servizio
+/// fermo e chi rientra con un token ancora valido.
+async fn remove_strangers(st: &SharedState) -> ApiResult<()> {
+    let grant = VideoGrant {
+        room_list: true,
+        ..Default::default()
+    };
+    let res = livekit(st, grant, "ListRooms", &json!({})).await?;
+    if !res.status().is_success() {
+        return Err(ApiError::Upstream(format!(
+            "LiveKit ListRooms: HTTP {}",
+            res.status()
+        )));
+    }
+    let list: LkRooms = res.json().await?;
+    for room in list.rooms.iter().filter(|r| r.name.starts_with('!')) {
+        let ids = identities(st, &room.name).await?;
+        if ids.is_empty() {
+            continue;
+        }
+        // `None`: il bot non è più nella stanza e non può sapere chi ne fa parte.
+        let Some(members) = st.hs.joined_members(&room.name).await? else {
+            continue;
+        };
+        for id in ids
+            .iter()
+            .filter(|i| user_of(i).starts_with('@') && !members.contains(user_of(i)))
+        {
+            remove(st, &room.name, id).await;
+        }
+    }
+    Ok(())
+}
+
+pub async fn run_guard(st: SharedState) {
+    loop {
+        if let Err(e) = remove_strangers(&st).await {
+            tracing::warn!("controllo delle chiamate: {e}");
+        }
+        let recent = st
+            .calls
+            .last_removal
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed().as_secs() < CALL_TOKEN_TTL_SECS + 60);
+        if recent {
+            tokio::time::sleep(GUARD_EVERY_FAST).await;
+        } else {
+            tokio::select! {
+                _ = tokio::time::sleep(GUARD_EVERY) => {}
+                _ = st.calls.wake.notified() => {}
+            }
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct LkTrack {
@@ -212,42 +335,21 @@ pub async fn mute_participant(
     Json(req): Json<shared::MuteParticipantRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_member(&st, &room_id).await?;
-    if st.hs.power_level(&room_id, &user.user_id).await? < MODERATOR_POWER {
-        return Err(ApiError::Forbidden);
-    }
-    let target = req.identity.split('|').next().unwrap_or_default();
+    let target = user_of(&req.identity);
     if target == user.user_id {
         return Err(ApiError::BadRequest("per te usa il tuo microfono".into()));
     }
     // Un moderatore non silenzia chi ha un livello pari o superiore.
-    if st.hs.power_level(&room_id, target).await?
-        >= st.hs.power_level(&room_id, &user.user_id).await?
+    if !st
+        .hs
+        .room_power(&room_id)
+        .await?
+        .can_moderate(&user.user_id, target)
     {
         return Err(ApiError::Forbidden);
     }
-    let token = sign(
-        &st.cfg,
-        "fax-server".into(),
-        String::new(),
-        60,
-        VideoGrant {
-            room: room_id.clone(),
-            room_admin: true,
-            ..Default::default()
-        },
-    )?;
-    let api = |method: &str| {
-        format!(
-            "{}/twirp/livekit.RoomService/{method}",
-            st.cfg.livekit_api_url
-        )
-    };
-    let res = http()
-        .post(api("GetParticipant"))
-        .bearer_auth(&token)
-        .json(&serde_json::json!({ "room": room_id, "identity": req.identity }))
-        .send()
-        .await?;
+    let body = json!({ "room": room_id, "identity": req.identity });
+    let res = livekit(&st, room_admin(&room_id), "GetParticipant", &body).await?;
     if !res.status().is_success() {
         return Err(ApiError::BadRequest(
             "partecipante non più in chiamata".into(),
@@ -260,17 +362,13 @@ pub async fn mute_participant(
         .iter()
         .filter(|t| is_microphone(&t.source) && !t.muted)
     {
-        let r = http()
-            .post(api("MutePublishedTrack"))
-            .bearer_auth(&token)
-            .json(&serde_json::json!({
-                "room": room_id,
-                "identity": req.identity,
-                "track_sid": t.sid,
-                "muted": true,
-            }))
-            .send()
-            .await?;
+        let body = json!({
+            "room": room_id,
+            "identity": req.identity,
+            "track_sid": t.sid,
+            "muted": true,
+        });
+        let r = livekit(&st, room_admin(&room_id), "MutePublishedTrack", &body).await?;
         if !r.status().is_success() {
             return Err(ApiError::Upstream(format!(
                 "LiveKit MutePublishedTrack: HTTP {}",
@@ -280,14 +378,14 @@ pub async fn mute_participant(
         muted += 1;
     }
     tracing::info!(room = %room_id, by = %user.user_id, target = %req.identity, muted, "microfono spento da un moderatore");
-    Ok(Json(serde_json::json!({ "muted": muted })))
+    Ok(Json(json!({ "muted": muted })))
 }
 
 /// Ricava gli MXID distinti dalle identità LiveKit `mxid|nanos`.
 fn users_from_identities(ids: impl Iterator<Item = String>) -> Vec<String> {
     let mut users: Vec<String> = Vec::new();
     for id in ids {
-        let mxid = id.split('|').next().unwrap_or_default();
+        let mxid = user_of(&id);
         if mxid.starts_with('@') && !users.iter().any(|u| u == mxid) {
             users.push(mxid.to_string());
         }
