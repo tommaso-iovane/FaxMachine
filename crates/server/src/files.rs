@@ -48,6 +48,36 @@ fn inline_window(now_secs: u64) -> (u64, u64) {
     let start = now_secs - now_secs % INLINE_WINDOW;
     (start, start + 2 * INLINE_WINDOW - now_secs)
 }
+
+/// Tipo dei file che il browser può aprire (`inline`), dall'estensione. Il tipo lo decide
+/// il server e non chi carica: un HTML rinominato in `.png` non viene eseguito. Tutto il
+/// resto (HTML, SVG, XML, sconosciuti) si scarica sempre.
+fn inline_type(path: &str) -> Option<&'static str> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let (_, ext) = name.rsplit_once('.')?;
+    Some(match ext.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        // Il visualizzatore PDF del browser è isolato dalla pagina; serve all'anteprima.
+        "pdf" => "application/pdf",
+        _ => return None,
+    })
+}
+
 const FOLDER_MARKER: &str = ".keep";
 
 pub struct Storage {
@@ -485,11 +515,13 @@ pub async fn download_url(
         .public
         .get_object()
         .bucket(&st.storage.bucket)
-        .key(key)
-        .response_content_disposition(format!(
-            "{}; filename=\"{filename}\"",
-            if q.inline { "inline" } else { "attachment" }
-        ));
+        .key(key);
+    op = match inline_type(&path).filter(|_| q.inline) {
+        Some(ct) => op
+            .response_content_disposition(format!("inline; filename=\"{filename}\""))
+            .response_content_type(ct),
+        None => op.response_content_disposition(format!("attachment; filename=\"{filename}\"")),
+    };
     let (presign, expires_in) = if q.inline {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -789,7 +821,28 @@ pub async fn delete(
 
 #[cfg(test)]
 mod tests {
-    use super::{INLINE_WINDOW, clean_path, copy_source, inline_window, rename_paths, thumb_paths};
+    use super::{
+        INLINE_WINDOW, clean_path, copy_source, inline_type, inline_window, rename_paths,
+        thumb_paths,
+    };
+
+    #[test]
+    fn tipi_apribili_nel_browser() {
+        assert_eq!(inline_type("__chat/x.PNG"), Some("image/png"));
+        assert_eq!(inline_type("a/clip.webm"), Some("video/webm"));
+        assert_eq!(inline_type("report.pdf"), Some("application/pdf"));
+        for p in [
+            "x.html",
+            "x.png.html",
+            "x.svg",
+            "x.xml",
+            "x.xhtml",
+            "senza",
+            "a.png/senza",
+        ] {
+            assert_eq!(inline_type(p), None, "{p}");
+        }
+    }
 
     #[test]
     fn rinomina() {
