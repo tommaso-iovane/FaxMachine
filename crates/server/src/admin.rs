@@ -10,6 +10,7 @@ use crate::{
     SharedState,
     auth::AuthUser,
     error::{ApiError, ApiResult},
+    files::detached,
 };
 
 pub async fn list_users(
@@ -62,14 +63,12 @@ pub async fn create_user(
     // Niente controllo preventivo sul profilo: Continuwuity risponde 200 anche per gli
     // utenti inesistenti. Se il nome è preso lo dice `users create` (vedi create_user).
     let user_id = st.hs.user_id(&localpart);
-    st.hs
-        .create_user(
-            &localpart,
-            &req.password,
-            req.displayname.as_deref(),
-            req.admin,
-        )
-        .await?;
+    let (hs, r) = (st.hs.clone(), req.clone());
+    detached(async move {
+        hs.create_user(&localpart, &r.password, r.displayname.as_deref(), r.admin)
+            .await
+    })
+    .await?;
     tracing::info!(admin = %user.user_id, created = %user_id, "utente creato");
     Ok((
         StatusCode::CREATED,
@@ -145,10 +144,9 @@ pub async fn reset_password(
     user.require_admin(&st).await?;
     check_target(&st, &user_id)?;
     check_password(&req.password)?;
-    st.hs
-        .reset_password(&user_id, &req.password, req.logout)
-        .await?;
-    tracing::info!(admin = %user.user_id, target = %user_id, logout = req.logout, "password reimpostata");
+    let (hs, target, logout) = (st.hs.clone(), user_id.clone(), req.logout);
+    detached(async move { hs.reset_password(&target, &req.password, logout).await }).await?;
+    tracing::info!(admin = %user.user_id, target = %user_id, logout, "password reimpostata");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -165,7 +163,8 @@ pub async fn set_admin(
             "non puoi revocare il ruolo di admin a te stesso".into(),
         ));
     }
-    st.hs.set_admin(&user_id, req.admin).await?;
+    let (hs, target) = (st.hs.clone(), user_id.clone());
+    detached(async move { hs.set_admin(&target, req.admin).await }).await?;
     tracing::info!(admin = %user.user_id, target = %user_id, value = req.admin, "ruolo admin cambiato");
     Ok(StatusCode::NO_CONTENT)
 }

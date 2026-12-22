@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aws_sdk_s3::{
     Client,
     config::{Credentials, Region},
+    error::{DisplayErrorContext, ProvideErrorMetadata, SdkError},
     presigning::PresigningConfig,
     types::{
         AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, CompletedMultipartUpload,
@@ -25,6 +26,8 @@ use shared::{
     MultipartPartUrl, MultipartPartsRequest, MultipartStartRequest, MultipartUpload, PresignedUrl,
     RenameRequest, UploadUrlRequest, UploadedPart,
 };
+
+use tokio::task::JoinSet;
 
 use crate::{
     SharedState,
@@ -217,8 +220,157 @@ fn clean_path(p: &str, allow_dir: bool) -> ApiResult<String> {
     })
 }
 
-fn s3_err<E: std::fmt::Display>(e: E) -> ApiError {
+/// Errore di una richiesta a S3: ciò che non esiste diventa `NotFound`.
+fn s3_err<E, R>(e: SdkError<E, R>) -> ApiError
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+    R: std::fmt::Debug + 'static,
+{
+    match e.code() {
+        Some("NoSuchKey" | "NotFound") => ApiError::NotFound("file non trovato".into()),
+        Some("NoSuchUpload") => {
+            ApiError::NotFound("caricamento non trovato: ricomincia da capo".into())
+        }
+        Some("PreconditionFailed") => already_exists(),
+        _ => ApiError::Upstream(format!("s3: {}", DisplayErrorContext(&e))),
+    }
+}
+
+/// Errore nella costruzione di una richiesta (non arriva a S3).
+fn s3_build_err<E: std::fmt::Display>(e: E) -> ApiError {
     ApiError::Upstream(format!("s3: {e}"))
+}
+
+fn already_exists() -> ApiError {
+    ApiError::Conflict("esiste già un file con questo nome".into())
+}
+
+/// Esegue `fut` in un task a parte e ne attende l'esito: se il client si disconnette, il
+/// lavoro prosegue fino in fondo invece di fermarsi a metà.
+pub async fn detached<T: Send + 'static>(
+    fut: impl Future<Output = ApiResult<T>> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::spawn(fut)
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?
+}
+
+/// Copie contemporanee in una rinomina.
+const COPY_PARALLEL: usize = 8;
+/// Massimo di chiavi per `DeleteObjects`.
+const DELETE_BATCH: usize = 1000;
+
+impl Storage {
+    /// `Ok(false)` solo se S3 dice che l'oggetto non c'è; gli altri errori si propagano.
+    async fn exists(&self, key: &str) -> ApiResult<bool> {
+        let head = self.internal.head_object().bucket(&self.bucket).key(key);
+        match head.send().await.map_err(s3_err) {
+            Ok(_) => Ok(true),
+            Err(ApiError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Tutte le chiavi con il prefisso dato.
+    async fn keys(&self, prefix: &str) -> ApiResult<Vec<String>> {
+        let mut pages = self
+            .internal
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .into_paginator()
+            .send();
+        let mut keys = Vec::new();
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(s3_err)?;
+            keys.extend(
+                page.contents()
+                    .iter()
+                    .filter_map(|o| o.key())
+                    .map(String::from),
+            );
+        }
+        Ok(keys)
+    }
+
+    /// Copia le coppie (vecchia, nuova), al massimo [`COPY_PARALLEL`] per volta. Restituisce
+    /// quelle riuscite e il primo errore; dopo un errore non ne avvia altre.
+    async fn copy_all(&self, moves: Vec<Move>) -> (Vec<Move>, Option<ApiError>) {
+        let mut todo = moves.into_iter();
+        let mut running = JoinSet::new();
+        let (mut done, mut error) = (Vec::new(), None);
+        loop {
+            while error.is_none() && running.len() < COPY_PARALLEL {
+                let Some(m) = todo.next() else { break };
+                let req = self
+                    .internal
+                    .copy_object()
+                    .bucket(&self.bucket)
+                    .copy_source(copy_source(&self.bucket, &m.old))
+                    .key(&m.new);
+                running.spawn(async move { (req.send().await.map_err(s3_err), m) });
+            }
+            match running.join_next().await {
+                None => return (done, error),
+                Some(Ok((Ok(_), m))) => done.push(m),
+                Some(Ok((Err(ApiError::NotFound(_)), m))) if m.optional => {}
+                Some(Ok((Err(e), _))) => error = error.or(Some(e)),
+                Some(Err(e)) => error = error.or(Some(ApiError::Internal(e.into()))),
+            }
+        }
+    }
+
+    /// Cancella le chiavi a blocchi. S3 risponde 200 anche se alcune non si cancellano:
+    /// quelle si registrano e l'esito è un errore, ma i blocchi si provano tutti.
+    async fn delete_all(&self, keys: &[String]) -> ApiResult<()> {
+        let mut failed = 0;
+        for batch in keys.chunks(DELETE_BATCH) {
+            let ids = batch
+                .iter()
+                .map(|k| ObjectIdentifier::builder().key(k).build())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(s3_build_err)?;
+            let del = Delete::builder()
+                .set_objects(Some(ids))
+                .build()
+                .map_err(s3_build_err)?;
+            let req = self
+                .internal
+                .delete_objects()
+                .bucket(&self.bucket)
+                .delete(del);
+            match req.send().await.map_err(s3_err) {
+                Ok(res) => {
+                    for e in res.errors() {
+                        tracing::error!(
+                            key = e.key().unwrap_or_default(),
+                            code = e.code().unwrap_or_default(),
+                            "S3: oggetto non cancellato"
+                        );
+                    }
+                    failed += res.errors().len();
+                }
+                Err(e) => {
+                    tracing::error!("S3: blocco di {} oggetti non cancellato: {e}", batch.len());
+                    failed += batch.len();
+                }
+            }
+        }
+        if failed > 0 {
+            return Err(ApiError::Upstream(format!(
+                "s3: {failed} oggetti non cancellati"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Una copia da fare in una rinomina (chiavi S3 complete).
+struct Move {
+    old: String,
+    new: String,
+    /// L'originale può mancare (anteprime delle immagini).
+    optional: bool,
 }
 
 #[derive(Deserialize)]
@@ -307,6 +459,7 @@ pub async fn upload_url(
         return Err(ApiError::BadRequest("percorso vuoto".into()));
     }
     let key = format!("{}{path}", room_root(&room_id));
+    check_free(&st, &path, &key).await?;
     let mut op = st
         .storage
         .public
@@ -317,7 +470,7 @@ pub async fn upload_url(
         op = op.content_type(ct);
     }
     let presigned = op
-        .presigned(PresigningConfig::expires_in(PRESIGN_TTL).map_err(s3_err)?)
+        .presigned(PresigningConfig::expires_in(PRESIGN_TTL).map_err(s3_build_err)?)
         .await
         .map_err(s3_err)?;
     Ok(Json(PresignedUrl {
@@ -325,6 +478,15 @@ pub async fn upload_url(
         method: "PUT".into(),
         expires_in: PRESIGN_TTL.as_secs(),
     }))
+}
+
+/// Gli allegati di chat e bacheca non si sovrascrivono: i messaggi puntano ai percorsi.
+/// `key` è la chiave S3 di `path`.
+async fn check_free(st: &SharedState, path: &str, key: &str) -> ApiResult<()> {
+    if attachment(path) && st.storage.exists(key).await? {
+        return Err(already_exists());
+    }
+    Ok(())
 }
 
 /// Chiave S3 di un file della stanza, dal percorso chiesto dal client.
@@ -350,6 +512,7 @@ pub async fn multipart_start(
 ) -> ApiResult<Json<MultipartUpload>> {
     user.require_member(&st, &room_id).await?;
     let key = file_key(&room_id, &req.path)?;
+    check_free(&st, &clean_path(&req.path, false)?, &key).await?;
     let s3 = &st.storage.internal;
     let bucket = &st.storage.bucket;
 
@@ -378,7 +541,11 @@ pub async fn multipart_start(
                 .set_part_number_marker(marker.clone())
                 .send()
                 .await;
-            let Ok(res) = res else { break }; // upload sparito nel frattempo: si riparte
+            let res = match res.map_err(s3_err) {
+                Ok(res) => res,
+                Err(ApiError::NotFound(_)) => break, // sparito nel frattempo: si riparte
+                Err(e) => return Err(e),
+            };
             parts.extend(res.parts().iter().filter_map(|p| {
                 Some(UploadedPart {
                     number: p.part_number()?,
@@ -430,7 +597,7 @@ pub async fn multipart_part_urls(
             .key(&key)
             .upload_id(&req.upload_id)
             .part_number(number)
-            .presigned(PresigningConfig::expires_in(PRESIGN_TTL).map_err(s3_err)?)
+            .presigned(PresigningConfig::expires_in(PRESIGN_TTL).map_err(s3_build_err)?)
             .await
             .map_err(s3_err)?;
         out.push(MultipartPartUrl {
@@ -469,6 +636,8 @@ pub async fn multipart_complete(
         .bucket(&st.storage.bucket)
         .key(&key)
         .upload_id(&req.upload_id)
+        // Controllo definitivo di `check_free`: tra l'avvio e la fine possono passare giorni.
+        .set_if_none_match(attachment(&clean_path(&req.path, false)?).then(|| "*".into()))
         .multipart_upload(
             CompletedMultipartUpload::builder()
                 .set_parts(Some(parts))
@@ -509,7 +678,7 @@ pub async fn download_url(
     user.require_member(&st, &room_id).await?;
     let path = clean_path(&q.path, false)?;
     let key = format!("{}{path}", room_root(&room_id));
-    let filename = path.rsplit('/').next().unwrap_or("file").replace('"', "");
+    let filename = display_name(&path).replace('"', "");
     let mut op = st
         .storage
         .public
@@ -536,11 +705,11 @@ pub async fn download_url(
             .start_time(UNIX_EPOCH + Duration::from_secs(start))
             .expires_in(Duration::from_secs(2 * INLINE_WINDOW))
             .build()
-            .map_err(s3_err)?;
+            .map_err(s3_build_err)?;
         (cfg, left)
     } else {
         (
-            PresigningConfig::expires_in(PRESIGN_TTL).map_err(s3_err)?,
+            PresigningConfig::expires_in(PRESIGN_TTL).map_err(s3_build_err)?,
             PRESIGN_TTL.as_secs(),
         )
     };
@@ -575,9 +744,32 @@ pub async fn create_folder(
     Ok(StatusCode::CREATED)
 }
 
-/// Cartella dei file condivisi in chat (`CHAT_FOLDER` del client): i messaggi puntano ai
-/// percorsi, quindi i suoi file non si rinominano.
-const CHAT_FOLDER: &str = "__chat";
+/// Cartelle degli allegati di chat e bacheca (`CHAT_FOLDER` e `POSTS_FOLDER` del client): i
+/// messaggi puntano ai percorsi, quindi i file non si rinominano né si sovrascrivono.
+const ATTACHMENT_FOLDERS: [&str; 2] = ["__chat", "__posts"];
+
+/// Il percorso è una cartella di allegati o sta al suo interno.
+fn attachment(path: &str) -> bool {
+    let top = path.split('/').next().unwrap_or_default();
+    ATTACHMENT_FOLDERS.contains(&top)
+}
+
+/// Nome con cui si scarica un file: gli allegati stanno in `__chat/{id}-{nome}`, con un id
+/// di 16 cifre esadecimali che non va mostrato.
+fn display_name(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.split_once('-') {
+        Some((id, rest))
+            if attachment(path)
+                && !rest.is_empty()
+                && id.len() == 16
+                && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            rest
+        }
+        _ => name,
+    }
+}
 
 /// `copy_source` di S3: `bucket/chiave` con la chiave codificata come URL (le chiavi delle
 /// stanze contengono già `%`), tranne gli `/`.
@@ -608,11 +800,9 @@ fn rename_paths(from: &str, to: &str) -> ApiResult<(String, String)> {
     if from == to {
         return Err(ApiError::BadRequest("il nome è lo stesso".into()));
     }
-    let in_chat =
-        |p: &str| p == format!("{CHAT_FOLDER}/") || p.starts_with(&format!("{CHAT_FOLDER}/"));
-    if in_chat(&from) || in_chat(&to) {
+    if attachment(&from) || attachment(&to) {
         return Err(ApiError::BadRequest(
-            "i file della chat non si rinominano: i messaggi che li mostrano non li troverebbero più".into(),
+            "gli allegati di chat e bacheca non si rinominano: i messaggi che li mostrano non li troverebbero più".into(),
         ));
     }
     if is_dir && to.starts_with(&from) {
@@ -634,7 +824,8 @@ fn rename_paths(from: &str, to: &str) -> ApiResult<(String, String)> {
 }
 
 /// Rinomina un file (con le sue anteprime) o una cartella con tutto il contenuto. S3 non
-/// sa rinominare: si copia ogni oggetto nella nuova chiave e poi si cancella il vecchio.
+/// sa rinominare: prima si copia tutto, poi si cancellano gli originali. Se una copia
+/// fallisce gli originali sono intatti e si può riprovare.
 pub async fn rename(
     State(st): State<SharedState>,
     user: AuthUser,
@@ -643,22 +834,18 @@ pub async fn rename(
 ) -> ApiResult<StatusCode> {
     user.require_member(&st, &room_id).await?;
     let (from, to) = rename_paths(&req.from, &req.to)?;
-    let root = room_root(&room_id);
-    let s3 = &st.storage.internal;
-    let bucket = &st.storage.bucket;
+    detached(async move { rename_keys(&st.storage, &room_root(&room_id), &from, &to).await })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
+async fn rename_keys(storage: &Storage, root: &str, from: &str, to: &str) -> ApiResult<()> {
     // Il nome nuovo non deve esserci già (né come file né come cartella).
     let target = to.trim_end_matches('/');
-    let file_taken = s3
-        .head_object()
-        .bucket(bucket)
-        .key(format!("{root}{target}"))
-        .send()
-        .await
-        .is_ok();
-    let dir_taken = s3
+    let dir_taken = storage
+        .internal
         .list_objects_v2()
-        .bucket(bucket)
+        .bucket(&storage.bucket)
         .prefix(format!("{root}{target}/"))
         .max_keys(1)
         .send()
@@ -667,76 +854,59 @@ pub async fn rename(
         .key_count()
         .unwrap_or(0)
         > 0;
-    let exists = file_taken || dir_taken;
-    if exists {
-        return Err(ApiError::BadRequest(format!(
+    if dir_taken || storage.exists(&format!("{root}{target}")).await? {
+        return Err(ApiError::Conflict(format!(
             "esiste già «{}»",
             target.rsplit('/').next().unwrap_or(target)
         )));
     }
 
-    // Coppie (vecchia, nuova) relative alla stanza.
-    let mut moves: Vec<(String, String)> = Vec::new();
+    let mut moves: Vec<Move> = Vec::new();
     if from.ends_with('/') {
-        let mut pages = s3
-            .list_objects_v2()
-            .bucket(bucket)
-            .prefix(format!("{root}{from}"))
-            .into_paginator()
-            .send();
-        while let Some(page) = pages.next().await {
-            let page = page.map_err(s3_err)?;
-            for k in page.contents().iter().filter_map(|o| o.key()) {
-                let rel = k.strip_prefix(&root).unwrap_or(k);
-                if let Some(rest) = rel.strip_prefix(from.as_str()) {
-                    moves.push((rel.to_string(), format!("{to}{rest}")));
-                }
+        let old_prefix = format!("{root}{from}");
+        for old in storage.keys(&old_prefix).await? {
+            if let Some(rest) = old.strip_prefix(&old_prefix) {
+                let new = format!("{root}{to}{rest}");
+                moves.push(Move {
+                    old,
+                    new,
+                    optional: false,
+                });
             }
         }
         if moves.is_empty() {
-            return Err(ApiError::BadRequest("cartella non trovata".into()));
+            return Err(ApiError::NotFound("cartella non trovata".into()));
         }
     } else {
-        moves.push((from.clone(), to.clone()));
-        let new_thumbs = thumb_paths(&to);
-        for (old, new) in thumb_paths(&from).into_iter().zip(new_thumbs) {
-            moves.push((old, new));
+        let thumbs = thumb_paths(from).into_iter().zip(thumb_paths(to));
+        for (i, (old, new)) in std::iter::once((from.to_string(), to.to_string()))
+            .chain(thumbs)
+            .enumerate()
+        {
+            moves.push(Move {
+                old: format!("{root}{old}"),
+                new: format!("{root}{new}"),
+                optional: i > 0,
+            });
         }
     }
 
-    for (i, (old, new)) in moves.iter().enumerate() {
-        let res = s3
-            .copy_object()
-            .bucket(bucket)
-            .copy_source(copy_source(bucket, &format!("{root}{old}")))
-            .key(format!("{root}{new}"))
-            .send()
-            .await;
-        if let Err(e) = res {
-            // Le anteprime di un file possono non esserci: solo il file conta.
-            let optional = !from.ends_with('/') && i > 0;
-            if optional {
-                continue;
-            }
-            return Err(s3_err(e));
+    let (done, error) = storage.copy_all(moves).await;
+    if let Some(e) = error {
+        let copies: Vec<String> = done.into_iter().map(|m| m.new).collect();
+        if let Err(undo) = storage.delete_all(&copies).await {
+            tracing::error!("rinomina annullata, ma restano delle copie in {root}{to}: {undo}");
         }
-        if let Err(e) = s3
-            .delete_object()
-            .bucket(bucket)
-            .key(format!("{root}{old}"))
-            .send()
-            .await
-        {
-            tracing::warn!(
-                "rinomina di {old}: copia fatta, cancellazione fallita: {}",
-                s3_err(e)
-            );
-        }
+        return Err(match e {
+            // Un file della cartella eliminato durante la copia, o il file stesso.
+            ApiError::NotFound(_) => ApiError::NotFound("file non trovato: riprova".into()),
+            e => e,
+        });
     }
-    Ok(StatusCode::NO_CONTENT)
+    let originals: Vec<String> = done.into_iter().map(|m| m.old).collect();
+    storage.delete_all(&originals).await
 }
 
-/// Elimina un file, oppure ricorsivamente una cartella se `path` termina con `/`.
 /// Cartella delle anteprime delle immagini, accanto al file (vedi `thumb.rs` del client).
 const THUMBS_DIR: &str = ".thumbs";
 
@@ -755,6 +925,7 @@ fn thumb_paths(path: &str) -> Vec<String> {
         .collect()
 }
 
+/// Elimina un file, oppure ricorsivamente una cartella se `path` termina con `/`.
 pub async fn delete(
     State(st): State<SharedState>,
     user: AuthUser,
@@ -788,42 +959,16 @@ pub async fn delete(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    let mut pages = s3
-        .list_objects_v2()
-        .bucket(bucket)
-        .prefix(&key)
-        .into_paginator()
-        .send();
-    while let Some(page) = pages.next().await {
-        let page = page.map_err(s3_err)?;
-        let ids: Vec<ObjectIdentifier> = page
-            .contents()
-            .iter()
-            .filter_map(|o| o.key())
-            .filter_map(|k| ObjectIdentifier::builder().key(k).build().ok())
-            .collect();
-        if ids.is_empty() {
-            continue;
-        }
-        let del = Delete::builder()
-            .set_objects(Some(ids))
-            .build()
-            .map_err(s3_err)?;
-        s3.delete_objects()
-            .bucket(bucket)
-            .delete(del)
-            .send()
-            .await
-            .map_err(s3_err)?;
-    }
+    let keys = st.storage.keys(&key).await?;
+    detached(async move { st.storage.delete_all(&keys).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        INLINE_WINDOW, clean_path, copy_source, inline_type, inline_window, rename_paths,
-        thumb_paths,
+        INLINE_WINDOW, attachment, clean_path, copy_source, display_name, inline_type,
+        inline_window, rename_paths, thumb_paths,
     };
 
     #[test]
@@ -859,8 +1004,28 @@ mod tests {
         assert!(rename_paths("a.txt", ".nascosto").is_err());
         assert!(rename_paths("__chat/x.png", "y.png").is_err());
         assert!(rename_paths("x.png", "__chat/x.png").is_err());
+        assert!(rename_paths("__posts/", "altro").is_err());
+        assert!(rename_paths("x.png", "__posts/x.png").is_err());
+        assert!(rename_paths("__chatty/a", "__chatty/b").is_ok());
         assert!(rename_paths("foto/", "foto/sotto").is_err());
         assert!(rename_paths("", "b").is_err());
+    }
+
+    #[test]
+    fn nomi_degli_allegati() {
+        assert_eq!(
+            display_name("__chat/0123456789abcdef-foto-1.png"),
+            "foto-1.png"
+        );
+        assert_eq!(display_name("__posts/0123456789abcdef-a"), "a");
+        // Allegati vecchi e file normali restano come sono.
+        assert_eq!(display_name("__chat/video-2.mp4"), "video-2.mp4");
+        assert_eq!(
+            display_name("docs/0123456789abcdef-a"),
+            "0123456789abcdef-a"
+        );
+        assert!(attachment("__chat") && attachment("__posts/.thumbs/a.webp"));
+        assert!(!attachment("__soundboard/a.mp3") && !attachment("a/__chat/b"));
     }
 
     #[test]

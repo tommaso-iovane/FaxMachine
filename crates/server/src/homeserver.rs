@@ -702,7 +702,11 @@ impl Homeserver {
                 None,
             )
             .await?;
-        admin_reply::check_demoted(&out, user_id).map_err(ApiError::BadRequest)?;
+        // Una revoca interrotta qui ha già abbassato il livello, e ripeterlo è un errore: si
+        // prosegue comunque, perché a revocare davvero è l'uscita dalla stanza.
+        if let Err(e) = admin_reply::check_demoted(&out, user_id) {
+            tracing::warn!(user = %user_id, "force-demote: {e}");
+        }
         let out = self
             .admin_command(
                 "users force-leave-room",

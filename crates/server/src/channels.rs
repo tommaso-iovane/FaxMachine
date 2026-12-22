@@ -9,6 +9,7 @@ use crate::{
     SharedState,
     auth::AuthUser,
     error::{ApiError, ApiResult},
+    files::detached,
 };
 
 /// Lunghezza massima del nome di un canale, in caratteri.
@@ -31,6 +32,7 @@ pub async fn create(
             "il nome del canale deve avere da 1 a {MAX_NAME} caratteri"
         )));
     }
-    let room_id = st.hs.create_channel(&room_id, name).await?;
+    let name = name.to_string();
+    let room_id = detached(async move { st.hs.create_channel(&room_id, &name).await }).await?;
     Ok(Json(ChannelCreated { room_id }))
 }
