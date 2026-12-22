@@ -24,7 +24,7 @@ use crate::{config::Config, files::Storage, homeserver::Homeserver};
 
 pub struct AppState {
     pub cfg: Config,
-    pub hs: Homeserver,
+    pub hs: Arc<Homeserver>,
     pub storage: Storage,
 }
 
@@ -57,7 +57,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = Config::from_env()?;
-    let hs = Homeserver::new(&cfg);
+    let hs = Arc::new(Homeserver::new(&cfg));
     // All'avvio della macchina Continuwuity e RustFS possono non essere ancora pronti:
     // si riprova invece di uscire, perché Docker non riavvia un container che muore nei
     // primi 10 secondi (la policy `restart` vale solo dopo un avvio riuscito).
@@ -141,9 +141,27 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("fax-server in ascolto su {bind}");
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())
+}
+
+/// Attende Ctrl+C o, in Docker, il SIGTERM di `docker stop`.
+async fn shutdown() {
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term => {}
+    }
+    tracing::info!("arresto");
 }
