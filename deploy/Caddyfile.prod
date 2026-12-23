@@ -1,5 +1,5 @@
 # Reverse proxy pubblico (TLS automatico) di docker-compose.prod.yml.
-# Host da prod.env: APP_HOST, MATRIX_HOST, HS_HOST, RTC_HOST, S3_HOST.
+# Host da prod.env: APP_HOST, MATRIX_HOST, HS_HOST, RTC_HOST e, facoltativo, S3_HOST.
 
 # Sempre HTTPS, e niente tipi di file indovinati dal browser.
 (security) {
@@ -35,7 +35,7 @@
 }
 
 # Client web, backend /api e homeserver su un solo host: il client web parla con un'unica
-# origine. I file delle stanze NO: stanno su S3_HOST (vedi sotto).
+# origine. I file delle stanze NO: stanno su S3_HOST o RTC_HOST (vedi sotto).
 (app) {
 	import security
 	import no_federation
@@ -79,27 +79,36 @@
 	}
 }
 
-# SFU LiveKit (segnalazione websocket). Il media passa da 7881/tcp e 50000-50040/udp.
-{$RTC_HOST} {
-	import security
-	reverse_proxy livekit:7880
-}
-
 # File delle stanze (URL presigned di S3). Origine separata da quella dell'app, che tiene la
 # sessione nel localStorage: un file aperto nel browser non può leggerla. L'header Host deve
 # restare quello pubblico, altrimenti la firma non torna.
-{$S3_HOST} {
-	import security
-	# I client mandano parti da 8 MiB (16 MiB senza multipart).
-	request_body {
-		max_size 64MB
-	}
-	# `sandbox` blocca il lettore PDF del browser: per i PDF basta il tipo deciso dal server.
-	@not_pdf not path *.pdf
-	header @not_pdf >Content-Security-Policy "default-src 'none'; sandbox"
+(files) {
 	handle /fax-machine/rooms/* {
+		# I client mandano parti da 8 MiB (16 MiB senza multipart).
+		request_body {
+			max_size 64MB
+		}
+		# `sandbox` blocca il lettore PDF del browser: per i PDF basta il tipo deciso dal server.
+		@not_pdf not path *.pdf
+		header @not_pdf >Content-Security-Policy "default-src 'none'; sandbox"
 		reverse_proxy s3:9000
 	}
+}
+
+# SFU LiveKit (segnalazione websocket). Il media passa da 7881/tcp e 50000-50040/udp.
+# Serve anche i file, quando S3_HOST non è impostato.
+{$RTC_HOST} {
+	import security
+	import files
+	handle {
+		reverse_proxy livekit:7880
+	}
+}
+
+# Host dedicato ai file, facoltativo.
+{$S3_HOST} {
+	import security
+	import files
 	handle {
 		respond 404
 	}

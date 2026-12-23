@@ -124,8 +124,8 @@ LTO richiede parecchia RAM):
 ### Produzione con immagini costruite in locale
 
 `deploy/docker-compose.prod.yml` + `deploy/Caddyfile.prod`: un Caddy pubblico con TLS,
-host presi da `prod.env` (vedi `deploy/prod.env.example`), file su un host separato
-(`S3_HOST`). Le immagini `fax-server` e `web` si costruiscono in locale e non sul server.
+host presi da `prod.env` (vedi `deploy/prod.env.example`), file su `RTC_HOST` o su un
+host dedicato (`S3_HOST`, facoltativo). Le immagini `fax-server` e `web` si costruiscono in locale e non sul server.
 Per aggiornare il deploy:
 
 ```bash

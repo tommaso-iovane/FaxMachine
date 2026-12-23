@@ -162,7 +162,8 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - **Deploy**: immagini costruite in locale e inviate via ssh (il server è troppo piccolo per
   compilare); `--rollback` usa le immagini `:previous`.
 - **File su un host separato** (`S3_HOST`, 2026-12-22): stessa origine dell'app = sessione leggibile da
-  un file aperto nel browser. Servizi esterni fissati a tag e digest, federazione spenta, Caddy
+  un file aperto nel browser. In `prod` è facoltativo (2026-12-23): senza, i file passano da
+  `RTC_HOST`, mai da `APP_HOST`. Servizi esterni fissati a tag e digest, federazione spenta, Caddy
   nostro (`Dockerfile.caddy`) perché Continuwuity non limita i login. Procedure in
   `deploy/OPERAZIONI.md`.
 

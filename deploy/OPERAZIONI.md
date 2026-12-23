@@ -4,11 +4,12 @@ Comandi per `docker-compose.prod.yml`, da lanciare sul server nella cartella del
 
 ## Host separato per i file
 
-`S3_HOST` serve i file delle stanze su un'origine diversa da quella dell'app. Prima del
-deploy: record DNS verso il server e `S3_HOST=…` in `prod.env`. `scripts/deploy.sh` si ferma
-prima di cambiare qualcosa se manca una variabile obbligatoria.
+I file delle stanze stanno su un'origine diversa da quella dell'app: di norma `RTC_HOST`, che
+ha già DNS e certificato. Per un host dedicato (facoltativo): record DNS verso il server e
+`S3_HOST=…` in `prod.env`. `scripts/deploy.sh` si ferma prima di cambiare qualcosa se manca una
+variabile obbligatoria.
 
-## Backup
+## Backup (facoltativo)
 
 `scripts/backup.sh` (copialo accanto al compose) salva in un repository
 [restic](https://restic.net) cifrato database e media di Continuwuity, file, certificati e

@@ -9,7 +9,8 @@
 #   docker compose -f docker-compose.prod.yml --env-file prod.env up -d
 #
 # Caddy pubblico con TLS: APP_HOST e MATRIX_HOST servono app web, /api e /_matrix;
-# HS_HOST il solo homeserver; RTC_HOST LiveKit; S3_HOST i file. Vedi prod.env.example.
+# HS_HOST il solo homeserver; RTC_HOST LiveKit; S3_HOST (facoltativo, altrimenti RTC_HOST)
+# i file. Vedi prod.env.example.
 name: fax-machine
 
 # Protezioni comuni: niente privilegi aggiuntivi e log a rotazione. Le capability tolte si
@@ -118,8 +119,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:?}
       S3_ENDPOINT: http://s3:9000
       # Host separato da quello dell'app: un file aperto nel browser non può leggere la
-      # sessione di chi lo apre.
-      S3_PUBLIC_ENDPOINT: https://${S3_HOST:?}
+      # sessione di chi lo apre. Senza S3_HOST si usa RTC_HOST, mai APP_HOST.
+      S3_PUBLIC_ENDPOINT: https://${S3_HOST:-${RTC_HOST:?}}
       S3_BUCKET: fax-machine
       # Chiave limitata al bucket, se c'è (vedi deploy/OPERAZIONI.md); altrimenti quella root.
       S3_ACCESS_KEY: ${S3_APP_ACCESS_KEY:-${S3_ACCESS_KEY:?}}
@@ -162,7 +163,9 @@ services:
       MATRIX_HOST: ${MATRIX_HOST:?}
       HS_HOST: ${HS_HOST:?}
       RTC_HOST: ${RTC_HOST:?}
-      S3_HOST: ${S3_HOST:?}
+      # Senza S3_HOST il suo blocco nel Caddyfile resta su un nome che non esiste (http: niente
+      # certificato) e i file passano da RTC_HOST.
+      S3_HOST: ${S3_HOST:-http://files.invalid}
     volumes:
       - ./Caddyfile.prod:/etc/caddy/Caddyfile:ro
       - ./data/caddy:/data
