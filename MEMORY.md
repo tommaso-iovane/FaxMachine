@@ -46,6 +46,9 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - **GIF da KLIPY** via proxy (chiave solo sul server, `customer_id` = hash salato dell'MXID).
   «Search KLIPY» resta in inglese per obbligo di attribuzione. Errori reqwest `without_url()`:
   l'URL contiene la chiave.
+- **Comandi AI con Puter** via proxy (2026-12-23), non con `puter.js`: nella pagina leggerebbe la
+  sessione Matrix e chiede un popup di login a ogni utente. `ai.rs` fa la stessa chiamata dell'SDK
+  (`/drivers/call`, non documentata come API HTTP: può cambiare). Paga l'account del token.
 - **Continuwuity**: presenza federata spenta, locale attiva (idle 300 s, offline 120 s).
   Compressione RocksDB da scegliere prima del primo avvio.
 
@@ -78,6 +81,9 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
   come testo, link solo http/https/mailto.
 - **Messaggi di chat dalla `SendQueue`** dell'SDK; la chiave della riga è il txn, così non si
   ricrea alla conferma. La bacheca usa ancora `send_raw_retry`.
+- **Comandi `/`** (2026-12-23) in `ui/commands.rs`, eseguiti dal client. Un comando sconosciuto è un
+  errore, `//` invia il testo. Il dado è un messaggio normale: si può falsificare. `/say`
+  passa dalla soundboard (`say: true` = fino a 30 s) e lascia gli MP3 in `__chat/.say/`.
 - **Risposte** solo con `m.in_reply_to` e solo per i messaggi di testo.
 - **Cronologia** in cache nello store dell'SDK (ultima pagina, mai per stanze cifrate o di
   cifratura ignota; scartata se non si sovrappone alla nuova) e precaricata in memoria
@@ -269,6 +275,9 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - [ ] Secret `ANDROID_DEBUG_KEYSTORE` (`base64 -w0 ~/.android/debug.keystore`), se non già impostato,
       meglio dentro l'environment `release` di GitHub (con approvazione, solo da `main`).
 - [ ] Chiave KLIPY in `prod.env` (senza, il pulsante GIF non compare) e prova di una GIF vera.
+- [ ] `PUTER_AUTH_TOKEN` in `prod.env` e prova di `/ai-generate-image`, `/ask` e `/say` con Puter vero
+      (provati solo con un Puter finto; `/say` mai in una chiamata vera).
+- [ ] `/say`: gli MP3 in `__chat/.say/` non si cancellano da soli.
 - [ ] Produzione: verificare 7881/tcp e la configurazione LiveKit con una chiamata vera.
 - [ ] Stanze cifrate: la cronologia filtra per tipo e probabilmente resta vuota
       (`m.room.encrypted`). Da verificare.

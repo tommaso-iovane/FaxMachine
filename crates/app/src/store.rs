@@ -72,6 +72,8 @@ pub struct Store {
     older: Signal<HashMap<(String, History), Option<String>>>,
     /// Pagine vecchie in caricamento (per l'indicatore in cima alla chat).
     pub paginating: Signal<HashSet<(String, History)>>,
+    /// Comandi AI in corso: stanza e testo da mostrare, una voce per richiesta.
+    pub generating: Signal<Vec<(String, &'static str)>>,
     /// URL presigned dei media già ottenuti, con la scadenza (ms). Riusare lo stesso URL
     /// permette al browser di servire il file dalla cache invece di riscaricarlo.
     media_urls: Signal<HashMap<(String, String), (String, u64)>>,
@@ -149,6 +151,7 @@ impl Store {
             stale: Signal::new(HashSet::new()),
             older: Signal::new(HashMap::new()),
             paginating: Signal::new(HashSet::new()),
+            generating: Signal::new(Vec::new()),
             media_urls: Signal::new(HashMap::new()),
             online: Signal::new(true),
             selected: Signal::new(None),
@@ -840,6 +843,7 @@ impl Store {
         self.stale.set(HashSet::new());
         self.older.set(HashMap::new());
         self.paginating.set(HashSet::new());
+        self.generating.set(Vec::new());
         self.media_urls.set(HashMap::new());
         self.avatars.set(HashMap::new());
         self.previews.set(HashMap::new());

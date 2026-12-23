@@ -8195,6 +8195,7 @@ dependencies = [
  "anyhow",
  "aws-sdk-s3",
  "axum",
+ "base64 0.23.1",
  "jsonwebtoken",
  "reqwest 0.13.5",
  "serde",

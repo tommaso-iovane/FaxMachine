@@ -2,6 +2,7 @@ pub mod admin;
 pub mod board;
 pub mod call;
 pub mod chat;
+pub mod commands;
 pub mod emoji;
 pub mod files;
 pub mod gifs;

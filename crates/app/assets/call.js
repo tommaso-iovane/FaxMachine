@@ -738,6 +738,7 @@
   // Mentre un suono suona, il riquadro di chi l'ha mandato è evidenziato.
   const SB_TOPIC = "soundboard";
   const SB_MAX_MS = 10000;
+  const SAY_MAX_MS = 30000;    // testo letto con /say ({ say: true })
   let sbPlaying = [];          // { a, from, key, name, timer }
   function sbKey(msg) { return String(msg.key || msg.id || msg.url || ""); }
   function sbOf(user) { return sbPlaying.find((x) => x.from && x.from === user) || null; }
@@ -772,8 +773,8 @@
     const a = new Audio(url);
     a.volume = (pr.volume / 100) * (pr.soundboardVolume == null ? 0.8 : pr.soundboardVolume / 100);
     const entry = { a, from: String(msg.from || ""), key: sbKey(msg), name: String(msg.name || "").slice(0, 60), timer: 0 };
-    // Al massimo 10 secondi, come i suoni caricati dagli utenti.
-    entry.timer = setTimeout(() => sbDone(entry), SB_MAX_MS);
+    // Al massimo 10 secondi, come i suoni caricati dagli utenti (30 per /say).
+    entry.timer = setTimeout(() => sbDone(entry), msg.say ? SAY_MAX_MS : SB_MAX_MS);
     a.addEventListener("ended", () => sbDone(entry));
     a.addEventListener("error", () => sbDone(entry));
     sbPlaying.push(entry);

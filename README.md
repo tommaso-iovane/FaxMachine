@@ -236,6 +236,30 @@ casse con PulseAudio/PipeWire, camera con V4L2, condivisione schermo con il port
 Al login si indica l'URL del server (`https://matrix.<dominio>`). Il backend si
 aspetta di default sullo stesso host, sotto `/api`; in «Avanzate» si può cambiare.
 
+## Comandi della chat
+
+Si scrivono all'inizio del messaggio; `/` mostra l'elenco e `//testo` invia «/testo» com'è.
+
+| Comando | Effetto |
+|---|---|
+| `/ai-generate-image <descrizione>` | genera un'immagine e la condivide nella stanza (serve `PUTER_AUTH_TOKEN`) |
+| `/ask <domanda>` | chiede all'AI; domanda e risposta vanno in chat (serve `PUTER_AUTH_TOKEN`) |
+| `/say <testo>` | solo in chiamata: legge il testo ad alta voce a tutti i partecipanti (serve `PUTER_AUTH_TOKEN`) |
+| `/roll-dice [facce]` | numero casuale da 1 a `facce` (predefinito 6) |
+
+Immagini, risposte e voce vengono da [Puter](https://docs.puter.com/getting-started/) attraverso il backend,
+con **un solo account** per tutto il server: ogni uso consuma il suo credito (c'è una quota
+mensile gratuita, poi si paga). Limiti per utente: 5 immagini e 15 tra domande
+e voci al minuto. A Puter arriva solo il testo del comando, non il resto della chat. Per ottenere il token, su un computer con un browser:
+
+```bash
+npm install @heyputer/puter.js
+node -e 'require("@heyputer/puter.js/src/init.cjs").getAuthToken().then(console.log)'
+```
+
+Poi va messo in `PUTER_AUTH_TOKEN` nel file `.env` del deploy (`PUTER_IMAGE_MODEL` e `PUTER_CHAT_MODEL`
+cambiano i modelli).
+
 ## Limiti noti e passi successivi
 
 - **Chiamate nelle webview native.** I media passano da `livekit-client` (JS) dentro la

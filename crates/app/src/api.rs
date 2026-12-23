@@ -32,6 +32,8 @@ fn enc(s: &str) -> String {
 /// Tempo massimo di una chiamata JSON al backend: oltre, con una rete pessima, è meglio
 /// fallire e riprovare che restare appesi per sempre (su wasm non c'è un default).
 const API_TIMEOUT: Duration = Duration::from_secs(30);
+/// I comandi AI sono lenti: il backend si ferma da sé dopo 50 s.
+const AI_TIMEOUT: Duration = Duration::from_secs(58);
 /// Tentativi per le richieste idempotenti (GET, PUT su S3) in caso di errore di rete.
 const ATTEMPTS: u32 = 3;
 
@@ -147,6 +149,11 @@ impl Api {
             .is_some_and(|s| s.gifs)
     }
 
+    /// Il server ha i comandi AI (token di Puter configurato).
+    pub fn ai_enabled(&self) -> bool {
+        self.session.lock().unwrap().as_ref().is_some_and(|s| s.ai)
+    }
+
     async fn token(&self, force: bool) -> anyhow::Result<String> {
         if !force && let Some(s) = self.session.lock().unwrap().as_ref() {
             return Ok(s.token.clone());
@@ -156,6 +163,16 @@ impl Api {
 
     async fn send<B: Serialize>(
         &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> anyhow::Result<reqwest::Response> {
+        self.send_within(API_TIMEOUT, method, path, body).await
+    }
+
+    async fn send_within<B: Serialize>(
+        &self,
+        timeout: Duration,
         method: Method,
         path: &str,
         body: Option<&B>,
@@ -170,7 +187,7 @@ impl Api {
                 .http
                 .request(method.clone(), &url)
                 .bearer_auth(token)
-                .timeout(API_TIMEOUT);
+                .timeout(timeout);
             if let Some(b) = body {
                 req = req.json(b);
             }
@@ -283,6 +300,39 @@ impl Api {
     pub async fn gifs(&self, query: &str, page: u32) -> anyhow::Result<GifPage> {
         self.get(&format!("/gifs?q={}&page={page}", enc(query)))
             .await
+    }
+
+    // ---- AI ----
+
+    async fn ai(&self, path: &str, prompt: &str) -> anyhow::Result<reqwest::Response> {
+        let req = AiRequest {
+            prompt: prompt.to_string(),
+        };
+        self.send_within(AI_TIMEOUT, Method::POST, path, Some(&req))
+            .await
+    }
+
+    /// Genera un'immagine dalla descrizione: tipo MIME e contenuto.
+    pub async fn generate_image(&self, prompt: &str) -> anyhow::Result<(String, Vec<u8>)> {
+        let res = self.ai("/ai/image", prompt).await?;
+        let content_type = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("image/png")
+            .to_string();
+        Ok((content_type, res.bytes().await?.to_vec()))
+    }
+
+    /// Risposta dell'AI a una domanda (markdown).
+    pub async fn ask(&self, prompt: &str) -> anyhow::Result<String> {
+        let res: AiAnswer = self.ai("/ai/ask", prompt).await?.json().await?;
+        Ok(res.text)
+    }
+
+    /// Testo letto ad alta voce (MP3).
+    pub async fn speech(&self, text: &str) -> anyhow::Result<Vec<u8>> {
+        Ok(self.ai("/ai/speech", text).await?.bytes().await?.to_vec())
     }
 
     // ---- file ----

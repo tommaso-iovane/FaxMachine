@@ -21,6 +21,9 @@ pub struct SessionResponse {
     /// Il server ha una chiave KLIPY: si possono cercare e inviare GIF.
     #[serde(default)]
     pub gifs: bool,
+    /// Il server ha un token di Puter: ci sono i comandi AI della chat.
+    #[serde(default)]
+    pub ai: bool,
 }
 
 // ---------- Amministrazione utenti ----------
@@ -94,6 +97,26 @@ pub struct GifPage {
     pub gifs: Vec<Gif>,
     /// Numero (da 1) della pagina successiva, `None` se non ce ne sono altre.
     pub next: Option<u32>,
+}
+
+// ---------- AI (Puter) ----------
+
+/// Lunghezze massime, in caratteri: descrizione di un'immagine, domanda, testo da leggere
+/// (~20 s: in chiamata una voce si ferma dopo 30).
+pub const AI_IMAGE_MAX: usize = 1000;
+pub const AI_ASK_MAX: usize = 4000;
+pub const AI_SPEECH_MAX: usize = 300;
+
+/// Richiesta di `POST /api/ai/{image,ask,speech}`. Immagine e voce rispondono col file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiRequest {
+    pub prompt: String,
+}
+
+/// Risposta di `POST /api/ai/ask`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiAnswer {
+    pub text: String,
 }
 
 // ---------- File di stanza ----------

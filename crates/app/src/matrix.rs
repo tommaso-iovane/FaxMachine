@@ -400,6 +400,13 @@ fn random_hex() -> String {
     matrix_sdk::ruma::TransactionId::new().to_string()
 }
 
+/// Numero casuale da 0 a `n` escluso. Le prime 12 cifre di un UUID v4 sono tutte casuali
+/// (la tredicesima è la versione): su 48 bit lo squilibrio del resto è trascurabile.
+pub fn random_below(n: u32) -> u32 {
+    let r = u64::from_str_radix(&random_hex()[..12], 16).unwrap_or(0);
+    (r % u64::from(n.max(1))) as u32
+}
+
 /// Percorso di un allegato nuovo in `folder` (`__chat`, `__posts`): un prefisso casuale di
 /// 16 cifre davanti al nome, così due invii contemporanei non si sovrascrivono e il
 /// percorso non si indovina. Il nome mostrato resta quello originale; il backend toglie il

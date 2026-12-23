@@ -38,6 +38,15 @@ pub struct Config {
     /// Base dell'API di KLIPY (default `https://api.klipy.com`; cambiarla serve solo per i test).
     pub klipy_api_url: String,
 
+    /// Token di Puter per i comandi AI della chat; senza, sono disattivati.
+    pub puter_auth_token: Option<String>,
+    /// Base dell'API di Puter (default `https://api.puter.com`; cambiarla serve solo per i test).
+    pub puter_api_url: String,
+    /// Modello di Puter per le immagini.
+    pub puter_image_model: String,
+    /// Modello di Puter per `/ask` (`None` = il predefinito di Puter).
+    pub puter_chat_model: Option<String>,
+
     /// Dimensione massima di un file caricato (`MAX_FILE_MB`), 0 = nessun limite.
     pub max_file_bytes: u64,
     /// Spazio massimo dei file di una stanza (`ROOM_QUOTA_MB`), 0 = nessun limite.
@@ -79,6 +88,14 @@ fn var_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
+/// Variabile facoltativa: vuota (come la passa il compose) vale come assente.
+fn optional(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let s3_endpoint = var("S3_ENDPOINT")?;
@@ -113,13 +130,17 @@ impl Config {
             livekit_url: var("LIVEKIT_URL")?,
             livekit_api_key: var("LIVEKIT_API_KEY")?,
             livekit_api_secret: secret("LIVEKIT_API_SECRET")?,
-            klipy_api_key: std::env::var("KLIPY_API_KEY")
-                .ok()
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty()),
+            klipy_api_key: optional("KLIPY_API_KEY"),
             klipy_api_url: var_or("KLIPY_API_URL", "https://api.klipy.com")
                 .trim_end_matches('/')
                 .to_string(),
+            puter_auth_token: optional("PUTER_AUTH_TOKEN"),
+            puter_api_url: var_or("PUTER_API_URL", "https://api.puter.com")
+                .trim_end_matches('/')
+                .to_string(),
+            puter_chat_model: optional("PUTER_CHAT_MODEL"),
+            puter_image_model: optional("PUTER_IMAGE_MODEL")
+                .unwrap_or_else(|| "stability-ai/stable-diffusion-3.5-medium".into()),
             max_file_bytes: megabytes("MAX_FILE_MB", 5 * 1024)?,
             room_quota_bytes: megabytes("ROOM_QUOTA_MB", 0)?,
         })

@@ -23,4 +23,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
 urlencoding = "2"
+base64 = "0.23"
 url = "2"

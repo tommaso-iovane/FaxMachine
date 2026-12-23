@@ -9,7 +9,9 @@ use crate::{
     matrix::{self, CHAT_FOLDER, ChatFile, ChatGif, ItemKind, MediaKind, MemberInfo, TimelineItem},
     store::{History, Store},
     ui::{
-        EmptyState, day_of,
+        EmptyState,
+        commands::{self, Input},
+        day_of,
         emoji::{self, EmojiPicker, QUICK_REACTIONS},
         files::{human_size, open_url},
         format_day, format_ts,
@@ -303,8 +305,6 @@ async fn upload_all(
         let ct = file.content_type();
         match file.bytes().await {
             Ok(bytes) => {
-                let path = matrix::attachment_path(&room_id, CHAT_FOLDER, &name, &bytes);
-                let mut cf = ChatFile::new(path.clone(), name.clone(), ct.clone(), &bytes);
                 let big = bytes.len() > crate::api::MULTIPART_THRESHOLD;
                 let on_progress = move |sent: u64, total: u64| {
                     if let Some(pct) = (sent * 100).checked_div(total) {
@@ -315,27 +315,35 @@ async fn upload_all(
                         }
                     }
                 };
-                let res = api
-                    .upload_file_progress(&room_id, &path, ct.clone(), bytes.clone(), &on_progress)
-                    .await;
+                let res = share_bytes(&api, &room, &name, ct, bytes, &on_progress).await;
                 percent.set(None);
-                match res {
-                    Ok(_) => {
-                        matrix::attachment_done(&path);
-                        crate::thumb::attach(&api, &room_id, &mut cf, &bytes).await;
-                        store.report(matrix::send_file(&room, &cf).await);
-                    }
-                    Err(e) => store.set_error(crate::ui::files::upload_error(
-                        &name,
-                        big,
-                        anyhow::anyhow!("{e}"),
-                    )),
+                if let Err(e) = res {
+                    store.set_error(crate::ui::files::upload_error(&name, big, e));
                 }
             }
             Err(e) => store.set_error(format!("Lettura {name}: {e}")),
         }
         uploading -= 1;
     }
+}
+
+/// Carica un file nella cartella `__chat` della stanza e lo annuncia in chat.
+pub(crate) async fn share_bytes(
+    api: &crate::api::Api,
+    room: &matrix_sdk::Room,
+    name: &str,
+    content_type: Option<String>,
+    bytes: Vec<u8>,
+    on_progress: &dyn Fn(u64, u64),
+) -> anyhow::Result<()> {
+    let room_id = room.room_id().as_str();
+    let path = matrix::attachment_path(room_id, CHAT_FOLDER, name, &bytes);
+    let mut cf = ChatFile::new(path.clone(), name.to_string(), content_type.clone(), &bytes);
+    api.upload_file_progress(room_id, &path, content_type, bytes.clone(), on_progress)
+        .await?;
+    matrix::attachment_done(&path);
+    crate::thumb::attach(api, room_id, &mut cf, &bytes).await;
+    matrix::send_file(room, &cf).await
 }
 
 /// Inserisce del testo alla posizione del cursore nel composer (come se fosse digitato:
@@ -781,6 +789,8 @@ fn Composer(
     let mut popover = popover;
     let mut reply = reply;
 
+    let in_call = use_memo(move || store.call.read().ready_room().is_some());
+
     // Membri della stanza, per l'autocompletamento delle menzioni.
     let rid = room_id.clone();
     let members = use_resource(move || {
@@ -845,17 +855,54 @@ fn Composer(
         Some(q) if !closed() && suggestions.is_empty() => emoji::shortcode_suggestions(q),
         _ => Vec::new(),
     };
-    let n_sugg = suggestions.len().max(emoji_sugg.len());
+    // `/comando` a inizio messaggio.
+    let can = commands::Available {
+        ai: store.api.read().as_ref().is_some_and(|a| a.ai_enabled()),
+        // `use_memo`: lo stato della chiamata cambia di continuo (chi parla, ping).
+        in_call: in_call(),
+    };
+    let cmd_sugg = if closed() {
+        Vec::new()
+    } else {
+        commands::suggestions(&draft(), can)
+    };
+    let generating = store
+        .generating
+        .read()
+        .iter()
+        .rfind(|(r, _)| *r == room_id)
+        .map(|(_, label)| *label);
+    let n_sugg = suggestions.len().max(emoji_sugg.len()).max(cmd_sugg.len());
     let sel_idx = sel().min(n_sugg.saturating_sub(1));
 
     let send_rid = room_id.clone();
     let send = use_callback(move |_: ()| {
-        let text = emoji::replace_shortcodes(draft().trim());
-        if text.is_empty() {
+        let typed = draft().trim().to_string();
+        if typed.is_empty() {
             return;
         }
-        set_draft(draft, String::new());
         let rid = send_rid.clone();
+        let text = match commands::parse(&typed, can) {
+            Ok(Input::Text(t)) => emoji::replace_shortcodes(&t),
+            Ok(Input::Dice(faces)) => commands::roll(faces),
+            Ok(Input::Ai(job)) => {
+                set_draft(draft, String::new());
+                // Dura secondi e costa: non si interrompe cambiando stanza.
+                dioxus::core::spawn_forever(async move {
+                    let ok = commands::run(store, &rid, &job).await;
+                    // Non riuscito: il comando torna nel composer, se è ancora aperto e vuoto.
+                    if !ok && draft.try_peek().is_ok_and(|d| d.trim().is_empty()) {
+                        set_draft(draft, typed);
+                    }
+                });
+                return;
+            }
+            Err(e) => {
+                store.set_error(e);
+                return;
+            }
+        };
+        set_draft(draft, String::new());
         let list = members.read().clone().flatten().unwrap_or_default();
         let to = reply.take();
         spawn(async move {
@@ -867,7 +914,7 @@ fn Composer(
                     store.report(matrix::send_text(&room, &text, &list, can_room, target).await);
                 // Invio fallito (rete assente): testo e risposta tornano nel composer.
                 if sent.is_none() && draft.peek().trim().is_empty() {
-                    set_draft(draft, text);
+                    set_draft(draft, typed);
                     if reply.peek().is_none() {
                         reply.set(to);
                     }
@@ -1008,8 +1055,9 @@ await new Promise(() => {{}});"#
 
     let key_sugg = suggestions.clone();
     let key_emoji = emoji_sugg.clone();
+    let key_cmd: Vec<&str> = cmd_sugg.iter().map(|c| c.name).collect();
     let on_key = move |e: KeyboardEvent| {
-        let n = key_sugg.len().max(key_emoji.len());
+        let n = key_sugg.len().max(key_emoji.len()).max(key_cmd.len());
         match e.key() {
             Key::ArrowDown if n > 0 => {
                 e.prevent_default();
@@ -1030,6 +1078,11 @@ await new Promise(() => {{}});"#
                 let em = &key_emoji[sel_idx].0;
                 emoji::remember(em);
                 set_draft(draft, emoji::apply_shortcode(&draft(), em));
+                sel.set(0);
+            }
+            Key::Enter | Key::Tab if !key_cmd.is_empty() => {
+                e.prevent_default();
+                set_draft(draft, format!("/{} ", key_cmd[sel_idx]));
                 sel.set(0);
             }
             Key::Escape if n > 0 => closed.set(true),
@@ -1113,6 +1166,22 @@ await new Promise(() => {{}});"#
                             },
                             span { class: "sugg-emoji", "{em}" }
                             strong { ":{code}:" }
+                        }
+                    }
+                }
+            } else if !cmd_sugg.is_empty() {
+                ul { class: "mention-list", role: "listbox",
+                    for (i , c) in cmd_sugg.into_iter().enumerate() {
+                        li {
+                            key: "{c.name}",
+                            class: if i == sel_idx { "active" } else { "" },
+                            onmousedown: move |e: MouseEvent| {
+                                e.prevent_default();
+                                set_draft(draft, format!("/{} ", c.name));
+                                sel.set(0);
+                            },
+                            strong { "/{c.name}" }
+                            span { class: "muted small", "{c.args} · {c.help}" }
                         }
                     }
                 }
@@ -1200,11 +1269,18 @@ await new Promise(() => {{}});"#
                 if uploading() > 0 && percent().is_none() {
                     span { class: "composer-upload", "Caricamento di {uploading} file…" }
                 }
+                if let Some(label) = generating {
+                    span { class: "composer-upload",
+                        Icon { name: "loader", class: "spin" }
+                        " {label}"
+                    }
+                }
                 span { kbd { "Invio" } " per inviare" }
                 span { kbd { "Maiusc" } "+" kbd { "Invio" } " per andare a capo" }
                 span { "markdown e " code { "codice" } }
                 span { kbd { "@" } " per menzionare" }
                 span { kbd { ":" } " per le emoji" }
+                span { kbd { "/" } " per i comandi" }
             }
         }
     }

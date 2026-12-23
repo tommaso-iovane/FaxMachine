@@ -1,4 +1,5 @@
 mod admin;
+mod ai;
 mod auth;
 mod calls;
 mod channels;
@@ -31,7 +32,7 @@ pub struct AppState {
     pub cfg: Config,
     pub hs: Arc<Homeserver>,
     pub storage: Storage,
-    /// Client HTTP per KLIPY e LiveKit (il timeout si imposta per richiesta). Le anteprime
+    /// Client HTTP per KLIPY, Puter e LiveKit (il timeout si imposta per richiesta). Le anteprime
     /// dei link hanno il loro, che non raggiunge la rete interna.
     pub http: reqwest::Client,
     pub calls: calls::Guard,
@@ -121,6 +122,9 @@ fn router(state: SharedState) -> Router {
         .route("/admin/users/{user_id}/admin", post(admin::set_admin))
         .route("/link-preview", get(preview::link_preview))
         .route("/gifs", get(gifs::search))
+        .route("/ai/image", post(ai::generate_image))
+        .route("/ai/ask", post(ai::ask))
+        .route("/ai/speech", post(ai::speech))
         .route(
             "/rooms/{room_id}/files",
             get(files::list).delete(files::delete),

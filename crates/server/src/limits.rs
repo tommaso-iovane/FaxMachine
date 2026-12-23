@@ -18,6 +18,10 @@ pub enum Kind {
     Any,
     /// Richieste che ne provocano una verso Internet (anteprime dei link, GIF).
     Outgoing,
+    /// Immagini generate con l'AI: ognuna consuma il credito del server.
+    AiImage,
+    /// Domande e voci: costano molto meno di un'immagine.
+    Ai,
 }
 
 impl Kind {
@@ -25,6 +29,8 @@ impl Kind {
         match self {
             Kind::Any => 1200,
             Kind::Outgoing => 120,
+            Kind::AiImage => 5,
+            Kind::Ai => 15,
         }
     }
 }

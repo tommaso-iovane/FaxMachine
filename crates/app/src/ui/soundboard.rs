@@ -14,6 +14,8 @@ use crate::{
 
 /// Cartella della stanza con i suoni caricati dagli utenti.
 pub const FOLDER: &str = "__soundboard";
+/// Cartella (nascosta) delle voci di `/say`.
+const SPEECH_FOLDER: &str = "__chat/.say";
 /// Durata massima di un suono caricato.
 const MAX_SECONDS: f64 = 10.0;
 /// Dimensione massima di un suono caricato.
@@ -112,6 +114,34 @@ async fn send(msg: serde_json::Value) -> Result<bool, String> {
             .await
             .map(|v| v == "playing")
     }
+}
+
+/// Legge `text` ad alta voce nella chiamata in corso (`/say`). Per gli altri è un suono della
+/// soundboard, quindi lo sentono anche le versioni vecchie dell'app (fino a 10 s).
+pub async fn say(store: Store, text: &str) -> anyhow::Result<()> {
+    let in_call = || store.call.peek().ready_room();
+    let not_in_call = || anyhow::anyhow!("non sei più in chiamata");
+    let api = store.api();
+    let bytes = api.speech(text).await?;
+    let rid = in_call().ok_or_else(not_in_call)?;
+    // In `__chat` possono caricare anche gli ospiti; le voci che iniziano con `.` sono
+    // nascoste nella scheda File.
+    let path = crate::matrix::attachment_path(&rid, SPEECH_FOLDER, "voce.mp3", &bytes);
+    api.upload_file(&rid, &path, Some("audio/mpeg".into()), bytes)
+        .await?;
+    let url = store
+        .media_url(&rid, &path, false)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("audio non disponibile"))?;
+    // Mentre si preparava la voce si può essere usciti o passati a un'altra chiamata.
+    if in_call().as_deref() != Some(rid.as_str()) {
+        return Err(not_in_call());
+    }
+    let me = store.client().user_id().map(|u| u.to_string());
+    let msg = json!({
+        "t": "sb", "url": url, "key": path, "name": text, "from": me, "say": true,
+    });
+    send(msg).await.map(|_| ()).map_err(anyhow::Error::msg)
 }
 
 /// Aspetta che il proprio suono `key` finisca (o venga fermato).

@@ -337,6 +337,10 @@ async fn env_with(change: impl FnOnce(&mut Config)) -> Env {
         livekit_api_secret: "s".repeat(32),
         klipy_api_key: None,
         klipy_api_url: String::new(),
+        puter_auth_token: None,
+        puter_api_url: String::new(),
+        puter_image_model: "m".into(),
+        puter_chat_model: None,
         max_file_bytes: 0,
         room_quota_bytes: 0,
     };
@@ -463,13 +467,20 @@ async fn permessi_per_rotta_e_ruolo() {
     }
     #[rustfmt::skip]
     let routes = [
+        // Senza token Puter.
+        ("POST", "/ai/image", [401, 400, 400, 400, 400, 400]),
+        ("POST", "/ai/ask", [401, 400, 400, 400, 400, 400]),
+        ("POST", "/ai/speech", [401, 400, 400, 400, 400, 400]),
         ("GET", "/users", [401, 200, 200, 200, 200, 200]),
         ("GET", "/admin/users", [401, 403, 403, 403, 403, 200]),
         ("POST", "/admin/users/@fax-bot:x/deactivate", [401, 403, 403, 403, 403, 400]),
     ];
     for (m, path, want) in routes {
         for (t, want) in tokens.iter().zip(want) {
-            let got = e.call(t, m, path, None).await;
+            let body = path
+                .starts_with("/ai/")
+                .then(|| json!({ "prompt": "gatto" }));
+            let got = e.call(t, m, path, body).await;
             assert_eq!(got.0, want, "{m} {path}: {got:?}");
         }
     }
@@ -771,4 +782,89 @@ async fn spazio_e_dimensione_massimi() {
     let urls = |n| e.room(t, "POST", "/files/multipart/part-urls", Some(parts(n)));
     assert_eq!(urls(4).await.0, 200);
     assert_eq!(urls(6).await.0, 400);
+}
+
+#[tokio::test]
+async fn immagine_generata() {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nresto";
+    // Puter finto: l'esito dipende dalla descrizione.
+    let puter = Router::new().fallback(|h: HeaderMap, body: Bytes| async move {
+        assert_eq!(h["authorization"], "Bearer segreto");
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["interface"], "puter-image-generation");
+        assert_eq!(v["args"]["model"], "m");
+        match v["args"]["prompt"].as_str().unwrap() {
+            "byte" => PNG.into_response(),
+            "data" => {
+                use base64::Engine;
+                let b = base64::engine::general_purpose::STANDARD.encode(PNG);
+                let src = format!("data:image/png;base64,{b}");
+                axum::Json(json!({ "success": true, "result": src })).into_response()
+            }
+            "interno" => axum::Json(json!({ "result": "http://127.0.0.1/a.png" })).into_response(),
+            "html" => "<html>".into_response(),
+            _ => axum::Json(json!({ "success": false, "error": { "code": "insufficient_funds" } }))
+                .into_response(),
+        }
+    });
+    let url = serve(puter).await;
+    let e = env_with(|c| {
+        c.puter_auth_token = Some("segreto".into());
+        c.puter_api_url = url;
+    })
+    .await;
+    let t = e.login("@membro:x").await;
+    let ask = |t: String, prompt: &str| {
+        e.http
+            .post(format!("{}/api/ai/image", e.url))
+            .bearer_auth(t)
+            .json(&json!({ "prompt": prompt }))
+            .send()
+    };
+    for p in ["byte", "data"] {
+        let res = ask(t.clone(), p).await.unwrap();
+        assert_eq!(res.status(), 200, "{p}");
+        assert_eq!(res.headers()["content-type"], "image/png");
+        assert_eq!(res.bytes().await.unwrap(), PNG);
+    }
+    assert_eq!(ask(t.clone(), " ").await.unwrap().status(), 400); // non conta nel limite
+    assert_eq!(ask(t.clone(), "interno").await.unwrap().status(), 502);
+    assert_eq!(ask(t.clone(), "html").await.unwrap().status(), 502);
+    assert_eq!(ask(t.clone(), "credito").await.unwrap().status(), 409);
+    assert_eq!(ask(t, "byte").await.unwrap().status(), 429);
+    let other = e.login("@mod:x").await;
+    assert_eq!(ask(other, "byte").await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn domanda_e_voce() {
+    let puter = Router::new().fallback(|body: Bytes| async move {
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        if v["interface"] == "puter-tts" {
+            assert_eq!(v["args"]["text"], "ciao");
+            return b"ID3audio".into_response();
+        }
+        assert_eq!(v["interface"], "puter-chat-completion");
+        assert_eq!(v["args"]["model"], "chat");
+        assert_eq!(v["args"]["messages"][1]["content"], "ciao");
+        let msg = json!({ "role": "assistant", "content": "Ciao a te" });
+        axum::Json(json!({ "success": true, "result": { "message": msg } })).into_response()
+    });
+    let url = serve(puter).await;
+    let e = env_with(|c| {
+        c.puter_auth_token = Some("segreto".into());
+        c.puter_api_url = url;
+        c.puter_chat_model = Some("chat".into());
+    })
+    .await;
+    let t = e.login("@membro:x").await;
+    let ask = |path: &'static str, p: String| {
+        let (e, t) = (&e, &t);
+        async move { e.call(t, "POST", path, Some(json!({ "prompt": p }))).await }
+    };
+    let got = ask("/ai/ask", " ciao ".into()).await;
+    assert_eq!(got, (200, json!({ "text": "Ciao a te" })));
+    assert_eq!(ask("/ai/speech", "ciao".into()).await.0, 200);
+    let long = "a".repeat(shared::AI_SPEECH_MAX + 1);
+    assert_eq!(ask("/ai/speech", long).await.0, 400);
 }

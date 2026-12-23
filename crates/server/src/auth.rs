@@ -82,6 +82,7 @@ pub async fn create_session(
         expires_in: SESSION_TTL_SECS,
         service_user_id: st.hs.bot_user_id.clone(),
         gifs: st.cfg.klipy_api_key.is_some(),
+        ai: st.cfg.puter_auth_token.is_some(),
     }))
 }
 

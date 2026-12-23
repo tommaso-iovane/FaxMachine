@@ -246,6 +246,26 @@ pub async fn link_preview(
     Ok(Json(preview))
 }
 
+/// Scarica un indirizzo ricevuto da un servizio esterno, con gli stessi controlli anti-SSRF
+/// delle anteprime.
+pub async fn get_public(
+    cfg: &Config,
+    url: &str,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Response> {
+    let url = Url::parse(url)?;
+    refresh_own_ips(cfg).await;
+    anyhow::ensure!(allowed(&url), "indirizzo non ammesso");
+    let res = client()
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.without_url())?;
+    Ok(res)
+}
+
 async fn fetch(url: &Url) -> anyhow::Result<Option<LinkPreview>> {
     let mut res = client()
         .get(url.clone())

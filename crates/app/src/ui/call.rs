@@ -105,6 +105,13 @@ impl CallSession {
         self.room_id.as_deref() == Some(room_id)
     }
 
+    /// Stanza della chiamata, se si è collegati.
+    pub fn ready_room(&self) -> Option<String> {
+        self.room_id
+            .clone()
+            .filter(|_| !self.connecting && self.media.status == "connected")
+    }
+
     fn reset(&mut self) {
         *self = CallSession {
             generation: self.generation + 1,
