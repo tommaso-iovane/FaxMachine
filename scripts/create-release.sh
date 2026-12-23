@@ -45,6 +45,8 @@ for _ in $(seq 30); do
   sleep 5
 done
 [[ -n $run ]] || die "il workflow Release non è partito: controlla Actions"
-gh run watch "$run" --exit-status --interval 30 || die "build non riuscita: gh run view $run --log-failed"
+# Conta la bozza, non l'esito della run: macOS è facoltativo e può mancare.
+gh run watch "$run" --interval 30 || die "attesa interrotta: gh run watch $run, poi scripts/sign-release.sh $new"
+gh release view "v$new" >/dev/null || die "build non riuscita: gh run view $run --log-failed"
 
 exec scripts/sign-release.sh "$new"

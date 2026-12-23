@@ -155,6 +155,9 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
   release ma firmato con la solita debug.keystore (con chiavi diverse non si aggiorna), nel job
   `sign-android`, l'unico che vede il secret `ANDROID_DEBUG_KEYSTORE`. `versionCode` lo calcola
   `build.sh`.
+- **macOS facoltativo nella release** (scelta dell'utente, 2026-12-23): i runner a volte mancano. Il job
+  `packages` guarda gli artifact, non l'esito di `build` (senza runner il job risulta annullato).
+  Se resta in coda: annullare la run e rilanciarla senza la spunta «mac».
 - **CI**: action fissate al commit; per aggiornarle si cambia lo SHA e il commento con la versione.
 - **Updater** (`update.rs`): prende la versione più alta, non la «latest» di GitHub; installa solo i
   pacchetti elencati in `release.json`, firmato con minisign fuori da GitHub
@@ -293,7 +296,7 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - **Audio e video reali**: rimozione del rumore con una voce (e CPU di GTCRN), volume oltre il 100%,
   canale vocale in due, HD, più schermi condivisi.
 - **UI (2026-12-21)**: menu delle immagini, conferma dei canali vocali, legenda sotto il composer.
-- **CI nuova** (2026-12-22): prima esecuzione su GitHub e prima release in bozza.
+- **CI nuova** (2026-12-22): prima release in bozza, anche senza macOS.
 - **PDF** nell'anteprima con l'host dei file separato; console del browser con la CSP «Report-Only».
 - **Altro**: «Elimina canale», ingresso in una stanza che ha già canali, tasti di chiamata nei DM,
   tavolozze oltre a Latte, riavvio vero della VPS, `deploy.sh --rollback`.

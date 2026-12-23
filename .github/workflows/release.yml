@@ -7,7 +7,9 @@
 # senza firma le app rifiutano l'aggiornamento.
 #
 # Se una piattaforma fallisce la release non si crea (né il tag): sistemato il problema, si
-# rilancia a mano da Actions → Release → «Run workflow».
+# rilancia a mano da Actions → Release → «Run workflow». Fa eccezione macOS, facoltativo: i suoi
+# runner a volte mancano, e allora la release esce senza. Se il job resta in coda, annullare la
+# run e rilanciarla togliendo la spunta a «mac».
 # iOS non c'è: senza un certificato Apple di firma non si può produrre un .ipa installabile.
 name: Release
 
@@ -16,6 +18,11 @@ on:
     branches: [main]
     paths: [Cargo.toml]
   workflow_dispatch:
+    inputs:
+      mac:
+        description: Compila anche per macOS
+        type: boolean
+        default: true
 
 concurrency:
   group: release
@@ -38,6 +45,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
       dx: ${{ steps.v.outputs.dx }}
+      matrix: ${{ steps.m.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -70,6 +78,22 @@ jobs:
             echo "Nuova versione: v$version (dx $dx)"
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
+      - id: m
+        name: Piattaforme
+        env:
+          # Vuoto quando la run parte da un push: il Mac si prova.
+          MAC: ${{ inputs.mac }}
+        run: |
+          # 22.04: glibc più vecchia, così .deb e AppImage girano anche su distro meno recenti.
+          matrix='[
+            {"platform": "linux", "os": "ubuntu-22.04"},
+            {"platform": "windows", "os": "windows-latest"},
+            {"platform": "mac", "os": "macos-latest"},
+            {"platform": "android", "os": "ubuntu-latest"},
+            {"platform": "web", "os": "ubuntu-latest"}
+          ]'
+          [[ $MAC == false ]] && matrix="$(jq 'map(select(.platform != "mac"))' <<<"$matrix")"
+          echo "matrix=$(jq -c '{include: .}' <<<"$matrix")" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
@@ -77,14 +101,8 @@ jobs:
     name: build (${{ matrix.platform }})
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # 22.04: glibc più vecchia, così .deb e AppImage girano anche su distro meno recenti.
-          - { platform: linux, os: ubuntu-22.04 }
-          - { platform: windows, os: windows-latest }
-          - { platform: mac, os: macos-latest }
-          - { platform: android, os: ubuntu-latest }
-          - { platform: web, os: ubuntu-latest }
+      matrix: ${{ fromJSON(needs.version.outputs.matrix) }}
+    continue-on-error: ${{ matrix.platform == 'mac' }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -185,11 +203,34 @@ jobs:
           path: release/*
           if-no-files-found: error
 
+  # Ci sono i pacchetti di tutte le piattaforme obbligatorie? Si guardano gli artifact e non
+  # l'esito di `build`: un job Mac rimasto senza runner risulta annullato, non fallito, e
+  # `continue-on-error` potrebbe non bastare. Per lo stesso motivo i job seguenti usano `!cancelled()`.
+  packages:
+    needs: [version, build]
+    if: ${{ !cancelled() && needs.version.outputs.release == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Pacchetti obbligatori
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          names="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name')"
+          ok=1
+          for n in pkg-linux pkg-windows pkg-web unsigned-android; do
+            grep -qx "$n" <<<"$names" || { echo "::error::manca $n"; ok=0; }
+          done
+          grep -qx pkg-mac <<<"$names" || echo "::warning::nessun pacchetto macOS: la release esce senza"
+          [[ $ok == 1 ]]
+
   # Firma dell'APK, in un job a parte che non compila niente. La chiave è la debug.keystore di
   # sempre: con un'altra Android rifiuterebbe l'aggiornamento sopra l'app installata.
   # L'environment `release` chiede l'approvazione (Settings → Environments).
   sign-android:
-    needs: [version, build]
+    needs: packages
+    if: ${{ !cancelled() && needs.packages.result == 'success' }}
     runs-on: ubuntu-latest
     environment: release
     steps:
@@ -225,8 +266,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [version, build, sign-android]
-    if: needs.version.outputs.release == 'true'
+    needs: [version, sign-android]
+    if: ${{ !cancelled() && needs.sign-android.result == 'success' }}
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -234,6 +275,13 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
+      # Rilanciare il job Mac rilancia anche questo: su una release già pubblicata la
+      # riporterebbe in bozza e aggiungerebbe pacchetti non firmati. La bozza non ha ancora il tag.
+      - name: Release non ancora pubblicata
+        run: |
+          tags="$(git ls-remote --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/v$VERSION")"
+          [[ -z $tags ]] || { echo "::error::v$VERSION è già pubblicata"; exit 1; }
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: pkg-*
@@ -271,7 +319,11 @@ jobs:
             echo "- Linux: su Debian e Ubuntu meglio il \`.deb\` (\`sudo apt install ./fax-machine_*.deb\` o doppio clic): installa da solo le dipendenze. L'AppImage usa WebKitGTK e GStreamer di sistema; se mancano, al primo avvio propone di installarle con apt. Distribuzioni supportate: Debian 12+ e Ubuntu 22.04+."
             echo "- Windows: l'installer scarica WebView2 solo se manca (Windows 11 lo ha già)."
             echo "- Android: APK da installare a mano (non dal Play Store)."
-            echo "- macOS: app non firmata; al primo avvio clic destro → Apri."
+            if compgen -G 'release/*.dmg' >/dev/null || compgen -G 'release/*.app.zip' >/dev/null; then
+              echo "- macOS: app non firmata; al primo avvio clic destro → Apri."
+            else
+              echo "- macOS: nessun pacchetto per questa versione."
+            fi
             echo "- Web: sito statico da servire con Caddy (vedi \`deploy/\`)."
           } > notes.md
           cat notes.md
