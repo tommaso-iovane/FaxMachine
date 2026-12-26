@@ -23,7 +23,7 @@ pub struct UserMenuAt {
     pub y: f64,
 }
 
-fn my_id(store: &Store) -> String {
+pub(crate) fn my_id(store: &Store) -> String {
     store
         .client
         .peek()

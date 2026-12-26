@@ -6,11 +6,12 @@
 //
 // Preferenze per dispositivo in localStorage (`fax-sound-prefs`):
 //   calls: true|false                 suoneria delle chiamate
+//   cues: true|false                  suoni delle azioni in chiamata (microfono, chi entra…)
 //   messages: "all"|"direct"|"none"   avviso dei messaggi (direct = DM e menzioni)
 //   system: true|false                notifiche di sistema quando l'app non è in primo piano
 (function () {
   const PREFS_KEY = "fax-sound-prefs";
-  const DEFAULTS = { calls: true, messages: "direct", system: false };
+  const DEFAULTS = { calls: true, cues: true, messages: "direct", system: false };
 
   function prefs() {
     let saved = {};
@@ -82,6 +83,32 @@
     return true;
   }
 
+  // Suoni brevi delle azioni in chiamata: [frequenza, ritardo] di ogni nota. Salgono quando
+  // qualcosa si accende o qualcuno entra, scendono nel caso opposto. Più bassi degli
+  // avvisi: si sentono mentre qualcuno parla.
+  const CUES = {
+    "join": [[523.25, 0], [659.25, 0.08], [783.99, 0.16]],
+    "leave": [[783.99, 0], [659.25, 0.08], [523.25, 0.16]],
+    "peer-join": [[587.33, 0], [880, 0.09]],
+    "peer-leave": [[880, 0], [587.33, 0.09]],
+    "mic-on": [[659.25, 0], [830.61, 0.06]],
+    "mic-off": [[659.25, 0], [493.88, 0.06]],
+    "audio-on": [[440, 0], [659.25, 0.06], [880, 0.12]],
+    "audio-off": [[880, 0], [659.25, 0.06], [440, 0.12]],
+    "screen-on": [[698.46, 0], [1046.5, 0.1]],
+    "screen-off": [[1046.5, 0], [698.46, 0.1]],
+    "hand": [[987.77, 0], [987.77, 0.13]],
+  };
+  function cue(name) {
+    const seq = CUES[name];
+    if (!seq || !prefs().cues) return false;
+    const ac = audio();
+    if (!ac) return false;
+    const t = ac.currentTime + 0.01;
+    for (const [f, dt] of seq) note(ac, f, t + dt, 0.22, 0.07);
+    return true;
+  }
+
   // Suoneria: arpeggio ripetuto ogni 2,4 s finché non si chiama stopRing().
   let ringTimer = null;
   function ringOnce() {
@@ -146,5 +173,5 @@
 
   function supportsSystem() { return "Notification" in window; }
 
-  window.faxSound = { prefs, setPrefs, chime, ring, stopRing, message, incoming, supportsSystem };
+  window.faxSound = { prefs, setPrefs, chime, cue, ring, stopRing, message, incoming, supportsSystem };
 })();

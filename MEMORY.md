@@ -49,6 +49,8 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - **Comandi AI con Puter** via proxy (2026-12-23), non con `puter.js`: nella pagina leggerebbe la
   sessione Matrix e chiede un popup di login a ogni utente. `ai.rs` fa la stessa chiamata dell'SDK
   (`/drivers/call`, non documentata come API HTTP: può cambiare). Paga l'account del token.
+  Errori (2026-12-26): il motivo preciso può stare in `errorCode` con `code: "bad_request"`; il
+  `message` di Puter va solo nei log, all'utente una causa comprensibile (`ApiError::Service`).
 - **Continuwuity**: presenza federata spenta, locale attiva (idle 300 s, offline 120 s).
   Compressione RocksDB da scegliere prima del primo avvio.
 
@@ -128,8 +130,19 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
   `NativeAudioSource` + cpal + `nnnoiseless`).
 - **Volume per persona fino al 200%** via GainNode e un secondo `<audio data-boost>`; quello di
   LiveKit resta in riproduzione ma muto, perché Chrome lo richiede.
+- **Un `<audio>` da non sentire ha `volume = 0` *e* `muted`** (`setElementVolume`, 2026-12-26):
+  livekit-client chiama `startAudio` a ogni accensione del microfono e toglie `muted` a tutti; con il
+  solo muto, oltre il 100% si sentivano originale e copia (eco).
+- **Audio della chiamata spento** (`deaf`, Ctrl+Maiusc+D, 2026-12-26): solo per la chiamata in corso,
+  non tocca il microfono e zittisce anche la soundboard degli altri.
+- **Suoni delle azioni** (`faxSound.cue`): li decide `cues()` confrontando due `MediaState`, uno per
+  aggiornamento; niente suoni durante una riconnessione.
 - **«Silenzia per tutti»**: `MutePublishedTrack`, potere ≥ 50 e maggiore di quello del bersaglio.
-- **Soundboard**: messaggi dati LiveKit, ognuno suona da sé; MP3 ≤ 10 s e ≤ 1 MB.
+- **Soundboard**: messaggi dati LiveKit, ognuno suona da sé; MP3 ≤ 10 s e ≤ 1 MB. Un suono lo
+  modificano solo chi l'ha caricato e i proprietari della stanza, non i moderatori (richiesta
+  dell'utente, 2026-12-26). Chi l'ha caricato sta nella chiave di un oggetto vuoto,
+  `__soundboard/.owners/<file>/<mxid>`, scritto dal server: i metadati S3 li dovrebbe mandare il
+  client. I suoni più vecchi non ce l'hanno: solo i proprietari.
 - **Porte UDP LiveKit 50000-50040** in produzione (limite del provider: 40 porte).
 
 ### Client e interfaccia
@@ -284,7 +297,9 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 - [ ] Bacheca: invio via coda, ricerca lato server, reazioni, anteprime dei link, risposte.
 - [ ] Risposte anche a file e GIF; citazione di messaggi non ancora caricati.
 - [ ] Rimozione del rumore sul desktop Linux nativo.
-- [ ] Gestire i suoni della stanza dalla soundboard (ora da File). Foto delle stanze.
+- [ ] Foto delle stanze.
+- [ ] `/ai-generate-image` dà errore in produzione (segnalato 2026-12-26), causa non trovata: il
+      modello predefinito esiste ancora. Riprovare dopo il deploy e leggere «errore di Puter» nei log.
 - [ ] `read_bytes` di Dioxus non ritorna se la lettura del file fallisce: serve un timeout.
 - [ ] Notifiche push: backend come push gateway → Web Push (VAPID); FCM/APNs su mobile.
 - [ ] E2EE: verifica di altri utenti, backup e ripristino delle chiavi.
@@ -295,7 +310,7 @@ o si cancellano; le prove mancanti vanno solo in «Da provare»; i punti fatti s
 
 ### Da provare
 - **Desktop Linux**: chiamata vera (CPU di WebKit, nitidezza, chi parla), effetti webcam e HD con
-  camera vera, soundboard, silenzia, notifiche di sistema, incolla e copia immagini,
+  camera vera, soundboard, silenzia, audio della chiamata spento, notifiche di sistema, incolla e copia immagini,
   ridimensionamento della finestra, aspetto del redesign.
 - **Windows**: microfono e camera, updater, installer su macchina pulita, copia/incolla immagini,
   aspetto del redesign.

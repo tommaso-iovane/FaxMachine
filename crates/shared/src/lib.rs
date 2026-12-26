@@ -129,6 +129,19 @@ pub struct FileEntry {
     pub is_dir: bool,
     pub size: u64,
     pub last_modified: Option<String>,
+    /// Chi ha caricato il file: solo per i suoni della soundboard, se noto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// Cartella della stanza con i suoni della soundboard caricati dagli utenti.
+pub const SOUNDBOARD_FOLDER: &str = "__soundboard";
+
+/// Un suono della stanza lo modificano (rinomina, sostituzione, eliminazione) chi l'ha
+/// caricato e i proprietari della stanza. `owner` manca per i suoni caricati prima che lo si
+/// registrasse: quelli solo i proprietari.
+pub fn can_edit_sound(owner: Option<&str>, user: &str, power: i64) -> bool {
+    power >= OWNER_POWER || (power >= MEMBER_POWER && owner == Some(user))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

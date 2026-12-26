@@ -28,7 +28,7 @@ use serde::Deserialize;
 use shared::{
     CreateFolderRequest, FileEntry, FileListing, MultipartAbortRequest, MultipartCompleteRequest,
     MultipartPartUrl, MultipartPartsRequest, MultipartStartRequest, MultipartUpload, PresignedUrl,
-    RenameRequest, UploadUrlRequest, UploadedPart,
+    RenameRequest, SOUNDBOARD_FOLDER, UploadUrlRequest, UploadedPart,
 };
 
 use tokio::task::JoinSet;
@@ -287,6 +287,31 @@ impl Storage {
         Ok(keys)
     }
 
+    /// Chi ha caricato i suoni della stanza (nome del file → MXID), o solo il suono `name`.
+    async fn sound_owners(
+        &self,
+        room_id: &str,
+        name: Option<&str>,
+    ) -> ApiResult<HashMap<String, String>> {
+        let root = format!("{}{SOUND_OWNERS}", room_root(room_id));
+        let prefix = name.map_or_else(|| root.clone(), |n| format!("{root}{n}/"));
+        let keys = self.keys(&prefix).await?;
+        Ok(keys
+            .iter()
+            .filter_map(|k| {
+                let (name, user) = k.strip_prefix(&root)?.split_once('/')?;
+                Some((name.to_string(), urlencoding::decode(user).ok()?.into()))
+            })
+            .collect())
+    }
+
+    /// Dimentica chi ha caricato il suono `name`.
+    async fn forget_sound_owner(&self, room_id: &str, name: &str) -> ApiResult<()> {
+        let prefix = format!("{}{SOUND_OWNERS}{name}/", room_root(room_id));
+        let keys = self.keys(&prefix).await?;
+        self.delete_all(&keys).await
+    }
+
     /// Byte occupati dagli oggetti con il prefisso dato.
     async fn size(&self, prefix: &str) -> ApiResult<u64> {
         let mut pages = self
@@ -421,6 +446,9 @@ pub async fn list(
         for cp in page.common_prefixes() {
             if let Some(p) = cp.prefix() {
                 let rel = p.strip_prefix(&root).unwrap_or(p).to_string();
+                if rel == SOUND_OWNERS {
+                    continue;
+                }
                 let name = rel
                     .trim_end_matches('/')
                     .rsplit('/')
@@ -433,6 +461,7 @@ pub async fn list(
                     is_dir: true,
                     size: 0,
                     last_modified: None,
+                    owner: None,
                 });
             }
         }
@@ -449,7 +478,14 @@ pub async fn list(
                 is_dir: false,
                 size: obj.size().unwrap_or(0).max(0) as u64,
                 last_modified: obj.last_modified().map(|d| d.to_string()),
+                owner: None,
             });
+        }
+    }
+    if prefix.trim_end_matches('/') == SOUNDBOARD_FOLDER {
+        let mut owners = st.storage.sound_owners(&room_id, None).await?;
+        for e in entries.iter_mut().filter(|e| !e.is_dir) {
+            e.owner = owners.remove(&e.name);
         }
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
@@ -466,9 +502,10 @@ pub async fn upload_url(
         return Err(ApiError::BadRequest("percorso vuoto".into()));
     }
     check_upload(&st, &member, &path).await?;
-    let room_id = member.room_id;
+    let room_id = member.room_id.clone();
     let key = format!("{}{path}", room_root(&room_id));
     check_free(&st, &path, &key).await?;
+    claim_sound(&st, &member.user.user_id, &room_id, &path).await?;
     let mut op = st
         .storage
         .public
@@ -506,6 +543,14 @@ async fn check_upload(st: &SharedState, member: &RoomMember, path: &str) -> ApiR
     if !path.starts_with("__chat/") && member.power(st).await? < MEMBER_POWER {
         return Err(ApiError::Forbidden);
     }
+    if in_soundboard(path) {
+        let name = sound_name(path).ok_or_else(not_a_sound)?;
+        // Caricare con lo stesso nome vuol dire sostituire il suono di qualcuno.
+        let key = format!("{}{path}", room_root(&member.room_id));
+        if st.storage.exists(&key).await? {
+            check_sound(st, member, name).await?;
+        }
+    }
     let quota = st.cfg.room_quota_bytes;
     if quota > 0 && st.usage.get(&st.storage, &member.room_id).await? >= quota {
         return Err(ApiError::BadRequest(format!(
@@ -513,6 +558,67 @@ async fn check_upload(st: &SharedState, member: &RoomMember, path: &str) -> ApiR
             quota >> 20
         )));
     }
+    Ok(())
+}
+
+/// Chi ha caricato i suoni: un oggetto vuoto `{file}/{MXID codificato}` per suono. Sta nella
+/// chiave e non nei metadati del file perché i file li carica il client con un URL firmato
+/// (le versioni vecchie non manderebbero l'header) e perché così basta un elenco.
+const SOUND_OWNERS: &str = "__soundboard/.owners/";
+
+/// Il percorso è la cartella della soundboard o sta al suo interno.
+fn in_soundboard(path: &str) -> bool {
+    path.split('/').next() == Some(SOUNDBOARD_FOLDER)
+}
+
+/// Nome del file se `path` è un suono (direttamente nella cartella, non nascosto).
+fn sound_name(path: &str) -> Option<&str> {
+    let name = path.strip_prefix(SOUNDBOARD_FOLDER)?.strip_prefix('/')?;
+    (!name.is_empty() && !name.contains('/') && !name.starts_with('.')).then_some(name)
+}
+
+fn not_a_sound() -> ApiError {
+    ApiError::BadRequest("i suoni stanno direttamente nella cartella della soundboard".into())
+}
+
+/// Solo chi ha caricato il suono e i proprietari della stanza.
+async fn check_sound(st: &SharedState, member: &RoomMember, name: &str) -> ApiResult<()> {
+    let owners = st.storage.sound_owners(&member.room_id, Some(name)).await?;
+    let owner = owners.get(name).map(String::as_str);
+    if !shared::can_edit_sound(owner, &member.user.user_id, member.power(st).await?) {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Registra chi carica un suono nuovo. Sostituendone uno resta il primo.
+async fn claim_sound(st: &SharedState, user: &str, room_id: &str, path: &str) -> ApiResult<()> {
+    let Some(name) = sound_name(path) else {
+        return Ok(());
+    };
+    let key = format!("{}{path}", room_root(room_id));
+    if st.storage.exists(&key).await? {
+        return Ok(());
+    }
+    // Un caricamento mai finito può aver lasciato il nome a un altro.
+    st.storage.forget_sound_owner(room_id, name).await?;
+    put_sound_owner(st, room_id, name, user).await
+}
+
+async fn put_sound_owner(st: &SharedState, room_id: &str, name: &str, user: &str) -> ApiResult<()> {
+    st.storage
+        .internal
+        .put_object()
+        .bucket(&st.storage.bucket)
+        .key(format!(
+            "{}{SOUND_OWNERS}{name}/{}",
+            room_root(room_id),
+            urlencoding::encode(user)
+        ))
+        .body(Vec::new().into())
+        .send()
+        .await
+        .map_err(s3_err)?;
     Ok(())
 }
 
@@ -527,7 +633,14 @@ async fn check_manage(st: &SharedState, member: &RoomMember, path: &str) -> ApiR
     if member.power(st).await? < min {
         return Err(ApiError::Forbidden);
     }
-    Ok(())
+    match sound_name(path) {
+        Some(name) => check_sound(st, member, name).await,
+        // La cartella intera, o i dati su chi ha caricato i suoni.
+        None if in_soundboard(path) && member.power(st).await? < shared::OWNER_POWER => {
+            Err(ApiError::Forbidden)
+        }
+        None => Ok(()),
+    }
 }
 
 /// Spazio occupato dalle stanze, tenuto un minuto: per calcolarlo si elencano tutti i file.
@@ -623,6 +736,13 @@ pub async fn multipart_start(
     let key = file_key(&member.room_id, &req.path)?;
     check_upload(&st, &member, &clean_path(&req.path, false)?).await?;
     check_free(&st, &clean_path(&req.path, false)?, &key).await?;
+    claim_sound(
+        &st,
+        &member.user.user_id,
+        &member.room_id,
+        &clean_path(&req.path, false)?,
+    )
+    .await?;
     let s3 = &st.storage.internal;
     let bucket = &st.storage.bucket;
 
@@ -843,6 +963,9 @@ pub async fn create_folder(
     if path.is_empty() {
         return Err(ApiError::BadRequest("nome cartella vuoto".into()));
     }
+    if in_soundboard(&path) && path != SOUNDBOARD_FOLDER {
+        return Err(not_a_sound());
+    }
     if member.power(&st).await? < MEMBER_POWER {
         return Err(ApiError::Forbidden);
     }
@@ -932,6 +1055,12 @@ fn rename_paths(from: &str, to: &str) -> ApiResult<(String, String)> {
             "gli allegati di chat e bacheca non si rinominano: i messaggi che li mostrano non li troverebbero più".into(),
         ));
     }
+    // Un suono resta nella soundboard: fuori si perderebbe chi l'ha caricato.
+    if (in_soundboard(&from) || in_soundboard(&to))
+        && (sound_name(&from).is_none() || sound_name(&to).is_none())
+    {
+        return Err(not_a_sound());
+    }
     if is_dir && to.starts_with(&from) {
         return Err(ApiError::BadRequest(
             "una cartella non può finire dentro sé stessa".into(),
@@ -962,9 +1091,34 @@ pub async fn rename(
     check_manage(&st, &member, &from).await?;
     let RoomMember { user, room_id } = member;
     tracing::info!(user = %user.user_id, room = %room_id, %from, %to, "rinomina di file");
-    detached(async move { rename_keys(&st.storage, &room_root(&room_id), &from, &to).await })
-        .await?;
+    detached(async move {
+        let owner = match sound_name(&from) {
+            Some(name) => st.storage.sound_owners(&room_id, Some(name)).await?,
+            None => HashMap::new(),
+        };
+        rename_keys(&st.storage, &room_root(&room_id), &from, &to).await?;
+        move_sound_owner(&st, &room_id, &from, &to, owner).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Dopo la rinomina di un suono, il nome nuovo resta di chi l'ha caricato (e di nessun altro).
+async fn move_sound_owner(
+    st: &SharedState,
+    room_id: &str,
+    from: &str,
+    to: &str,
+    owner: HashMap<String, String>,
+) -> ApiResult<()> {
+    let (Some(old), Some(new)) = (sound_name(from), sound_name(to)) else {
+        return Ok(());
+    };
+    st.storage.forget_sound_owner(room_id, new).await?;
+    if let Some(user) = owner.get(old) {
+        put_sound_owner(st, room_id, new, user).await?;
+    }
+    st.storage.forget_sound_owner(room_id, old).await
 }
 
 async fn rename_keys(storage: &Storage, root: &str, from: &str, to: &str) -> ApiResult<()> {
@@ -1085,6 +1239,9 @@ pub async fn delete(
             if let Err(e) = s3.delete_object().bucket(bucket).key(key).send().await {
                 tracing::warn!("anteprima di {path}: {}", s3_err(e));
             }
+        }
+        if let Some(name) = sound_name(&path) {
+            st.storage.forget_sound_owner(&room_id, name).await?;
         }
         return Ok(StatusCode::NO_CONTENT);
     }

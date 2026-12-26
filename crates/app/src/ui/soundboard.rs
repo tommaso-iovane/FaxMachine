@@ -2,18 +2,20 @@
 //! stanza, caricati dagli utenti nella cartella `__soundboard` (MP3, al massimo 10 s).
 //! Un clic manda il suono a tutti i partecipanti (e lo suona subito anche qui); ognuno lo
 //! sente col proprio volume e può silenziare la soundboard. Un secondo clic sullo stesso
-//! suono mentre suona lo ferma per tutti.
+//! suono mentre suona lo ferma per tutti. Chi ha caricato un suono e i proprietari della
+//! stanza possono rinominarlo ed eliminarlo («Modifica»).
 use dioxus::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
+use shared::FileEntry;
 
 use crate::{
     store::Store,
-    ui::{call::js, icons::Icon},
+    ui::{call::js, files::name_problem, icons::Icon},
 };
 
 /// Cartella della stanza con i suoni caricati dagli utenti.
-pub const FOLDER: &str = "__soundboard";
+const FOLDER: &str = shared::SOUNDBOARD_FOLDER;
 /// Cartella (nascosta) delle voci di `/say`.
 const SPEECH_FOLDER: &str = "__chat/.say";
 /// Durata massima di un suono caricato.
@@ -198,6 +200,68 @@ async fn duration_of(bytes: &[u8]) -> Option<f64> {
     .as_f64()
 }
 
+/// Un suono della stanza in modifica: nome nuovo ed eliminazione (con conferma).
+#[component]
+fn SoundEditor(room_id: String, sound: FileEntry, on_change: EventHandler<()>) -> Element {
+    let store = use_context::<Store>();
+    let old = title_of(&sound.name);
+    let mut title = use_signal(|| old.clone());
+    let mut busy = use_signal(|| false);
+    let mut confirm = use_signal(|| false);
+    let changed = title.read().trim() != old;
+    let problem = name_problem(&title.read());
+    let (rid, path) = (room_id.clone(), sound.path.clone());
+    let rename = move |e: FormEvent| {
+        e.prevent_default();
+        if busy() || !changed || problem.is_some() {
+            return;
+        }
+        let (rid, path) = (rid.clone(), path.clone());
+        let to = format!("{FOLDER}/{}.mp3", title.peek().trim());
+        busy.set(true);
+        spawn(async move {
+            let ok = store.report(store.api().rename_path(&rid, &path, &to).await);
+            busy.set(false);
+            if ok.is_some() {
+                on_change.call(());
+            }
+        });
+    };
+    let delete = move |_| {
+        let (rid, path) = (room_id.clone(), sound.path.clone());
+        busy.set(true);
+        spawn(async move {
+            let ok = store.report(store.api().delete_path(&rid, &path).await);
+            busy.set(false);
+            confirm.set(false);
+            if ok.is_some() {
+                on_change.call(());
+            }
+        });
+    };
+    rsx! {
+        form { class: "sound-edit", onsubmit: rename,
+            if confirm() {
+                span { class: "sound-edit-ask", "Eliminare «{old}»?" }
+                button { r#type: "button", class: "btn ghost sm", disabled: busy(),
+                    onclick: move |_| confirm.set(false), "Annulla" }
+                button { r#type: "button", class: "btn danger sm", disabled: busy(), onclick: delete, "Elimina" }
+            } else {
+                input { class: "input", value: "{title}", disabled: busy(), maxlength: 60,
+                    "aria-label": "Nome di «{old}»", "aria-invalid": problem.is_some(),
+                    title: problem.unwrap_or_default(),
+                    oninput: move |e| title.set(e.value()) }
+                button { r#type: "submit", class: "icon-btn ghost sm", title: "Salva il nome",
+                    disabled: busy() || !changed || problem.is_some(),
+                    if busy() { Icon { name: "loader", class: "spin" } } else { Icon { name: "check" } }
+                }
+                button { r#type: "button", class: "icon-btn ghost sm danger-hover", title: "Elimina il suono",
+                    disabled: busy(), onclick: move |_| confirm.set(true), Icon { name: "trash" } }
+            }
+        }
+    }
+}
+
 /// Pannello della soundboard, sopra i controlli della chiamata.
 #[component]
 pub fn Soundboard(room_id: String, on_close: EventHandler<()>) -> Element {
@@ -230,7 +294,6 @@ pub fn Soundboard(room_id: String, on_close: EventHandler<()>) -> Element {
                 list.entries
                     .into_iter()
                     .filter(|e| !e.is_dir && e.name.to_lowercase().ends_with(".mp3"))
-                    .map(|e| (e.path, e.name))
                     .collect::<Vec<_>>(),
             )
         }
@@ -267,12 +330,9 @@ pub fn Soundboard(room_id: String, on_close: EventHandler<()>) -> Element {
             }
         });
     };
-    let me = store
-        .client
-        .peek()
-        .as_ref()
-        .and_then(|c| c.user_id().map(|u| u.to_string()))
-        .unwrap_or_default();
+    let me = crate::ui::user::my_id(&store);
+    let power = crate::ui::use_rights(room_id.clone()).power;
+    let mut editing = use_signal(|| false);
 
     let up_rid = room_id.clone();
     let on_upload = move |evt: FormEvent| {
@@ -325,6 +385,18 @@ pub fn Soundboard(room_id: String, on_close: EventHandler<()>) -> Element {
 
     let builtins = builtin();
     let room_sounds = custom.read().clone().flatten().unwrap_or_default();
+    let editable: Vec<_> = room_sounds
+        .iter()
+        .filter(|s| shared::can_edit_sound(s.owner.as_deref(), &me, power))
+        .cloned()
+        .collect();
+    // Eliminato l'ultimo suono modificabile si torna alla griglia.
+    let edit = editing() && !editable.is_empty();
+    let (edit_icon, edit_label) = if edit {
+        ("check", "Fine")
+    } else {
+        ("pencil", "Modifica")
+    };
     rsx! {
         div { class: "popover-backdrop", onclick: move |_| on_close.call(()) }
         div { class: "soundboard", role: "dialog", aria_label: "Soundboard",
@@ -369,9 +441,26 @@ pub fn Soundboard(room_id: String, on_close: EventHandler<()>) -> Element {
                         }
                     }
                 }
-                div { class: "nav-label", span { "Della stanza" } }
+                div { class: "nav-label",
+                    span { "Della stanza" }
+                    if !editable.is_empty() {
+                        button { r#type: "button", class: "btn ghost sm", aria_pressed: "{edit}",
+                            title: "Rinomina o elimina i suoni che puoi modificare",
+                            onclick: move |_| editing.set(!edit),
+                            Icon { name: edit_icon } {edit_label}
+                        }
+                    }
+                }
+                if edit {
+                    div { class: "sound-edit-list",
+                        for s in editable {
+                            SoundEditor { key: "{s.path}", room_id: room_id.clone(), sound: s,
+                                on_change: move |_| custom.restart() }
+                        }
+                    }
+                } else {
                 div { class: "sound-grid",
-                    for (path , name) in room_sounds.clone() {
+                    for (path , name) in room_sounds.into_iter().map(|s| (s.path, s.name)) {
                         button { key: "{path}", r#type: "button",
                             class: if playing().as_deref() == Some(path.as_str()) { "sound-btn custom playing" } else { "sound-btn custom" },
                             title: if playing().as_deref() == Some(path.as_str()) { format!("Ferma «{}»", title_of(&name)) } else { format!("Suona «{}» per tutti", title_of(&name)) },
@@ -404,7 +493,8 @@ pub fn Soundboard(room_id: String, on_close: EventHandler<()>) -> Element {
                             disabled: uploading(), onchange: on_upload }
                     }
                 }
-                p { class: "hint", "MP3 fino a 10 secondi. I suoni della stanza stanno in File → {FOLDER}: da lì si rinominano o si eliminano." }
+                }
+                p { class: "hint", "MP3 fino a 10 secondi. Un suono lo rinominano o eliminano chi l'ha caricato e i proprietari della stanza." }
             }
         }
     }

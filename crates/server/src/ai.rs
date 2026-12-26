@@ -118,7 +118,7 @@ fn check<'a>(
 async fn limited<T>(fut: impl Future<Output = ApiResult<T>>) -> ApiResult<T> {
     tokio::time::timeout(TIMEOUT, fut)
         .await
-        .map_err(|_| ApiError::Upstream("Puter: tempo scaduto".into()))?
+        .map_err(|_| ApiError::Service("Puter non ha finito in tempo: riprova".into()))?
 }
 
 /// Chiama un driver di Puter: `(interfaccia, driver, metodo)`. Restituisce il corpo di una
@@ -219,21 +219,40 @@ fn media_src(r: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Gli errori che l'utente può capire arrivano fino a lui, gli altri solo nei log.
+/// Errore di Puter: il motivo arriva all'utente, il messaggio originale solo nei log (senza,
+/// di un errore restava solo il codice). Un codice più preciso può stare in `errorCode`, con
+/// `code` generico: è così per i testi rifiutati (`bad_request` + `moderation_flagged`).
 fn puter_error(status: u16, v: &Value) -> ApiError {
-    let code = v["error"]["code"]
-        .as_str()
-        .or_else(|| v["code"].as_str())
-        .unwrap_or("sconosciuto");
-    match code {
-        "insufficient_funds" => ApiError::Conflict(
+    let codes: Vec<&str> = [&v["errorCode"], &v["error"]["code"], &v["code"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let message: String = [&v["error"]["message"], &v["message"], &v["error"]]
+        .into_iter()
+        .find_map(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .take(300)
+        .collect();
+    let code = codes.first().copied().unwrap_or("sconosciuto");
+    tracing::warn!(status, code, message, "errore di Puter");
+    let is = |c: &str| codes.contains(&c);
+    if status == 402 || is("insufficient_funds") {
+        ApiError::Conflict(
             "il credito di Puter del server è finito: avvisa un amministratore".into(),
-        ),
-        "moderation_flagged" => {
-            ApiError::BadRequest("testo rifiutato dal filtro dei contenuti".into())
-        }
-        _ if status == 402 => puter_error(0, &json!({ "code": "insufficient_funds" })),
-        _ => ApiError::Upstream(format!("Puter: {status} {code}")),
+        )
+    } else if is("moderation_flagged") {
+        ApiError::BadRequest("testo rifiutato dal filtro dei contenuti".into())
+    } else if status == 401 || is("token_auth_failed") {
+        ApiError::Service("Puter non accetta il token del server: avvisa un amministratore".into())
+    } else if status == 429 || is("upstream_rate_limited") {
+        ApiError::Service("Puter ha troppe richieste: riprova tra poco".into())
+    } else if status == 504 || is("upstream_timeout") {
+        ApiError::Service("Puter non ha finito in tempo: riprova".into())
+    } else {
+        ApiError::Service(format!(
+            "Puter ha risposto con un errore ({status}, {code})"
+        ))
     }
 }
 
@@ -310,11 +329,19 @@ mod tests {
             puter_error(402, &json!({})),
             ApiError::Conflict(_)
         ));
-        let e = puter_error(400, &json!({ "code": "moderation_flagged" }));
+        let e = puter_error(
+            400,
+            &json!({ "code": "bad_request", "errorCode": "moderation_flagged" }),
+        );
         assert!(matches!(e, ApiError::BadRequest(_)));
-        assert!(matches!(
-            puter_error(401, &json!({})),
-            ApiError::Upstream(_)
-        ));
+        // Forma vera di un token sbagliato: `error` è un testo.
+        let v = json!({ "error": "Authentication failed", "code": "token_auth_failed" });
+        assert!(puter_error(401, &v).to_string().contains("token"));
+        let e = puter_error(
+            502,
+            &json!({ "code": "upstream_failed", "message": "segreto" }),
+        );
+        let e = e.to_string();
+        assert!(e.contains("502, upstream_failed") && !e.contains("segreto"));
     }
 }

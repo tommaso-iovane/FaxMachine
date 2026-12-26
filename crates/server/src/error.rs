@@ -19,6 +19,9 @@ pub enum ApiError {
     Conflict(String),
     #[error("troppe richieste: riprova tra poco")]
     TooMany,
+    /// Un servizio esterno ha fallito, con un motivo da mostrare all'utente.
+    #[error("{0}")]
+    Service(String),
     #[error("errore upstream: {0}")]
     Upstream(String),
     #[error(transparent)]
@@ -41,7 +44,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::TooMany => StatusCode::TOO_MANY_REQUESTS,
-            ApiError::Upstream(_) => StatusCode::BAD_GATEWAY,
+            ApiError::Service(_) | ApiError::Upstream(_) => StatusCode::BAD_GATEWAY,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         // I dettagli degli errori interni restano nei log.

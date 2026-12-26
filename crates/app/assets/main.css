@@ -1617,6 +1617,10 @@ label.btn { position: relative; overflow: hidden; }
 .sound-btn.playing { border-color: var(--primary); background: var(--primary-soft); }
 .sound-btn.playing .icon { color: var(--primary-text); }
 .sound-btn.add { border-style: dashed; justify-content: center; color: var(--muted); }
+.sound-edit-list { display: flex; flex-direction: column; gap: .375rem; }
+.sound-edit { display: flex; align-items: center; gap: .375rem; min-width: 0; min-height: 2.25rem; }
+.sound-edit .input { flex: 1; min-width: 0; padding-block: .3rem; font-size: .8125rem; }
+.sound-edit-ask { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .8125rem; }
 .switch-inline { display: inline-flex; align-items: center; gap: .375rem; font-size: .8125rem; cursor: pointer; }
 /* Su schermi stretti i pannelli dei controlli di chiamata occupano la larghezza della barra,
    invece di centrarsi su un pulsante che può stare vicino al bordo. */

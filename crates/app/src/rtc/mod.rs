@@ -94,6 +94,8 @@ pub struct Quality {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Toggle {
     Mic,
+    /// Audio della chiamata: quello che si sente.
+    Audio,
     Cam,
     Screen,
     Hand,
@@ -357,6 +359,8 @@ struct Call {
     prefs: Prefs,
     /// Alta qualità scelta per questa chiamata.
     hd: Quality,
+    /// Audio della chiamata spento: non si sente nessuno.
+    deaf: bool,
     status: &'static str,
 }
 
@@ -580,6 +584,7 @@ impl Actor {
             quality: None,
             prefs: Prefs::default(),
             hd: Quality::default(),
+            deaf: false,
             status: "connected",
         };
         call.apply_prefs(prefs);
@@ -703,11 +708,12 @@ impl Actor {
     }
 }
 
-/// Spegne la riproduzione della traccia se il suo utente è silenziato per sé.
-fn apply_user_mute(identity: &str, track: &RemoteAudioTrack) {
+/// Spegne la riproduzione della traccia se il suo utente è silenziato per sé, o se è spento
+/// l'audio di tutta la chiamata (`deaf`).
+fn apply_user_mute(identity: &str, track: &RemoteAudioTrack, deaf: bool) {
     let user = identity.split('|').next().unwrap_or(identity);
     let muted = muted_users().lock().is_ok_and(|m| m.contains(user));
-    track.rtc_track().set_enabled(!muted);
+    track.rtc_track().set_enabled(!muted && !deaf);
 }
 
 /// Utente di un partecipante, dall'identità `mxid|nanos` firmata dal backend nel token. Il
@@ -811,6 +817,7 @@ impl Call {
             cam: me.cam,
             screen: me.screen,
             hand: me.hand > 0.0,
+            deaf: self.deaf,
             hd_cam: self.hd.cam,
             hd_screen: self.hd.screen,
             participants,
@@ -829,9 +836,10 @@ impl Call {
         }
     }
 
-    /// Per i remoti con un misuratore vale la misura locale, altrimenti il server.
+    /// Per i remoti con un misuratore vale la misura locale, altrimenti il server (anche con
+    /// l'audio spento: le tracce ferme si misurano come silenzio).
     fn is_speaking(&self, identity: &str) -> bool {
-        if self.meters.values().any(|(who, _)| who == identity) {
+        if !self.deaf && self.meters.values().any(|(who, _)| who == identity) {
             self.heard.contains(identity)
         } else {
             self.speaking.contains(identity)
@@ -846,7 +854,7 @@ impl Call {
         me: mpsc::UnboundedSender<Cmd>,
     ) {
         self.remove_meter(&sid);
-        apply_user_mute(&identity, &track);
+        apply_user_mute(&identity, &track, self.deaf);
         self.audio_tracks
             .insert(sid.clone(), (identity.clone(), track.clone()));
         let task = tokio::spawn(meter(track, identity.clone(), me));
@@ -855,7 +863,7 @@ impl Call {
 
     fn apply_user_audio(&self) {
         for (identity, track) in self.audio_tracks.values() {
-            apply_user_mute(identity, track);
+            apply_user_mute(identity, track, self.deaf);
         }
     }
 
@@ -906,6 +914,11 @@ impl Call {
                 }
                 None => self.publish_mic().await.map(|_| true),
             },
+            Toggle::Audio => {
+                self.deaf = !self.deaf;
+                self.apply_user_audio();
+                Ok(self.deaf)
+            }
             Toggle::Cam => {
                 if let Some(v) = self.cam.take() {
                     self.unpublish(v).await;

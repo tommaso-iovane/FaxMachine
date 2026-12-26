@@ -201,7 +201,15 @@ async fn s3(State(f): State<Shared>, m: Method, uri: Uri, h: HeaderMap, body: By
                 .objects
                 .keys()
                 .filter(|k| k.starts_with(prefix))
-                .map(|k| format!("<Contents><Key>{k}</Key><Size>1</Size></Contents>"))
+                // Con il delimitatore, ciò che sta più in basso si riduce alla sua cartella.
+                .map(|k| match k[prefix.len()..].split_once('/') {
+                    Some((dir, _)) if q.contains_key("delimiter") => {
+                        format!("<CommonPrefixes><Prefix>{prefix}{dir}/</Prefix></CommonPrefixes>")
+                    }
+                    _ => format!("<Contents><Key>{k}</Key><Size>1</Size></Contents>"),
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .collect();
             xml(
                 StatusCode::OK,
@@ -214,7 +222,11 @@ async fn s3(State(f): State<Shared>, m: Method, uri: Uri, h: HeaderMap, body: By
             .into_response()
         }
         "PUT" => {
-            let src = dec(h["x-amz-copy-source"].to_str().unwrap());
+            let Some(src) = h.get("x-amz-copy-source") else {
+                g.objects.insert(key, String::new());
+                return StatusCode::OK.into_response();
+            };
+            let src = dec(src.to_str().unwrap());
             let src = src.strip_prefix("fax/").unwrap();
             if g.stuck.contains(src) {
                 return err(StatusCode::FORBIDDEN, "AccessDenied");
@@ -688,6 +700,72 @@ async fn rinomina_di_un_file_senza_anteprime() {
     // Un errore di S3 non vuol dire «nome libero».
     e.fake().stuck.insert(key("d.png"));
     assert_eq!(go(ren("b.png", "d.png")).await.0, 502);
+}
+
+#[tokio::test]
+async fn suoni_di_chi_li_carica() {
+    let e = env().await;
+    let (capo, mod_, membro) = (
+        e.login("@capo:x").await,
+        e.login("@mod:x").await,
+        e.login("@membro:x").await,
+    );
+    let up = |t: &str, p: &str| {
+        let (e, t, body) = (&e, t.to_string(), json!({ "path": p }));
+        async move { e.room(&t, "POST", "/files/upload-url", Some(body)).await.0 }
+    };
+    let ren = |t: &str, from: &str, to: &str| {
+        let body = json!({ "from": format!("__soundboard/{from}"), "to": to });
+        let (e, t) = (&e, t.to_string());
+        async move { e.room(&t, "POST", "/files/rename", Some(body)).await.0 }
+    };
+    let del = |t: &str, p: &str| {
+        let (e, t, path) = (&e, t.to_string(), format!("/files?path=__soundboard/{p}"));
+        async move { e.room(&t, "DELETE", &path, None).await.0 }
+    };
+    // Il client carica il file con l'URL ricevuto: qui lo si aggiunge a mano.
+    assert_eq!(up(&membro, "__soundboard/a.mp3").await, 200);
+    e.put_objects(&["__soundboard/a.mp3", "__soundboard/vecchio.mp3"]);
+
+    let (_, v) = e
+        .room(&membro, "GET", "/files?path=__soundboard/", None)
+        .await;
+    let owner = |v: &Value, name: &str| {
+        let l = v["entries"].as_array().unwrap();
+        let f = l.iter().find(|f| f["name"] == name);
+        f.unwrap_or_else(|| panic!("{name}: {v}"))["owner"].clone()
+    };
+    assert_eq!(owner(&v, "a.mp3"), "@membro:x");
+    assert_eq!(v["entries"].as_array().unwrap().len(), 2, "solo i suoni");
+    assert_eq!(owner(&v, "vecchio.mp3"), Value::Null);
+
+    // Un moderatore non è né chi l'ha caricato né un proprietario.
+    assert_eq!(up(&mod_, "__soundboard/a.mp3").await, 403, "sostituzione");
+    assert_eq!(ren(&mod_, "a.mp3", "__soundboard/b.mp3").await, 403);
+    assert_eq!(del(&mod_, "a.mp3").await, 403);
+    assert_eq!(del(&membro, "vecchio.mp3").await, 403, "caricato da ignoti");
+    assert_eq!(del(&mod_, "").await, 403, "tutta la cartella");
+    // Nessuno si attribuisce un suono scrivendo tra i dati dei proprietari.
+    let falso = "__soundboard/.owners/vecchio.mp3/%40mod%3Ax";
+    assert_eq!(up(&mod_, falso).await, 400);
+    let dir = Some(json!({ "path": "__soundboard/.owners/vecchio.mp3/x" }));
+    assert_eq!(e.room(&mod_, "POST", "/folders", dir).await.0, 400);
+    assert_eq!(ren(&membro, "a.mp3", "a.mp3").await, 400, "fuori");
+
+    // La rinomina conserva chi l'ha caricato, anche se la fa il proprietario della stanza.
+    assert_eq!(ren(&capo, "a.mp3", "__soundboard/b.mp3").await, 204);
+    assert_eq!(ren(&membro, "b.mp3", "__soundboard/c.mp3").await, 204);
+    assert_eq!(up(&membro, "__soundboard/c.mp3").await, 200, "sostituzione");
+    assert_eq!(del(&membro, "c.mp3").await, 204);
+    assert_eq!(del(&capo, "vecchio.mp3").await, 204);
+    assert_eq!(e.objects(), [""; 0], "nessun resto");
+
+    // Un nome liberato è di chi lo ricarica.
+    assert_eq!(up(&membro, "__soundboard/d.mp3").await, 200);
+    assert_eq!(up(&mod_, "__soundboard/d.mp3").await, 200);
+    e.put_objects(&["__soundboard/d.mp3"]);
+    assert_eq!(del(&membro, "d.mp3").await, 403);
+    assert_eq!(del(&mod_, "d.mp3").await, 204);
 }
 
 #[tokio::test]

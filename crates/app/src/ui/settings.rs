@@ -1007,6 +1007,8 @@ fn CallSettingsCard() -> Element {
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 struct SoundPrefs {
     calls: bool,
+    /// Suoni delle azioni in chiamata (microfono, chi entra e chi esce…).
+    cues: bool,
     /// `all`, `direct` (messaggi diretti e menzioni) o `none`.
     messages: String,
     system: bool,
@@ -1080,6 +1082,10 @@ fn NotificationsCard() -> Element {
                     text: "Squilla quando qualcuno ti chiama in un messaggio diretto o avvia una chiamata in una stanza.",
                     checked: p.calls,
                     onchange: move |v: bool| update(Box::new(move |p| p.calls = v)) }
+                SwitchRow { title: "Suoni durante la chiamata",
+                    text: "Un suono breve quando accendi o spegni microfono e audio, quando qualcuno entra, esce, condivide lo schermo o alza la mano.",
+                    checked: p.cues,
+                    onchange: move |v: bool| update(Box::new(move |p| p.cues = v)) }
                 if system_ok() {
                     SwitchRow { title: "Notifiche di sistema",
                         text: "Mostra un avviso del sistema operativo quando l'app non è in primo piano.",

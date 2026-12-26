@@ -90,6 +90,10 @@
   // Alta qualità (1080p, più banda) della camera e della condivisione schermo: scelta
   // per la sola chiamata in corso, spenta a ogni ingresso.
   let hd = { cam: false, screen: false };
+  // Audio della chiamata spento (non si sente nessuno): anche questo vale per la sola
+  // chiamata in corso. Nelle chiamate native lo dice Rust.
+  let deaf = false;
+  function isDeaf() { return nat ? !!nat.deaf : deaf; }
 
   function ensureDom() {
     if (stage) return;
@@ -190,6 +194,7 @@
       cam: !!(lp && lp.isCameraEnabled),
       screen: !!(lp && lp.isScreenShareEnabled),
       hand: !!(lp && handOf(lp)),
+      deaf,
       hd_cam: hd.cam,
       hd_screen: hd.screen,
       participants: participants().map((p) => ({
@@ -636,8 +641,9 @@
     const a = track.attach();
     a.dataset.sid = track.sid;
     a.dataset.user = participant ? mxid(participant) : "";
+    a.addEventListener("volumechange", keepSilent);
     audioHost.appendChild(a);
-    setElementGain(a, (prefs().volume / 100) * userGain(a.dataset.user));
+    setElementGain(a, callGain(a.dataset.user));
   }
 
   // ---------- amplificazione oltre il 100% ----------
@@ -651,15 +657,26 @@
   function setElementGain(a, g) {
     if (!(g > 1)) {
       dropBoost(a);
-      a.muted = false;
-      a.volume = Math.max(0, Math.min(1, g || 0));
+      setElementVolume(a, Math.max(0, g || 0));
       return;
     }
     const b = boosts.get(a) || makeBoost(a);
-    if (!b) { a.muted = false; a.volume = 1; return; }
-    a.muted = true;
-    a.volume = 1;
-    b.gain.gain.value = g;
+    setElementVolume(a, b ? 0 : 1);
+    if (b) b.gain.gain.value = g;
+  }
+  // Un elemento da non sentire ha volume 0 *e* muto. Il solo muto non basta: a ogni
+  // accensione del microfono (e condivisione dello schermo con audio) livekit-client chiama
+  // `startAudio`, che mette `muted = false` su tutti gli elementi; oltre il 100% si
+  // sentivano così insieme l'originale e la copia amplificata, come un'eco. Il solo volume
+  // non basta su iOS, dove è in sola lettura: lì il muto lo rimette `keepSilent`.
+  const silent = new WeakSet();
+  function setElementVolume(a, v) {
+    if (v > 0) silent.delete(a); else silent.add(a);
+    a.volume = v;
+    a.muted = !(v > 0);
+  }
+  function keepSilent(e) {
+    if (silent.has(e.target) && !e.target.muted) e.target.muted = true;
   }
   function makeBoost(a) {
     const stream = a.srcObject;
@@ -715,10 +732,13 @@
     if (u.muted) return 0;
     return Math.max(0, Math.min(MAX_USER_VOLUME, u.volume == null ? 100 : u.volume)) / 100;
   }
+  // Volume di una persona in questa chiamata: generale × suo, o niente con l'audio spento.
+  function callGain(user) {
+    return isDeaf() ? 0 : (prefs().volume / 100) * userGain(user || "");
+  }
   function applyVolumes() {
     if (!audioHost) return;
-    const g = prefs().volume / 100;
-    for (const a of audioHost.querySelectorAll("audio:not([data-boost])")) setElementGain(a, g * userGain(a.dataset.user || ""));
+    for (const a of audioHost.querySelectorAll("audio:not([data-boost])")) setElementGain(a, callGain(a.dataset.user));
   }
   function setUserAudio(user, patch) {
     const all = userAudio();
@@ -739,7 +759,7 @@
   const SB_TOPIC = "soundboard";
   const SB_MAX_MS = 10000;
   const SAY_MAX_MS = 30000;    // testo letto con /say ({ say: true })
-  let sbPlaying = [];          // { a, from, key, name, timer }
+  let sbPlaying = [];          // { a, from, key, name, own, timer }
   function sbKey(msg) { return String(msg.key || msg.id || msg.url || ""); }
   function sbOf(user) { return sbPlaying.find((x) => x.from && x.from === user) || null; }
   function sbDone(entry) {
@@ -764,7 +784,7 @@
     if (msg.t === "sb-stop") { stopSoundsOf(msg.from, sbKey(msg)); return true; }
     if (msg.t !== "sb") return false;
     const pr = prefs();
-    if (pr.soundboardMuted && !own) return false;
+    if ((pr.soundboardMuted || isDeaf()) && !own) return false;
     const url = soundUrl(msg);
     // I suoni della stanza sono URL dello storage: solo http(s), niente altri schemi.
     if (!url || (msg.url && !/^https?:\/\//.test(msg.url))) return false;
@@ -772,7 +792,7 @@
     stopSoundsOf(msg.from);
     const a = new Audio(url);
     a.volume = (pr.volume / 100) * (pr.soundboardVolume == null ? 0.8 : pr.soundboardVolume / 100);
-    const entry = { a, from: String(msg.from || ""), key: sbKey(msg), name: String(msg.name || "").slice(0, 60), timer: 0 };
+    const entry = { a, from: String(msg.from || ""), key: sbKey(msg), name: String(msg.name || "").slice(0, 60), own: !!own, timer: 0 };
     // Al massimo 10 secondi, come i suoni caricati dagli utenti (30 per /say).
     entry.timer = setTimeout(() => sbDone(entry), msg.say ? SAY_MAX_MS : SB_MAX_MS);
     a.addEventListener("ended", () => sbDone(entry));
@@ -786,6 +806,9 @@
   }
   function stopSounds() {
     for (const x of sbPlaying.slice()) sbDone(x);
+  }
+  function stopOthersSounds() {
+    for (const x of sbPlaying.slice()) if (!x.own) sbDone(x);
   }
   // Prima la parte locale: il proprio suono parte (o si ferma) subito, senza aspettare la
   // rete. Restituisce il messaggio da mandare agli altri: il suono, o il suo stop se era
@@ -828,6 +851,7 @@
     pin = null;
     knownScreens = new Set();
     hd = { cam: false, screen: false };
+    deaf = false;
     const pr = prefs();
     const VP = LK.VideoPresets || {};
     const r = new LK.Room({
@@ -936,6 +960,7 @@
     stopMeters();
     pin = null;
     hd = { cam: false, screen: false };
+    deaf = false;
     render();
     dropAllBoosts();
     if (audioHost) audioHost.innerHTML = "";
@@ -968,6 +993,17 @@
     }
     changed();
     return p.isMicrophoneEnabled;
+  }
+
+  // Spegne o riaccende l'audio di tutta la chiamata, soundboard degli altri compresa. Il
+  // proprio microfono non cambia.
+  function toggleAudio() {
+    lp();
+    deaf = !deaf;
+    applyVolumes();
+    if (deaf) stopOthersSounds();
+    changed();
+    return deaf;
   }
 
   async function toggleCam() {
@@ -1230,7 +1266,9 @@
       return true;
     }
     if (!nat) { pin = null; knownScreens = new Set(); }
+    const wasDeaf = !!(nat && nat.deaf);
     nat = st;
+    if (nat.deaf && !wasDeaf) stopOthersSounds();
     status = st.status;
     changed();
     return true;
@@ -1426,7 +1464,7 @@
   }
 
   window.faxCall = {
-    join, leave, toggleMic, toggleCam, toggleScreen, toggleHand, lowerHand, setQuality,
+    join, leave, toggleMic, toggleAudio, toggleCam, toggleScreen, toggleHand, lowerHand, setQuality,
     mount, unmount, showGrid, subscribe, nativeState, state: () => (room ? snapshot() : { status }),
     prefs, setPrefs, devices, startMicTest, stopMicTest, testSpeaker,
     userAudio, setUserAudio, playSound, sendSound, localSound, soundEnded,

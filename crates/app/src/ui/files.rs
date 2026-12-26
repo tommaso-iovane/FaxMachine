@@ -3,7 +3,7 @@ use dioxus::{html::HasFileData, prelude::*};
 
 use std::collections::HashSet;
 
-use shared::{FileEntry, MEMBER_POWER, MODERATOR_POWER};
+use shared::{FileEntry, MEMBER_POWER, MODERATOR_POWER, SOUNDBOARD_FOLDER, can_edit_sound};
 
 use crate::{
     matrix::{self, CHAT_FOLDER, POSTS_FOLDER},
@@ -180,14 +180,22 @@ fn inside(path: &str, folder: &str) -> bool {
 }
 
 /// Gli allegati di chat e bacheca non si rinominano: i messaggi e i post puntano ai percorsi
-/// (il server lo rifiuta comunque). Gli ospiti non rinominano niente.
-fn renamable(path: &str, power: i64) -> bool {
-    power >= MEMBER_POWER && !inside(path, CHAT_FOLDER) && !inside(path, POSTS_FOLDER)
+/// (il server lo rifiuta comunque). Gli ospiti non rinominano niente. I suoni della
+/// soundboard li rinominano solo chi li ha caricati e i proprietari; la cartella nessuno.
+fn renamable(f: &FileEntry, power: i64, me: &str) -> bool {
+    if inside(&f.path, SOUNDBOARD_FOLDER) {
+        return !f.is_dir && can_edit_sound(f.owner.as_deref(), me, power);
+    }
+    power >= MEMBER_POWER && !inside(&f.path, CHAT_FOLDER) && !inside(&f.path, POSTS_FOLDER)
 }
 
-/// Eliminano i membri; gli allegati di chat e bacheca solo i moderatori.
-fn deletable(path: &str, power: i64) -> bool {
-    let attachments = inside(path, CHAT_FOLDER) || inside(path, POSTS_FOLDER);
+/// Eliminano i membri; gli allegati di chat e bacheca solo i moderatori, i suoni della
+/// soundboard solo chi li ha caricati e i proprietari.
+fn deletable(f: &FileEntry, power: i64, me: &str) -> bool {
+    if inside(&f.path, SOUNDBOARD_FOLDER) {
+        return can_edit_sound(f.owner.as_deref().filter(|_| !f.is_dir), me, power);
+    }
+    let attachments = inside(&f.path, CHAT_FOLDER) || inside(&f.path, POSTS_FOLDER);
     power
         >= if attachments {
             MODERATOR_POWER
@@ -212,7 +220,7 @@ fn renamed_path(entry: &FileEntry, name: &str) -> String {
 }
 
 /// Problema del nome scelto in una rinomina, da mostrare sotto il campo.
-fn name_problem(name: &str) -> Option<&'static str> {
+pub(crate) fn name_problem(name: &str) -> Option<&'static str> {
     let n = name.trim();
     if n.is_empty() {
         Some("Il nome non può essere vuoto.")
@@ -292,6 +300,7 @@ pub fn Files(room_id: String) -> Element {
 
     let mut preview = use_signal(|| None::<FileEntry>);
     let power = crate::ui::use_rights(room_id.clone()).power;
+    let me = crate::ui::user::my_id(&store);
 
     let rid = room_id.clone();
     let mut listing = use_resource(move || {
@@ -436,6 +445,7 @@ pub fn Files(room_id: String) -> Element {
                     room_id: menu_rid.clone(),
                     menu: m,
                     power,
+                    me: me.clone(),
                     on_close: move |_| menu.set(None),
                     on_open: move |f: FileEntry| {
                         if f.is_dir { prefix.set(f.path.clone()) } else { preview.set(Some(f)) }
@@ -574,7 +584,7 @@ pub fn Files(room_id: String) -> Element {
                                                     }
                                                 }
                                             } else if renaming().as_ref().is_none_or(|(p, _)| *p != f.path) {
-                                                if renamable(&f.path, power) {
+                                                if renamable(&f, power, &me) {
                                                     button { class: "icon-btn ghost sm", title: "Rinomina",
                                                         onclick: {
                                                             let f = f.clone();
@@ -583,7 +593,7 @@ pub fn Files(room_id: String) -> Element {
                                                         Icon { name: "pencil" }
                                                     }
                                                 }
-                                                if deletable(&f.path, power) {
+                                                if deletable(&f, power, &me) {
                                                     button { class: "icon-btn ghost sm danger-hover", title: "Elimina",
                                                         onclick: { let p = f.path.clone(); move |_| confirm_delete.set(Some(p.clone())) },
                                                         Icon { name: "trash" }
@@ -663,6 +673,8 @@ fn FileContextMenu(
     menu: FileMenu,
     /// Livello di potere dell'utente nella stanza.
     power: i64,
+    /// MXID dell'utente.
+    me: String,
     on_close: EventHandler<()>,
     on_open: EventHandler<FileEntry>,
     on_rename: EventHandler<FileEntry>,
@@ -711,13 +723,13 @@ fn FileContextMenu(
                     Icon { name: "download" } "Scarica"
                 }
             }
-            if renamable(&f.path, power) {
+            if renamable(&f, power, &me) {
                 button { r#type: "button", class: "menu-item", role: "menuitem",
                     onclick: move |_| { on_close.call(()); on_rename.call(f2.clone()); },
                     Icon { name: "pencil" } "Rinomina"
                 }
             }
-            if deletable(&f.path, power) {
+            if deletable(&f, power, &me) {
                 div { class: "menu-sep" }
                 button { r#type: "button", class: "menu-item danger", role: "menuitem",
                     onclick: move |_| { on_close.call(()); on_delete.call(f3.clone()); },
@@ -884,7 +896,12 @@ mod tests {
             is_dir,
             size: 0,
             last_modified: None,
+            owner: None,
         }
+    }
+
+    fn file(path: &str) -> FileEntry {
+        entry(path, path.ends_with('/'))
     }
 
     #[test]
@@ -899,23 +916,38 @@ mod tests {
         assert!(name_problem(".env").is_some());
         assert!(name_problem("  ").is_some());
         assert!(name_problem("nuovo nome.pdf").is_none());
-        assert!(!renamable("__chat/x.png", 100));
-        assert!(!renamable("__chat/", 100));
-        assert!(!renamable("__posts/x.png", 100));
-        assert!(renamable("docs/__chat.txt", 0));
-        assert!(!renamable("docs/a.txt", -10));
+        assert!(!renamable(&file("__chat/x.png"), 100, "@io:x"));
+        assert!(!renamable(&file("__chat/"), 100, "@io:x"));
+        assert!(!renamable(&file("__posts/x.png"), 100, "@io:x"));
+        assert!(renamable(&file("docs/__chat.txt"), 0, "@io:x"));
+        assert!(!renamable(&file("docs/a.txt"), -10, "@io:x"));
     }
 
     #[test]
     fn permessi_sui_file() {
-        assert!(deletable("docs/a.txt", 0));
-        assert!(!deletable("docs/a.txt", -10));
-        assert!(!deletable("__chat/a.png", 0));
-        assert!(!deletable("__posts/", 0));
-        assert!(deletable("__chat/a.png", 50));
+        assert!(deletable(&file("docs/a.txt"), 0, "@io:x"));
+        assert!(!deletable(&file("docs/a.txt"), -10, "@io:x"));
+        assert!(!deletable(&file("__chat/a.png"), 0, "@io:x"));
+        assert!(!deletable(&file("__posts/"), 0, "@io:x"));
+        assert!(deletable(&file("__chat/a.png"), 50, "@io:x"));
         assert!(can_upload("__chat/", -10));
         assert!(!can_upload("", -10));
         assert!(!can_upload("__soundboard/", -10));
         assert!(can_upload("docs/", 0));
+    }
+
+    #[test]
+    fn suoni_solo_di_chi_li_carica() {
+        let mut f = file("__soundboard/a.mp3");
+        let both =
+            |f: &FileEntry, power| (renamable(f, power, "@io:x"), deletable(f, power, "@io:x"));
+        assert_eq!(both(&f, 50), (false, false));
+        assert_eq!(both(&f, 100), (true, true));
+        f.owner = Some("@io:x".into());
+        assert_eq!(both(&f, 0), (true, true));
+        assert_eq!(both(&f, -10), (false, false));
+        let dir = file("__soundboard/");
+        assert_eq!(both(&dir, 50), (false, false));
+        assert_eq!(both(&dir, 100), (false, true));
     }
 }

@@ -63,6 +63,8 @@ pub struct MediaState {
     pub cam: bool,
     pub screen: bool,
     pub hand: bool,
+    /// Audio della chiamata spento: non si sente nessuno.
+    pub deaf: bool,
     pub participants: Vec<Participant>,
     /// Qualità della propria connessione secondo il server: `excellent`, `good`,
     /// `poor`, `lost`, oppure vuota se non ancora nota.
@@ -325,7 +327,14 @@ async fn listen(mut store: Store, generation: u64) {
         }
         if st.status == "idle" {
             store.call.write().reset();
+            play_cue("leave");
             break;
+        }
+        if first {
+            play_cue("join");
+        } else if let Some(c) = cues(&store.call.peek().media, &st).first() {
+            // Uno solo per volta: più cambi insieme sarebbero un accordo confuso.
+            play_cue(c);
         }
         let prev = store.call.peek().media.participants.clone();
         let mut notices = Vec::new();
@@ -364,6 +373,59 @@ async fn listen(mut store: Store, generation: u64) {
             notify(store, notices.join(" · "));
         }
     }
+}
+
+/// Suoni (di `sounds.js`) da fare quando lo stato della chiamata passa da `old` a `new`.
+/// Con l'audio spento restano solo quelli delle proprie azioni.
+fn cues(old: &MediaState, new: &MediaState) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    // Riconnettendosi i partecipanti spariscono e tornano: non è entrato né uscito nessuno.
+    if old.status != "connected" || new.status != "connected" {
+        return out;
+    }
+    let mut on_off = |was: bool, is: bool, on: &'static str, off: &'static str| {
+        if was != is {
+            out.push(if is { on } else { off });
+        }
+    };
+    on_off(!old.deaf, !new.deaf, "audio-on", "audio-off");
+    on_off(old.mic, new.mic, "mic-on", "mic-off");
+    on_off(old.screen, new.screen, "screen-on", "screen-off");
+    on_off(old.hand, new.hand, "hand", "");
+    out.retain(|c| !c.is_empty());
+    if new.deaf {
+        return out;
+    }
+    let others = |st: &MediaState| -> Vec<Participant> {
+        let l = st.participants.iter().filter(|p| !p.local);
+        l.cloned().collect()
+    };
+    let (was, is) = (others(old), others(new));
+    let missing = |a: &[Participant], b: &[Participant]| {
+        a.iter().any(|p| !b.iter().any(|q| q.user == p.user))
+    };
+    if missing(&is, &was) {
+        out.push("peer-join");
+    }
+    if missing(&was, &is) {
+        out.push("peer-leave");
+    }
+    // Di chi c'era già: chi entra con lo schermo condiviso ha già il suo suono.
+    let started = |f: fn(&Participant) -> bool| {
+        is.iter()
+            .any(|p| f(p) && was.iter().any(|q| q.id == p.id && !f(q)))
+    };
+    if started(|p| p.screen) {
+        out.push("screen-on");
+    }
+    if started(|p| p.hand > 0.0) {
+        out.push("hand");
+    }
+    out
+}
+
+fn play_cue(name: &str) {
+    document::eval(&format!("window.faxSound && window.faxSound.cue('{name}')"));
 }
 
 fn notify(mut store: Store, text: String) {
@@ -428,6 +490,9 @@ pub async fn leave_call(mut store: Store) {
     if store.call.peek().room_id.is_none() {
         return;
     }
+    if store.call.peek().ready_room().is_some() {
+        play_cue("leave");
+    }
     // Il media si chiude in un task a parte: il reset smonta la vista che ha
     // avviato questo task, e col motore nativo l'uscita può dover attendere una
     // connessione ancora in corso. Lo stato si azzera subito, così «Esci»
@@ -467,6 +532,7 @@ await new Promise(() => {});"#,
         };
         match k.as_str() {
             "mic" if ready => toggle(store, "toggleMic").await,
+            "audio" if ready => toggle(store, "toggleAudio").await,
             "cam" if ready && (*store.has_camera.peek() || store.call.peek().media.cam) => {
                 toggle(store, "toggleCam").await
             }
@@ -580,6 +646,7 @@ pub(crate) mod backend {
             use crate::rtc::Toggle;
             let t = match what {
                 "toggleMic" => Toggle::Mic,
+                "toggleAudio" => Toggle::Audio,
                 "toggleCam" => Toggle::Cam,
                 "toggleScreen" => Toggle::Screen,
                 "toggleHand" => Toggle::Hand,
@@ -1022,6 +1089,11 @@ fn CallView(room_id: String) -> Element {
                             state: pick(m.mic, "", "off"), disabled: !ready, shortcut: keys.label(Action::Mic),
                             onclick: move |_| { spawn(toggle(store, "toggleMic")); },
                             Icon { name: pick(m.mic, "mic", "mic-off") }
+                        }
+                        Ctl { label: if m.deaf { "Riattiva audio" } else { "Disattiva audio" },
+                            state: pick(m.deaf, "off", ""), disabled: !ready, shortcut: keys.label(Action::Audio),
+                            onclick: move |_| { spawn(toggle(store, "toggleAudio")); },
+                            Icon { name: pick(m.deaf, "headphones-off", "headphones") }
                         }
                         // Senza webcam niente pulsante (resta se la camera è accesa, per spegnerla).
                         if has_camera || m.cam {
@@ -1769,6 +1841,11 @@ pub fn CallDock() -> Element {
                     onclick: move |_| { spawn(toggle(store, "toggleMic")); },
                     Icon { name: pick(m.mic, "mic", "mic-off") }
                 }
+                button { r#type: "button", class: if m.deaf { "icon-btn ghost sm off" } else { "icon-btn ghost sm" },
+                    title: hint(if m.deaf { "Riattiva l'audio della chiamata" } else { "Disattiva l'audio della chiamata" }, &keys, Action::Audio), disabled: !ready,
+                    onclick: move |_| { spawn(toggle(store, "toggleAudio")); },
+                    Icon { name: pick(m.deaf, "headphones-off", "headphones") }
+                }
                 if *store.has_camera.read() || m.cam {
                     button { r#type: "button", class: if m.cam { "icon-btn ghost sm" } else { "icon-btn ghost sm off" },
                         title: hint(if m.cam { "Spegni camera" } else { "Accendi camera" }, &keys, Action::Cam), disabled: !ready,
@@ -1895,6 +1972,56 @@ mod tests {
             "could not establish pc connection"
         );
         assert_eq!(js_message("boom"), "boom");
+    }
+
+    #[test]
+    fn suoni_delle_azioni() {
+        let person = |user: &str, screen: bool| Participant {
+            id: format!("{user}|1"),
+            user: user.into(),
+            screen,
+            ..Default::default()
+        };
+        let base = MediaState {
+            status: "connected".into(),
+            participants: vec![person("@a:x", false)],
+            ..Default::default()
+        };
+        let with = |f: fn(&mut MediaState)| {
+            let mut st = base.clone();
+            f(&mut st);
+            st
+        };
+        assert!(cues(&base, &base).is_empty());
+        assert_eq!(cues(&base, &with(|s| s.mic = true)), ["mic-on"]);
+        assert_eq!(cues(&with(|s| s.mic = true), &base), ["mic-off"]);
+        let deaf = with(|s| s.deaf = true);
+        assert_eq!(cues(&base, &deaf), ["audio-off"]);
+        assert_eq!(cues(&deaf, &base), ["audio-on"]);
+        assert_eq!(cues(&base, &with(|s| s.hand = true)), ["hand"]);
+        assert!(cues(&with(|s| s.hand = true), &base).is_empty());
+
+        let alone = with(|s| s.participants.clear());
+        assert_eq!(cues(&alone, &base), ["peer-join"]);
+        assert_eq!(cues(&base, &alone), ["peer-leave"]);
+        let sharing = MediaState {
+            participants: vec![person("@a:x", true)],
+            ..base.clone()
+        };
+        assert_eq!(cues(&base, &sharing), ["screen-on"]);
+        assert_eq!(cues(&alone, &sharing), ["peer-join"], "uno solo");
+        // Audio spento: degli altri non si sente niente.
+        let quiet = MediaState {
+            deaf: true,
+            ..alone.clone()
+        };
+        assert!(cues(&quiet, &deaf).is_empty());
+        // Una riconnessione svuota la lista per un momento.
+        let lost = MediaState {
+            status: "reconnecting".into(),
+            ..alone.clone()
+        };
+        assert!(cues(&base, &lost).is_empty() && cues(&lost, &base).is_empty());
     }
 
     #[test]

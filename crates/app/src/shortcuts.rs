@@ -89,16 +89,19 @@ fn key_name(code: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Mic,
+    /// Audio della chiamata (quello che si sente).
+    Audio,
     Cam,
     Leave,
 }
 
 impl Action {
-    pub const ALL: [Action; 3] = [Action::Mic, Action::Cam, Action::Leave];
+    pub const ALL: [Action; 4] = [Action::Mic, Action::Audio, Action::Cam, Action::Leave];
 
     pub fn label(self) -> &'static str {
         match self {
             Action::Mic => "Silenzia / attiva il microfono",
+            Action::Audio => "Disattiva / riattiva l'audio della chiamata",
             Action::Cam => "Accendi / spegni la camera",
             Action::Leave => "Esci dalla chiamata",
         }
@@ -108,6 +111,7 @@ impl Action {
     pub fn id(self) -> &'static str {
         match self {
             Action::Mic => "mic",
+            Action::Audio => "audio",
             Action::Cam => "cam",
             Action::Leave => "leave",
         }
@@ -119,6 +123,7 @@ impl Action {
 #[serde(default)]
 pub struct Shortcuts {
     pub mic: Option<Combo>,
+    pub audio: Option<Combo>,
     pub cam: Option<Combo>,
     pub leave: Option<Combo>,
 }
@@ -127,6 +132,7 @@ impl Default for Shortcuts {
     fn default() -> Self {
         Shortcuts {
             mic: Some(Combo::ctrl_shift("KeyM")),
+            audio: Some(Combo::ctrl_shift("KeyD")),
             cam: Some(Combo::ctrl_shift("KeyE")),
             leave: Some(Combo::ctrl_shift("KeyH")),
         }
@@ -137,6 +143,7 @@ impl Shortcuts {
     pub fn get(&self, a: Action) -> Option<&Combo> {
         match a {
             Action::Mic => self.mic.as_ref(),
+            Action::Audio => self.audio.as_ref(),
             Action::Cam => self.cam.as_ref(),
             Action::Leave => self.leave.as_ref(),
         }
@@ -146,6 +153,7 @@ impl Shortcuts {
     pub fn set(&mut self, a: Action, c: Option<Combo>) {
         match a {
             Action::Mic => self.mic = c,
+            Action::Audio => self.audio = c,
             Action::Cam => self.cam = c,
             Action::Leave => self.leave = c,
         }
@@ -158,6 +166,22 @@ impl Shortcuts {
             .find(|&o| o != a && self.get(o) == Some(c))
     }
 
+    /// Combinazioni salvate. Le azioni aggiunte dopo il salvataggio prendono quella
+    /// predefinita, tranne se l'utente l'aveva già scelta per altro.
+    fn load(json: &str) -> Option<Self> {
+        let saved: serde_json::Value = serde_json::from_str(json).ok()?;
+        let mut s: Shortcuts = serde_json::from_value(saved.clone()).ok()?;
+        for a in Action::ALL {
+            if saved.get(a.id()).is_none()
+                && let Some(c) = s.get(a).cloned()
+                && s.conflict(a, &c).is_some()
+            {
+                s.set(a, None);
+            }
+        }
+        Some(s)
+    }
+
     /// Testo per i suggerimenti dei pulsanti, es. `"Ctrl+Maiusc+M"` (vuoto se disattivata).
     pub fn label(&self, a: Action) -> String {
         self.get(a).map(Combo::label).unwrap_or_default()
@@ -166,7 +190,7 @@ impl Shortcuts {
 
 pub static SHORTCUTS: GlobalSignal<Shortcuts> = Signal::global(|| {
     crate::persist::load_shortcuts()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| Shortcuts::load(&s))
         .unwrap_or_default()
 });
 
@@ -271,5 +295,15 @@ mod tests {
                 .unwrap();
         assert_eq!(s.get(Action::Mic), None);
         assert_eq!(s.label(Action::Cam), "Ctrl+K");
+    }
+
+    #[test]
+    fn azione_nuova_su_scorciatoie_salvate() {
+        let s = Shortcuts::load(r#"{"mic":{"code":"KeyM","ctrl":true}}"#).unwrap();
+        assert_eq!(s.label(Action::Audio), "Ctrl+Maiusc+D");
+        // La combinazione predefinita è già usata per la camera: vince la scelta dell'utente.
+        let s = Shortcuts::load(r#"{"cam":{"code":"KeyD","ctrl":true,"shift":true}}"#).unwrap();
+        assert_eq!(s.get(Action::Audio), None);
+        assert_eq!(s.label(Action::Cam), "Ctrl+Maiusc+D");
     }
 }
